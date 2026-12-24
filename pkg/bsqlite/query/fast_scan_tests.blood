@@ -1534,8 +1534,15 @@ test "pull_next_clocked caches cloned Query across rows, refreshes on clock chan
         checked_finish(move st, mut db)?
         if run is .Err(e) { fail e }
         assert db.session.frame.len() == 1 && db.session.frame[0].clocked_query.len() == 0
-        // A scalar-only projection still enters pull_next_clocked, then reuses the one clone with no per-row allocation.
-        let ids = db.prepare("SELECT id FROM clk")?
+        let plain = db.prepare("SELECT id FROM clk")?
+        let plain_run = try {
+            assert plain.step(mut db)? == .Row && integer_cell(plain.column(0)?)? == 1
+            assert db.session.frame[0].clocked_query.is_empty()
+        }
+        checked_finish(move plain, mut db)?
+        if plain_run is .Err(e) { fail e }
+        // A reference in the filter alone requires the clocked query.
+        let ids = db.prepare("SELECT id FROM clk WHERE ts IS NOT NULL")?
         let ids_run = try {
             assert ids.step(mut db)? == .Row && integer_cell(ids.column(0)?)? == 1
             assert db.session.frame.len() == 1 && db.session.frame[0].clocked_query.len() == 1
@@ -1865,5 +1872,26 @@ test "standalone SQLite counts interior and leaf entries of a WITHOUT ROWID prim
         let _ = db.exec("CREATE INDEX all_w ON w(b)")?
         assert fs_prepared(mut db, "SELECT count(*) FROM w", [])? == "500\n"
         assert fs_prepared(mut db, "SELECT count(*) FROM w WHERE b<5", [])? == "5\n"
+    }
+}
+
+test "unused clock defaults permit ORDER BY LIMIT index trim (#3732)" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, ts TEXT DEFAULT CURRENT_TIMESTAMP, d TEXT DEFAULT CURRENT_DATE, tm TEXT DEFAULT CURRENT_TIME); CREATE INDEX ab ON t(a,b); INSERT INTO t(id,a,b) VALUES(1,1,2),(2,1,3)")?
+        let s = load_schema(mut db.session.pager)?
+        let t = table_ref_of(s.tables[0])
+        let sql = "SELECT id FROM t WHERE a=1 ORDER BY b DESC LIMIT 1"
+        let q = parse_read(sql, [], .None)?
+        bind_query(mut q, t)?
+        let .Some(plan) = choose_index(s, q, t)? else { fail Error.Corrupt }
+        assert trim_index_order(s, q, t, plan, INDEX_PROBE_CAP) is .Some((1, true))
+        assert fs_prepared(mut db, sql, [])? == "2\n"
+        for tail in ["WHERE ts='x'", "ORDER BY tm", "GROUP BY d", "GROUP BY a HAVING max(ts) IS NOT NULL"] {
+            let refq = parse_read("SELECT id FROM t $tail", [], .None)?
+            bind_query(mut refq, t)?
+            assert has_clock_defaults(refq, t)
+        }
     }
 }

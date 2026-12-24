@@ -629,3 +629,32 @@ test "try_pop_range_buf and bas_finish_gate enforce drain_buf_is_int2 (c124)" {
         assert c_bs_close(db) == ABI_OK
     }
 }
+
+test "negating a stored real zero uses subtraction while literal signs survive (#3354)" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/zero", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(a REAL, b INTEGER); INSERT INTO t(a) VALUES(0.0); UPDATE t SET b=-a;
+                         CREATE TABLE g(a REAL, b INTEGER GENERATED ALWAYS AS (-a) STORED) STRICT; INSERT INTO g(a) VALUES(0.0)")?
+        assert fs_prepared(mut db, "SELECT typeof(b),b FROM t", [])? == "integer\t0\n"
+        assert fs_prepared(mut db, "SELECT typeof(b),b FROM g", [])? == "integer\t0\n"
+        let _ = db.exec("CREATE TABLE u(id INTEGER PRIMARY KEY, a REAL, b INTEGER) STRICT; INSERT INTO u VALUES(1,0.0,1);
+                         INSERT INTO u VALUES(1,1.0,2) ON CONFLICT(id) DO UPDATE SET b=-a")?
+        assert connection_int(mut db, "SELECT b FROM u")? == 0
+        let _ = db.exec("CREATE TABLE d(x DEFAULT (-(+0.0)), y DEFAULT (-(-(-0.0)))); INSERT INTO d DEFAULT VALUES")?
+        let defaults = db.query("SELECT x,y FROM d")?
+        assert real_bits_is(defaults.rows[0].vals[0], -0.0)
+        assert real_bits_is(defaults.rows[0].vals[1], 0.0)
+        let st = db.prepare("SELECT -a,-0.0,-(+0.0),-?1 FROM t")?
+        let run = try {
+            st.bind(1, .Real(0.0))?
+            assert st.step(mut db)? == .Row
+            assert real_bits(st.column(0)?)? == 0
+            assert real_bits(st.column(1)?)? == 0x8000_0000_0000_0000
+            assert real_bits(st.column(2)?)? == 0x8000_0000_0000_0000
+            assert real_bits(st.column(3)?)? == 0
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+    }
+}

@@ -636,7 +636,7 @@ priv fn arith_neg(a: Val, buf: Buf) -> Val {
             .None => return Val.Real(-i.to_f64())
         }
     }
-    if x is .Real(f) { return Val.Real(-f) }
+    if x is .Real(f) { return Val.Real(0.0 - f) }
     Val.Null
 }
 

@@ -159,6 +159,19 @@ priv fn eval_bin(q: Query, row: RowView, x: ExprBin, mut tmp: std.bytes.Bytes) -
     cmp_result(x.op, ord)
 }
 
+// SQLite applies the sign directly to real literals. Other expressions
+// use subtraction from zero, which gives positive zero for a stored 0.0.
+priv fn negated_real_literal(q: Query, inner: ExprId) -> Option<Val> {
+    let id = inner
+    while q.exprs[id.raw].kind is .Positive(next) { id = next }
+    let node = q.exprs[id.raw]
+    let .Lit(.Real(f)) = node.kind else { return .None }
+    // Resolved parameters and scalar subqueries also occupy literal slots.
+    if node.from_outer || (node.hint & EXPR_HINT_SCALAR_SUB) != 0 || q.parameter == .Some(id) { return .None }
+    for op in q.operands { if op.node == id { return .None } }
+    .Some(.Real(-f))
+}
+
 priv fn expr_truth_literal(q: Query, e: ExprId) -> Option<bool> {
     let cur: ExprId = e
     let steps: u32 = 0
@@ -240,6 +253,7 @@ priv fn eval_expr(q: Query, row: RowView, e: ExprId, mut tmp: std.bytes.Bytes) -
         }
         .Positive(inner) => eval_expr(q, row, inner, mut tmp)?,
         .Neg(inner) => {
+            if negated_real_literal(q, inner) is .Some(lit) { return lit }
             let v: Val = eval_expr(q, row, inner, mut tmp)?
             arith_neg(v, row.buf(q, tmp))
         }

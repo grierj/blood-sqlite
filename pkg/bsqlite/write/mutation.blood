@@ -252,7 +252,7 @@ priv fn mu_pk_term(q: Query, expr: ExprId, column: ColumnId, coll: Collation) ->
     if c.op != CMP_EQ || c.col != column.raw || c.coll != coll { return .None }
     // Avoid a lossy numeric conversion, e.g. through REAL affinity.
     if c.lit is .Int(n) && c.aff is .Integer | .Numeric { return .Some((.Int(n), expr)) }
-    if c.aff is .Text && is_text(c.lit) {
+    if (c.aff is .Text && is_text(c.lit)) || (c.aff is .Blob && c.lit is .LitBlob) {
         return .Some((owned_of(c.lit, Buf { row: b"", lits: q.lits.view_of(), agg: b"" }), expr))
     }
     .None

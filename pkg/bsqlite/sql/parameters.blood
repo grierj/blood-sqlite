@@ -141,6 +141,32 @@ priv fn bind_tuple(list: ValueList, params: [OwnedVal], at: u64, width: u64, mut
     }
 }
 
+// Fold only deterministic, row-independent equality keys. A failed evaluation
+// stays in the predicate so empty scans and short-circuiting still suppress it.
+priv fn fold_mutation_key(mut q: Query, t: TableRef, e: ExprId) {
+    let kind = q.exprs[e.raw].kind
+    if kind is .And(a, b) {
+        fold_mutation_key(mut q, t, a)
+        if !expr_may_fail(q, a, t.cols, 0) { fold_mutation_key(mut q, t, b) }
+        return
+    }
+    let .Bin(bn) = kind else { return }
+    if bn.op != CMP_EQ { return }
+    let key = if q.exprs[bn.lhs.raw].kind is .Col | .Rowid { bn.rhs }
+        else if q.exprs[bn.rhs.raw].kind is .Col | .Rowid { bn.lhs }
+        else { return }
+    if q.exprs[key.raw].kind is .Lit || !(q.facts[key.raw].aff is .None) { return }
+    let budget = PARTIAL_NODE_BUDGET
+    if !expr_partial_safe(q, key, 0, mut budget) || expr_uses_row(q, key, 0, []) { return }
+    let row = RowView { table: t, payload: b"", types: [], offsets: [], rowid: 0, values: [], aggs: [] }
+    let tmp = std.bytes.Bytes.new()
+    let .Ok(v) = try eval_expr(q, row, key, mut tmp) else { return }
+    let value = owned_of(v, row.buf(q, tmp))
+    let .Ok(lit) = try subquery_value(value, mut q.lits) else { return }
+    q.exprs[key.raw].kind = .Lit(lit)
+    if fold_comparison(q, t, bn) is .Some(cmp) { q.exprs[e.raw].kind = cmp }
+}
+
 /// Name binding and dependency analysis are stable for the layout. Only
 /// now can a comparison be folded to a typed seek (or stay a predicate).
 priv fn specialize_write(mut q: Query, t: Table, values: [OwnedVal]) fails { Error } {
@@ -151,6 +177,7 @@ priv fn specialize_write(mut q: Query, t: Table, values: [OwnedVal]) fails { Err
             q.exprs[i].kind = cmp
         }
     }
+    if q.filter is .Some(filter) { fold_mutation_key(mut q, writable_ref(t), filter) }
 }
 
 priv fn bound_returning(template: Option<Query>, t: Table, values: [OwnedVal]) -> Option<Query> fails { Error } {

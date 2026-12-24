@@ -3474,3 +3474,110 @@ test "mutation main-qualified alias and table refs match SQLite across DML and R
         assert connection_int(mut db, "SELECT count(*) FROM \"from\"")? == 0i64
     }
 }
+
+priv fn mt_seek_change(mut db: Database, sql: str, full: u64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let before = db.session.pager.requests
+    let _ = db.exec(sql)?
+    let requests = db.session.pager.requests - before
+    assert db.changes() == 1
+    std.test.assert_msg(requests * 4 < full, "$sql used $requests page requests vs $full for a scan")
+}
+
+test "mutation seeks BLOB keys without matching TEXT with identical bytes (#3814)" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/blob", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE wr(k BLOB PRIMARY KEY, v INT, pad BLOB) WITHOUT ROWID;
+                         CREATE TABLE sec(k BLOB UNIQUE, v INT, pad BLOB); CREATE TABLE bare(k PRIMARY KEY, v INT, pad BLOB); BEGIN")?
+        for name in ["wr", "sec", "bare"] {
+            for i in 1..601 {
+                let _ = db.exec_params("INSERT INTO $name VALUES(?,0,zeroblob(80))", [.Blob(std.bytes.of_str("k$i"))])?
+            }
+            let _ = db.exec("INSERT INTO $name VALUES('k200',9,NULL)")?
+            // Certify an untrusted secondary once before measuring its seeks.
+            let _ = db.exec("DELETE FROM $name WHERE k=X'00'")?
+            let before = db.session.pager.requests
+            let _ = db.exec("DELETE FROM $name WHERE +k=X'00'")?
+            let full = db.session.pager.requests - before
+            mt_seek_change(mut db, "UPDATE $name SET v=1 WHERE k=X'6b323030'", full)?
+            assert connection_int(mut db, "SELECT v FROM $name WHERE k='k200'")? == 9
+            assert connection_int(mut db, "SELECT v FROM $name WHERE k=X'6b323030'")? == 1
+            mt_seek_change(mut db, "DELETE FROM $name WHERE k=X'6b323030'", full)?
+            assert connection_int(mut db, "SELECT v FROM $name WHERE k='k200'")? == 9
+        }
+        let _ = db.exec("COMMIT")?
+    }
+}
+
+test "mutation seeks computed equality keys and rebinds parameters on reset (#4015)" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/computed", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE wr(k TEXT PRIMARY KEY, v INT, pad BLOB) WITHOUT ROWID;
+                         CREATE TABLE sec(k TEXT UNIQUE, v INT, pad BLOB); BEGIN")?
+        for name in ["wr", "sec"] {
+            for i in 1..601 {
+                let _ = db.exec_params("INSERT INTO $name VALUES(?,0,zeroblob(80))", [.Text(std.bytes.of_str("k$i"))])?
+            }
+            let _ = db.exec("DELETE FROM $name WHERE k='missing'")?
+            let before = db.session.pager.requests
+            let _ = db.exec("DELETE FROM $name WHERE +k='missing'")?
+            let full = db.session.pager.requests - before
+            mt_seek_change(mut db, "UPDATE $name SET v=1 WHERE k='k'||'200'", full)?
+            assert connection_int(mut db, "SELECT v FROM $name WHERE k='k200'")? == 1
+            mt_seek_change(mut db, "DELETE FROM $name WHERE k='k'||'200'", full)?
+            mt_seek_change(mut db, "UPDATE $name SET v=3 WHERE k=lower('K203')", full)?
+            for op in ["UPDATE $name SET v=2", "DELETE FROM $name"] {
+                let st = db.prepare("$op WHERE k='k'||?1")?
+                let run = try {
+                    for i in 201i64..203i64 {
+                        st.bind(1, .Int(i))?
+                        let start = db.session.pager.requests
+                        assert st.step(mut db)? == .Done
+                        let requests = db.session.pager.requests - start
+                        std.test.assert_msg(requests * 4 < full, "$op used $requests page requests vs $full for a scan")
+                        assert db.changes() == 1
+                        st.reset(mut db)?
+                    }
+                }
+                checked_finish(move st, mut db)?
+                let _ = run?
+                let want = if op.starts_with("UPDATE") { 2i64 } else { 0i64 }
+                assert connection_int(mut db, "SELECT count(*) FROM $name WHERE k IN ('k201','k202') AND v=2")? == want
+            }
+            assert connection_int(mut db, "SELECT sum(v) FROM $name")? == 3
+        }
+        let start = db.session.pager.requests
+        let _ = db.exec("DELETE FROM sec WHERE +rowid=0")?
+        let full = db.session.pager.requests - start
+        mt_seek_change(mut db, "UPDATE sec SET v=4 WHERE rowid=1+2", full)?
+        assert connection_int(mut db, "SELECT v FROM sec WHERE rowid=3")? == 4
+        let _ = db.exec("COMMIT")?
+    }
+}
+
+test "computed mutation keys preserve row dependence, affinity, collation and lazy errors (#4015)" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/predicates", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID; DELETE FROM t WHERE k=abs(-9223372036854775808);
+                         INSERT INTO t VALUES('K1',1),('k2',2),('01',3)")?
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        for rhs in ["'k'||random()", "lower(CURRENT_TIMESTAMP)", "'k'||changes()"] {
+            let prog = compile("DELETE FROM t WHERE k=$rhs", cat, [])?
+            let .Delete(m) = prog.body else { fail Error.Corrupt }
+            assert m.query.filter is .Some(e) && m.query.exprs[e.raw].kind is .Bin
+        }
+        let _ = db.exec("UPDATE t SET v=4 WHERE k='k'||v")?
+        assert db.changes() == 1
+        let _ = db.exec("UPDATE t SET v=5 WHERE k='k'||'1' COLLATE NOCASE")?
+        assert db.changes() == 1
+        let _ = db.exec("DELETE FROM t WHERE k='k'||NULL")?
+        assert db.changes() == 0
+        let _ = db.exec("DELETE FROM t WHERE k=CAST('1' AS INTEGER)")?
+        assert db.changes() == 1
+        assert (try db.exec("DELETE FROM t WHERE k=abs(-9223372036854775808)")) is .Err(.IntegerOverflow)
+        assert (try db.exec("DELETE FROM t WHERE abs(-9223372036854775808) AND k='x'||'y'")) is .Err(.IntegerOverflow)
+        assert connection_int(mut db, "SELECT sum(v) FROM t")? == 9
+    }
+}

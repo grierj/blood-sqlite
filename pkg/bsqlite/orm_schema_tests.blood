@@ -701,3 +701,39 @@ test "seq_advance_cached preserves negative sqlite_sequence rows without clampin
         assert out == "-3\n-3\n"
     }
 }
+
+test "ANALYZE statistics survive writes and VACUUM while reserved DDL stays refused (#3306)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("orm-analyze")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        // Include the legacy table even on builds that no longer create it.
+        let seed = "CREATE TABLE t(k TEXT UNIQUE); INSERT INTO t VALUES('a'); CREATE TABLE xqlite_stat3(tbl,idx,neq,nlt,ndlt,sample)"
+        let stock = b8_has_stock()
+        if stock {
+            assert b8_stock(path, "$seed; ANALYZE")? == ""
+        } else {
+            let _ = ss_t_run(dir, "$seed; CREATE TABLE xqlite_stat1(tbl,idx,stat); INSERT INTO xqlite_stat1 VALUES('t','sqlite_autoindex_t_1','1 1'); CREATE TABLE xqlite_stat4(tbl,idx,neq,nlt,ndlt,sample)")?
+        }
+        let image = std.sys.Fs.read(path)?
+        // Replace the name, owner and CREATE TABLE text in sqlite_schema.
+        for _ in 0..3 {
+            assert patch_exact_bytes(mut image, "xqlite_stat3", "sqlite_stat3")
+            if !stock {
+                assert patch_exact_bytes(mut image, "xqlite_stat1", "sqlite_stat1")
+                assert patch_exact_bytes(mut image, "xqlite_stat4", "sqlite_stat4")
+            }
+        }
+        std.sys.Fs.write(path, image)?
+        assert ss_t_run(dir, "INSERT INTO t VALUES('b'); VACUUM; SELECT count(*) FROM t; SELECT tbl FROM sqlite_stat1")? == "2\nt\n"
+        for name in ["sqlite_stat1", "sqlite_stat2", "sqlite_stat3", "sqlite_stat4", "sqlite_stat5"] {
+            assert mt_fails(dir, "CREATE TABLE $name(x)")? is .Unsupported
+        }
+        assert mt_fails(dir, "ALTER TABLE sqlite_stat1 ADD COLUMN c")? is .Unsupported
+        assert mt_fails(dir, "CREATE INDEX bad ON sqlite_stat1(tbl)")? is .Unsupported
+        assert mt_fails(dir, "CREATE TRIGGER bad AFTER INSERT ON sqlite_stat1 BEGIN DELETE FROM t; END")? is .Unsupported
+        assert ss_t_run(dir, "DROP TABLE sqlite_stat1; UPDATE t SET k='c' WHERE k='a'; SELECT k FROM t ORDER BY k")? == "b\nc\n"
+        if stock { assert b8_stock(path, "PRAGMA integrity_check")? == "ok\n" }
+    }
+}

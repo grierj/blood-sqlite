@@ -862,3 +862,26 @@ test "incoming FK checks and actions on parent DELETE and UPDATE seek WITHOUT RO
         assert statement_run(mut db, "PRAGMA foreign_key_check")? == .Done
     }
 }
+
+test "BLOB parent delete seeks the child foreign key (#3814)" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/blobfk", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; PRAGMA foreign_keys=ON;
+                         CREATE TABLE p(k BLOB PRIMARY KEY) WITHOUT ROWID;
+                         CREATE TABLE c(k BLOB REFERENCES p, n INTEGER, pad BLOB, PRIMARY KEY(k,n)) WITHOUT ROWID;
+                         INSERT INTO p VALUES(X'01'),(X'02'); BEGIN")?
+        for i in 1i64..601i64 {
+            let _ = db.exec_params("INSERT INTO c VALUES(X'01',?,zeroblob(80))", [.Int(i)])?
+        }
+        assert (try db.exec("DELETE FROM p WHERE k=X'01'")) is .Err(.Constraint)
+        let start = db.session.pager.requests
+        let _ = db.exec("DELETE FROM c WHERE n=0")?
+        let full = db.session.pager.requests - start
+        let before = db.session.pager.requests
+        let _ = db.exec("DELETE FROM p WHERE k=X'02'")?
+        assert db.changes() == 1
+        assert (db.session.pager.requests - before) * 4 < full
+        let _ = db.exec("COMMIT")?
+    }
+}

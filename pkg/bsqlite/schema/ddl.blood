@@ -185,6 +185,11 @@ priv fn ddl_word_in(b: [u8], t: Token, words: [str]) -> bool {
     false
 }
 
+// ANALYZE also recognizes an existing legacy sqlite_stat3 table.
+priv fn sqlite_stat_table(name: str) -> bool {
+    name_eq(name, "sqlite_stat1") || name_eq(name, "sqlite_stat3") || name_eq(name, "sqlite_stat4")
+}
+
 priv fn ddl_reserved(name: str, at: u64) fails { Error } {
     if admit_prefix(name, "SQLITE_") { fail Error.Sql { at } }
 }
@@ -691,7 +696,9 @@ priv fn table_definition_with_key_mode(sql: str, mut sites: DefinitionSites, has
         if !name_eq(span_text(b, s), "main") { fail Error.Unsupported }
     }
     let name: str = span_text(b, q.name)
-    if !name_eq(name, "sqlite_sequence") { ddl_reserved(name, q.name.off)? }
+    if admit_prefix(name, "sqlite_stat") {
+        if mode is .Strict || !sqlite_stat_table(name) { fail Error.Unsupported }
+    } else if !name_eq(name, "sqlite_sequence") { ddl_reserved(name, q.name.off)? }
     let after_name: u64 = tok_after(q.name)
     if d.is_word("AS") { fail Error.Unsupported }
     let open_t: Token = d.peek()

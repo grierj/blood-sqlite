@@ -211,6 +211,7 @@ priv fn fk_term_seek_val(tref: TableRef, parent: Table, old: WriteRow, key: Pare
         if pair.child != col || pair.coll != coll { continue }
         let pv = parent_value(parent, old, pair.parent)
         let ok_aff = (pv is .Text && caff is .Text && pair.affinity is .Text) ||
+            (pv is .Blob && caff is .Blob && pair.affinity is .Blob) ||
             (pv is .Int && caff is .Integer && pair.affinity is .Integer)
         if ok_aff { return .Some(move pv) }
     }

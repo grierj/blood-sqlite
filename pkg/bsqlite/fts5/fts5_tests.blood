@@ -349,10 +349,6 @@ priv const FTS5_QUERY_ITEMS: [Fts5QueryItem; 4] = [
     .Word, .QuotedPair, .Empty, .JoinedPair,
 ]
 
-priv const FTS5_NONEMPTY_QUERY_ITEMS: [Fts5QueryItem; 3] = [
-    .Word, .QuotedPair, .JoinedPair,
-]
-
 priv const FTS5_DOC_OPS: [Fts5DocOp; 4] = [
     .Insert, .Update, .Delete, .Savepoint,
 ]
@@ -484,7 +480,7 @@ priv fn fts5_exec_all(mut db: Database, stmts: [str]) needs { std.sys.Fs } fails
 
 priv fn fts5_stock_raw(db: str, sql: str) -> str needs { std.sys.Process } fails { Error } {
     let cmd = std.sys.command("/usr/bin/env")
-    for arg in ["sqlite3", "-batch", "-tabs", "-cmd", ".dbconfig defensive off"] {
+    for arg in ["sqlite3", "-batch", "-list", "-separator", "\t", "-cmd", ".dbconfig defensive off"] {
         std.sys.arg(mut cmd, arg)
     }
     std.sys.arg(mut cmd, db)
@@ -1420,9 +1416,6 @@ test "seeded fts5: MATCH query parser matches reference grammar" (seed: u64) {
     let tokenizer = FtsTokenizer {}
     // SQLite reduces each whitespace-separated group first (dropping empty-token phrases) and
     // intersects groups at explicit AND, so a query matches nothing iff any group has zero terms.
-    // When n_groups > 1, each group stays either all-empty or all-non-empty because fts_parse_match
-    // currently diverges from SQLite on mixed groups with an empty phrase adjacent to AND
-    // (such as `alpha "" AND beta` and `alpha AND "" beta`), left for a separate production fix.
     for trial in 0..32 {
         let n_groups = if trial == 0 || trial == 1 || trial == 3 {
             1
@@ -1465,10 +1458,8 @@ test "seeded fts5: MATCH query parser matches reference grammar" (seed: u64) {
                     .QuotedPair
                 } else if trial == 3 && i == 1 {
                     .Empty
-                } else if n_groups == 1 {
-                    FTS5_QUERY_ITEMS[t.pick(FTS5_QUERY_ITEMS.len())]
                 } else {
-                    FTS5_NONEMPTY_QUERY_ITEMS[t.pick(FTS5_NONEMPTY_QUERY_ITEMS.len())]
+                    FTS5_QUERY_ITEMS[t.pick(FTS5_QUERY_ITEMS.len())]
                 }
                 let prefix = if trial == 1 && i == 0 { true } else { t.bool() }
                 let toks: Vec<str> = []
@@ -3232,5 +3223,19 @@ test "fts5: bidirectional stock sqlite3 interop for contentless_delete=1 and def
             assert_fts5_ids(mut db, "SELECT rowid FROM o WHERE o MATCH 'initial'", [], [1])?
         }
         assert_fts5_stock_eq(path_o, "PRAGMA integrity_check; INSERT INTO o(o) VALUES('integrity-check');", "ok")?
+    }
+}
+
+test "FTS5 drops empty phrases within each implicit AND group (#3355)" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/groups", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE VIRTUAL TABLE f USING fts5(x); INSERT INTO f VALUES('foo bar'),('foo'),('bar')")?
+        for term in ["\"bar\" AND \"-\" \"foo\"", "\"foo\" \"-\" AND \"bar\""] {
+            assert fts5_row_count(mut db, "SELECT rowid FROM f WHERE f MATCH '$term'")? == 1
+        }
+        for term in ["\"foo\" AND \"-\"", "\"-\" \"-\" AND \"bar\"", "\"foo\" AND \"-\" AND \"bar\""] {
+            assert fts5_row_count(mut db, "SELECT rowid FROM f WHERE f MATCH '$term'")? == 0
+        }
     }
 }

@@ -346,7 +346,7 @@ priv fn fts_parse_match(tok_cfg: FtsTokenizer, raw: [u8], mut retained: u64) -> 
     let phrases: Vec<FtsPhrase> = []
     let saw_any = false
     let pending_and = false
-    let prev_empty = false
+    let group_hit = false
     let force_empty = false
     let i: u64 = 0
     while i < raw.len {
@@ -391,10 +391,7 @@ priv fn fts_parse_match(tok_cfg: FtsTokenizer, raw: [u8], mut retained: u64) -> 
                 charge(mut retained, 32)?
                 if retained > MAX_RETAINED { fail Error.ResourceLimit }
                 phrases.push(FtsPhrase { tokens: move toks, prefix })
-                prev_empty = false
-            } else {
-                if pending_and { force_empty = true }
-                prev_empty = true
+                group_hit = true
             }
             saw_any = true
             pending_and = false
@@ -415,7 +412,9 @@ priv fn fts_parse_match(tok_cfg: FtsTokenizer, raw: [u8], mut retained: u64) -> 
             let ws = std.text.from_utf8_slice(word) ?? ""
             if ws == "AND" {
                 if prefix || !saw_any || pending_and { fail Error.Sql { at: 0 } }
-                if prev_empty { force_empty = true }
+                // Implicit AND binds first. Only a whole empty group fails.
+                if !group_hit { force_empty = true }
+                group_hit = false
                 pending_and = true
                 continue
             }
@@ -430,10 +429,7 @@ priv fn fts_parse_match(tok_cfg: FtsTokenizer, raw: [u8], mut retained: u64) -> 
                 charge(mut retained, 32)?
                 if retained > MAX_RETAINED { fail Error.ResourceLimit }
                 phrases.push(FtsPhrase { tokens: move toks, prefix })
-                prev_empty = false
-            } else {
-                if pending_and { force_empty = true }
-                prev_empty = true
+                group_hit = true
             }
             saw_any = true
             pending_and = false
@@ -442,7 +438,7 @@ priv fn fts_parse_match(tok_cfg: FtsTokenizer, raw: [u8], mut retained: u64) -> 
         }
     }
     if !saw_any || pending_and { fail Error.Sql { at: 0 } }
-    (phrases, force_empty || phrases.len() == 0)
+    (phrases, force_empty || !group_hit)
 }
 
 priv fn fts_cmp_hit(a: FtsTokenHit, b: FtsTokenHit) -> std.Ordering { a.rowid.cmp(b.rowid) }

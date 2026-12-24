@@ -1131,12 +1131,25 @@ priv fn wr_run_stock_sqlite3(db: str, sql: str) -> str needs { std.sys.Process }
     let cmd: std.sys.Command = std.sys.command("/usr/bin/env")
     std.sys.arg(mut cmd, "sqlite3")
     std.sys.arg(mut cmd, "-batch")
-    std.sys.arg(mut cmd, "-tabs")
+    std.sys.arg(mut cmd, "-list")
+    std.sys.arg(mut cmd, "-separator")
+    std.sys.arg(mut cmd, "\t")
     std.sys.arg(mut cmd, db)
     std.sys.arg(mut cmd, sql)
     let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch { _ => fail Error.Io }
     if !(out.status is std.sys.Exit.Code { code: 0 }) { fail Error.Io }
     out.stdout
+}
+
+// Apple's sqlite3 may leave sidecars after the creating connection closes.
+// Only discard them before open_rw, when there are no WAL frames to recover.
+priv fn wr_clean_stock_sidecars(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.target_os() != 1u8 { return }
+    if std.sys.Fs.exists("$path-wal")? {
+        assert std.sys.Fs.stat("$path-wal")?.len == 0
+        std.sys.Fs.remove("$path-wal")?
+    }
+    if std.sys.Fs.exists("$path-shm")? { std.sys.Fs.remove("$path-shm")? }
 }
 
 test "wal shm map: cross-process stock sqlite3 read and write between open_rw and first write succeed without locking or poisoning (#655)" {
@@ -1151,6 +1164,7 @@ test "wal shm map: cross-process stock sqlite3 read and write between open_rw an
         //    bsqlite calls open_rw, child sqlite3 runs SELECT (leaving 0-byte -wal), bsqlite writes 5x.
         let p_ro = "$dir/stock_ro.db"
         assert wr_run_stock_sqlite3(p_ro, "PRAGMA journal_mode=WAL; CREATE TABLE t(x INT);")? == "wal\n"
+        wr_clean_stock_sidecars(p_ro)?
         let db_ro = Database.open_rw(p_ro)?
         defer Database.close(move db_ro)
         assert db_ro.session.pager.files.wal is .None
@@ -1164,6 +1178,7 @@ test "wal shm map: cross-process stock sqlite3 read and write between open_rw an
         // 2. Cross-process stock sqlite3 write between open_rw and bsqlite's first write.
         let p_rw = "$dir/stock_rw.db"
         assert wr_run_stock_sqlite3(p_rw, "PRAGMA journal_mode=WAL; CREATE TABLE t(x INT);")? == "wal\n"
+        wr_clean_stock_sidecars(p_rw)?
         let db_rw = Database.open_rw(p_rw)?
         defer Database.close(move db_rw)
         assert db_rw.session.pager.files.wal is .None

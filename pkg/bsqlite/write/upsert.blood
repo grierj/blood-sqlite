@@ -643,6 +643,7 @@ priv fn fast_eval_val(terms: BoundTerms, stored: WriteRow, proposed: WriteRow, b
         .Alias(inner) => fast_eval_val(terms, stored, proposed, bindings, inner, mut scratch),
         .Positive(inner) => fast_eval_val(terms, stored, proposed, bindings, inner, mut scratch),
         .Neg(inner) => {
+            if negated_real_literal(q, inner) is .Some(lit) { return .Some(lit) }
             let .Some(v) = fast_eval_val(terms, stored, proposed, bindings, inner, mut scratch) else { return .None }
             .Some(arith_neg(v, Buf { row: scratch.view_of(), lits: q.lits.view_of(), agg: b"" }))
         }

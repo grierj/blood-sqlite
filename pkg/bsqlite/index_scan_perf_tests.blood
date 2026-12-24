@@ -2411,3 +2411,32 @@ test "trimmed WITHOUT ROWID secondary scan charges TrimSeen from Vec.cap and re-
         }
     }
 }
+
+test "automatic UNIQUE indexes remain readable with non-ABORT policies (#2400)" {
+    provide { std.sys.MemFs } {
+        let path = "/conflict"
+        {
+            let db = Database.open_writer(path, "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(a TEXT UNIQUE ON CONFLICT ABORT, b TEXT UNIQUE ON /* gap */ CONFLICT ABORT  , \"ON CONFLICT FAIL\" TEXT DEFAULT 'ON CONFLICT REPLACE'); INSERT INTO t(a,b) VALUES('a','b')")?
+        }
+        let image = std.sys.Fs.read(path)?
+        assert patch_exact_bytes(mut image, "CONFLICT ABORT,", "CONFLICT FAIL ,")
+        assert patch_exact_bytes(mut image, "CONFLICT ABORT  ", "CONFLICT REPLACE")
+        std.sys.Fs.write(path, image)?
+        {
+            let db = Database.open(path)?
+            defer Database.close(move db)
+            for col in ["a","b"] {
+                let (rows, plan) = isp_query_tsv(mut db, "SELECT \"ON CONFLICT FAIL\" FROM t WHERE $col='$col'")?
+                assert rows == "ON CONFLICT REPLACE\n" && plan is .IndexEq
+            }
+        }
+        let write = try {
+            let db = Database.open_rw(path)?
+            defer Database.close(move db)
+            let _ = db.exec("INSERT INTO t(a,b) VALUES('x','y')")?
+        }
+        assert write is .Err(.Unsupported)
+    }
+}

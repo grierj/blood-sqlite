@@ -518,6 +518,10 @@ priv fn compile_change(sql: [u8], cat: Catalog, update: bool, slots: Option<Slot
         }
         .None => if slots is .None { ss_key(SS_CHANGE, b) } else { std.bytes.Bytes.new() }
     }
+    // Decide script cache holes from the original syntax, before folding keys.
+    if !deferred && dest is .Table && q.operands.is_empty() && q.filter is .Some(filter) {
+        fold_mutation_key(mut q, writable_ref(table), filter)
+    }
     let change = Mutation {
         target: dest, policy, alias, targets, query: q, returning, indexes, mentioned, deferred,
     }

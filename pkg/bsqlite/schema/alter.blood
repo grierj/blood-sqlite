@@ -263,7 +263,7 @@ priv fn plan_alter(cat: Catalog, rows: [SchemaLine], sql: str) -> SchemaDelta fa
     d.expect("ALTER")?
     d.expect("TABLE")?
     let name = object_name(mut d)?
-    if name_eq(span_text(sql, name), "sqlite_sequence") { fail Error.Unsupported }
+    if admit_prefix(span_text(sql, name), "sqlite_") { fail Error.Unsupported }
     let .Some(ti) = cat.schema.table_index(span_text(sql, name)) else { fail Error.NotFound }
     let t = cat.schema.tables[ti]
     let suffix = ""

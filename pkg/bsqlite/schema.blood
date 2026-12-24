@@ -422,6 +422,8 @@ priv struct ParsedDefault {
     priv value: Dflt,
     priv next: u64,
     priv int_min: Option<IntMinLit> = .None,
+    // Parentheses and unary plus preserve literal syntax, a prior minus does not.
+    priv negated: bool = false,
 }
 
 priv fn parse_default_inner(b: [u8], at: u64, to: u64, depth: u64) -> ParsedDefault {
@@ -448,9 +450,13 @@ priv fn parse_default_inner(b: [u8], at: u64, to: u64, depth: u64) -> ParsedDefa
         let single_const: bool = !(inner.value is .Unsupported | .Expr(_)) && (after.kind == TK_END || tok_after(after) > close)
         if single_const {
             if sign == '-' {
-                return ParsedDefault { value: negate_default(inner.value, inner.int_min), next: close + 1 }
+                let value: Dflt = if inner.negated && inner.value is .Real(f) {
+                    .Real(0.0 - f)
+                } else { negate_default(inner.value, inner.int_min) }
+                return ParsedDefault { value, next: close + 1, negated: true }
             }
-            return ParsedDefault { value: move inner.value, next: close + 1, int_min: inner.int_min }
+            inner.next = close + 1
+            return inner
         }
         if depth == 0 {
             let expr: str = raw_text(b, Token { kind: TK_IDENT, off: lit_tok.off + 1, len: close - lit_tok.off - 1 }).trim()
@@ -467,7 +473,7 @@ priv fn parse_default_inner(b: [u8], at: u64, to: u64, depth: u64) -> ParsedDefa
         (!ddl_word_in(b, lit_tok, DDL_TYPE_WORDS) || tok_is(b, lit_tok, "INDEXED")) {
         return ParsedDefault { value: .Text(raw_text(b, lit_tok)), next }
     }
-    ParsedDefault { value, next, int_min }
+    ParsedDefault { value, next, int_min, negated: sign == '-' }
 }
 
 /// Parses the value after DEFAULT: NULL, a signed INTEGER or REAL, a string, an
@@ -572,12 +578,41 @@ priv fn primary_layout(def: WriteDef, ix: DbIndex) -> IndexLayout {
 
 priv enum CachedDef { Unparsed, Failed, Ready(WriteDef) }
 
+// Conflict actions do not affect automatic index layout. On the read-only
+// retry, mask just the three keywords, preserving offsets and quoted text.
+priv fn without_conflict_clauses(sql: str) -> Option<str> {
+    if sql.len() > MAX_SQL_BYTES { return .None }
+    let b: [u8] = sql
+    let masked: Vec<u8> = []
+    let at = 0u64
+    while at < b.len {
+        let on = lex_at(b, at)
+        at = tok_after(on)
+        if !tok_is(b, on, "ON") { continue }
+        let conflict = lex_at(b, at)
+        if !tok_is(b, conflict, "CONFLICT") { continue }
+        let policy = lex_at(b, tok_after(conflict))
+        if !ddl_word_in(b, policy, ["FAIL", "IGNORE", "REPLACE", "ROLLBACK", "ABORT"]) { continue }
+        if masked.is_empty() { masked = std.bytes.of_str(sql) }
+        for token in [on, conflict, policy] {
+            for i in token.off..tok_after(token) { masked[i] = ' ' }
+        }
+        at = tok_after(policy)
+    }
+    if masked.is_empty() { return .None }
+    (try std.text.from_utf8(masked)).ok()
+}
+
 priv fn ensure_table_def(sql: str, count: u64, ti: u64, mut defs: Vec<CachedDef>, hash_key: std.crypto.SipKey) {
     if defs.len() == 0 {
         for _ in 0..count { defs.push(.Unparsed) }
     }
     if defs[ti] is .Unparsed {
-        defs[ti] = if (try write_table_with_key_mode(sql, hash_key, .DeferUnsupported)) is .Ok(def) { .Ready(move def) } else { .Failed }
+        let parsed = try write_table_with_key_mode(sql, hash_key, .DeferUnsupported)
+        if parsed is .Err(.Unsupported) && without_conflict_clauses(sql) is .Some(layout_sql) {
+            parsed = try write_table_with_key_mode(layout_sql, hash_key, .DeferUnsupported)
+        }
+        defs[ti] = if parsed is .Ok(def) { .Ready(move def) } else { .Failed }
     }
 }
 
