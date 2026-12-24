@@ -155,7 +155,7 @@ priv enum CoreFn {
     Substr, Instr, Replace, Trim, LTrim, RTrim, Round, Sign, Quote, Unhex,
     Zeroblob, Likely, Unlikely, Likelihood, Printf, Concat, ConcatWs, Glob, Like,
     Unicode, Random, RandomBlob, SqliteVersion, Soundex, Changes, TotalChanges,
-    LastInsertRowid, FtsMatch, FtsCheck,
+    LastInsertRowid, FtsMatch, FtsCheck, Bm25, FtsBm25,
 }
 
 @derive(Copy, Eq, Show)
@@ -933,6 +933,7 @@ priv fn core_of(name: str) -> Option<CoreFn> {
     if name_eq(name, "random") { return .Some(.Random) }
     if name_eq(name, "randomblob") { return .Some(.RandomBlob) }
     if name_eq(name, "sqlite_version") { return .Some(.SqliteVersion) }
+    if name_eq(name, "bm25") { return .Some(.Bm25) }
     if name_eq(name, "soundex") { return .Some(.Soundex) }
     if name_eq(name, "changes") { return .Some(.Changes) }
     if name_eq(name, "total_changes") { return .Some(.TotalChanges) }
@@ -953,6 +954,7 @@ priv fn core_arity(f: CoreFn, n: u64) -> bool {
         .Concat => n >= 1,
         .ConcatWs => n >= 2,
         .Random | .SqliteVersion | .Changes | .TotalChanges | .LastInsertRowid => n == 0,
+        .Bm25 | .FtsBm25 => n >= 1,
         .FtsMatch => n == 2,
         .FtsCheck => n == 3,
     }

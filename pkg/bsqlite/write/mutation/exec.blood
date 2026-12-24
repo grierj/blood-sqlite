@@ -888,7 +888,7 @@ priv fn fast_append(mut s: Session, fast: FastInsert, plan: InsertProgram, value
             out_codes[i] = oc
             serials += varint_len(oc)
             let .Ok(w) = try serial_len(oc) else { return false }
-            if w > max_local - body { return false }
+            if w > MAX_BUFFERED_RECORD - body { return false }
             body += w
         }
     }
@@ -913,12 +913,12 @@ priv fn fast_append(mut s: Session, fast: FastInsert, plan: InsertProgram, value
             out_codes[i] = c
             serials += varint_len(c)
             let .Ok(w) = try serial_len(c) else { return false }
-            if w > max_local - body { return false }
+            if w > MAX_BUFFERED_RECORD - body { return false }
             body += w
         }
     }
     let h = serial_header_len(serials)
-    if h > max_local - body { return false }
+    if h > MAX_BUFFERED_RECORD - body { return false }
     s.insert.record.bytes.clear()
     s.insert.record.bytes.reserve(h + body)
     put_varint(mut s.insert.record.bytes, h)
@@ -943,6 +943,17 @@ priv fn fast_append(mut s: Session, fast: FastInsert, plan: InsertProgram, value
     if tracked {
         s.insert.row.vals.clear()
         for i in 0..ncols { s.insert.row.vals.push(fa_class(args[i], defaults, values, fields)) }
+    }
+    // Overflow records use the same slot-backed encoder. Only the tree
+    // insertion changes, since the local leaf helpers cannot stage chains.
+    if h + body > max_local {
+        if edge.last is .Some(last) {
+            if id <= last && mu_find(mut s.pager, primary, .Rowid(id), mut s.exec.decode)? { return false }
+        }
+        s.insert.mark = .None
+        change_cell(mut s.pager, primary, .Add(.Rowid(id), s.insert.record.bytes.view_of()), mut s.tree)?
+        fast_counted_opt(mut s, fast.table, cat.epoch, before, id, tracked)
+        return true
     }
     if edge.last is .Some(last) && id <= last {
         return fast_insert_inside(mut s, fast.table, cat.epoch, edge, id, tracked, plan.policy == .Some(.Ignore))?

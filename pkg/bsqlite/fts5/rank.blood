@@ -1,0 +1,155 @@
+namespace bsqlite
+
+/// One contiguous range of (phrase, column) instances per matching row.
+/// Document frequencies include rows excluded by another phrase or predicate.
+priv struct FtsRanking {
+    df: Vec<u64> = [],
+    docs: Vec<(i64, u64)> = [],
+    instances: Vec<(u32, u32)> = [],
+}
+
+/// A SQL identifier cannot contain NUL. Only the lowered first argument of
+/// bm25() can read the packed statistics from this source.
+priv const FTS_STATS: str = "\0fts5"
+
+priv fn fts_bind_scores(mut q: Query, s: Schema, sources: [(u64, u64)], mut plans: Vec<FtsSourcePlan>) fails { Error } {
+    for i in 0..q.exprs.len() {
+        let node = q.exprs[i]
+        if node.kind is .Name(span) && name_eq(span_str(q.lits.view_of(), span), "rank") {
+            for pi in 0..sources.len {
+                let src = q.sources[sources[pi].0]
+                if node.qualifier is .Some(qs) && !qualifier_matches(src, span_str(q.lits.view_of(), qs)) { continue }
+                plans[pi].need_rank = true
+            }
+        }
+        let .Call(c) = node.kind else { continue }
+        if !(c.func is .Core(.Bm25)) { continue }
+        let arg = q.args[c.first]
+        let first = q.exprs[arg.raw]
+        let .Name(span) = first.kind else { fail Error.Unsupported }
+        let chosen: Option<u64> = .None
+        for pi in 0..sources.len {
+            let (si, fi) = sources[pi]
+            if !name_eq(s.fts[fi].name, span_str(q.lits.view_of(), span)) { continue }
+            if first.qualifier is .Some(qs) && !qualifier_matches(q.sources[si], span_str(q.lits.view_of(), qs)) { continue }
+            if chosen is .Some { fail Error.Ambiguous }
+            chosen = .Some(pi)
+        }
+        let .Some(pi) = chosen else { fail Error.Unsupported }
+        plans[pi].bm25 = true
+        let src = q.sources[sources[pi].0]
+        let label = match src.alias { .Some(a) => a.clone(), .None => src.name.clone() }
+        let name = intern(mut q, FTS_STATS)
+        let qual = intern(mut q, label)
+        q.exprs[arg.raw].kind = .Name(name)
+        q.exprs[arg.raw].qualifier = .Some(qual)
+        q.exprs[i].kind = .Call(Call { func: .Core(.FtsBm25), first: c.first, count: c.count })
+    }
+}
+
+priv fn fts_hidden(mut rel: Relation, name: str) {
+    let col = result_column(name.clone(), .None, .Binary, rel.cols.len())
+    col.visibility = .Hidden
+    rel.cols.push(move col)
+    rel.set_coll.push(.None)
+    rel.in_coll.push(.Binary)
+}
+
+priv fn fts_doc_length(mut p: Pager, sh: FtsShadows, id: i64, ncols: u64, mut d: Decode) -> f64 needs { std.sys.Fs } fails { Error } {
+    let .Some(bytes) = fts_get_blob(mut p, sh.docsize, id, mut d)? else { fail Error.Corrupt }
+    let at: u64 = 0
+    let total: u64 = 0
+    for _ in 0..ncols {
+        let (n, next) = varint(bytes.view_of(), at)?
+        if n > std.u64.MAX - total { fail Error.Corrupt }
+        total += n
+        at = next
+    }
+    if at != bytes.len() { fail Error.Corrupt }
+    total.to_f64()
+}
+
+priv fn fts_term_score(idf: f64, freq: f64, norm: f64) -> f64 {
+    idf * ((freq * 2.2) / (freq + norm))
+}
+
+priv fn fts_add_scores(mut p: Pager, s: Schema, ft: FtsTable, fp: FtsSourcePlan, ranking: FtsRanking,
+                       mut rel: Relation) needs { std.sys.Fs } fails { Error } {
+    let sh = fts_open_shadows_read(p, s, ft)?
+    let d = decode_new()
+    let avg = fts_read_avg(mut p, sh, ft.cols.len(), mut d)?
+    if avg.n_row == 0 { fail Error.Corrupt }
+    let total: u64 = 0
+    for n in avg.sums {
+        if n > std.u64.MAX - total { fail Error.Corrupt }
+        total += n
+    }
+    let avg_len = total.to_f64() / avg.n_row.to_f64()
+    let idfs: Vec<f64> = []
+    for n in ranking.df {
+        if n > avg.n_row { fail Error.Corrupt }
+        let idf = std.f64.ln(((avg.n_row - n).to_f64() + 0.5) / (n.to_f64() + 0.5))
+        idfs.push(if idf <= 0.0 { 0.000001 } else { idf })
+    }
+    let doc: u64 = 0
+    for row in mut rel.rows {
+        let .Int(id) = row.vals[0] else { fail Error.Corrupt }
+        while doc < ranking.docs.len() && ranking.docs[doc].0 < id { doc += 1 }
+        if doc >= ranking.docs.len() || ranking.docs[doc].0 != id { fail Error.Corrupt }
+        let len = fts_doc_length(mut p, sh, id, ft.cols.len(), mut d)?
+        let norm = 1.2 * (0.25 + 0.75 * len / avg_len)
+        let packed = std.bytes.Bytes.new()
+        if fp.bm25 { packed.push_u64_le(std.f64.to_bits(norm)) }
+        let at = if doc == 0 { 0u64 } else { ranking.docs[doc - 1].1 }
+        let end = ranking.docs[doc].1
+        let score = 0.0
+        while at < end {
+            let phrase = ranking.instances[at].0
+            let start = at
+            while at < end && ranking.instances[at].0 == phrase { at += 1 }
+            let idf = idfs[phrase]
+            if fp.need_rank { score += fts_term_score(idf, (at - start).to_f64(), norm) }
+            if fp.bm25 {
+                packed.push_u64_le(std.f64.to_bits(idf))
+                put_varint(mut packed, at - start)
+                for i in start..at { put_varint(mut packed, ranking.instances[i].1.to_u64()) }
+            }
+        }
+        let extra = if fp.bm25 { 64 + packed.len() } else { 32u64 }
+        charge(mut rel.retained, extra)?
+        row.bytes += extra
+        row.vals.push(.Real(-score))
+        if fp.bm25 { row.vals.push(.Blob(packed.into_vec())) }
+    }
+}
+
+/// Evaluate weights in the SQL row, so expressions and bound parameters have
+/// the same conversion rules as other numeric function arguments.
+priv fn fts_bm25(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
+    let stats = eval_expr(q, row, args[0], mut tmp)?
+    let weights: Vec<f64> = []
+    for i in 1..args.len {
+        let v = eval_expr(q, row, args[i], mut tmp)?
+        weights.push(printf_real(v, row.buf(q, tmp)))
+    }
+    if stats is .Null { return .Real(0.0) }
+    let b = val_bytes(stats, row.buf(q, tmp))
+    if b.len < 8 { fail Error.Corrupt }
+    let norm = std.f64.from_bits(std.bytes.load_u64_le(b, 0))
+    let score = 0.0
+    let at: u64 = 8
+    while at < b.len {
+        if b.len - at < 8 { fail Error.Corrupt }
+        let idf = std.f64.from_bits(std.bytes.load_u64_le(b, at))
+        let (count, next) = varint(b, at + 8)?
+        at = next
+        let freq = 0.0
+        for _ in 0..count {
+            let (col, after) = varint(b, at)?
+            at = after
+            freq += if col < weights.len() { weights[col] } else { 1.0 }
+        }
+        score += fts_term_score(idf, freq, norm)
+    }
+    math_result(-score)
+}

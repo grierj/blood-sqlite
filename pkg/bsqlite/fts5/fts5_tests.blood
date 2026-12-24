@@ -128,7 +128,7 @@ priv const FTS5_DDL_ERROR_CASES: [(str, Fts5ErrorKind); 18] = [
     ("CREATE VIRTUAL TABLE vt USING fts5(x, content='', contentless_delete=2)", .Sql),
     ("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', tokenize='unicode61 remove_diacritics 3')", .Sql),
     ("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', prefix='2')", .Unsupported),
-    ("CREATE VIRTUAL TABLE vt USING fts5(x UNINDEXED, content='t')", .Unsupported),
+    ("CREATE VIRTUAL TABLE vt USING fts5(x UNINDEXED extra, content='t')", .Unsupported),
     ("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', columnsize=0)", .Unsupported),
     ("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', detail=none)", .Unsupported),
     ("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', unknown_opt=1)", .Unsupported),
@@ -155,7 +155,7 @@ priv const FTS5_MATCH_ERROR_CASES: [(str, Fts5ErrorKind); 10] = [
     ("SELECT rowid FROM f WHERE f MATCH NULL", .Sql),
     ("SELECT rowid FROM f WHERE f MATCH '\"unterminated'", .Sql),
     ("SELECT rowid FROM f WHERE f MATCH '*'", .Sql),
-    ("SELECT rowid FROM f WHERE f MATCH 'a OR b'", .Unsupported),
+    ("SELECT rowid FROM f WHERE f MATCH 'a OR OR b'", .Sql),
     ("SELECT rowid FROM f WHERE f MATCH 'a NOT b'", .Unsupported),
     ("SELECT rowid FROM f WHERE f MATCH 'NEAR(a b)'", .Unsupported),
     ("SELECT rowid FROM f WHERE NOT (f MATCH 'a')", .Unsupported),
@@ -390,12 +390,14 @@ priv const FTS5_ATOMS: [Fts5Atom; 14] = [
     Fts5Atom { raw: "\u{0331}", kind: .Diacritic, folded: ["\u{0331}", "", ""] },
 ]
 
-priv const FTS5_UNSUPPORTED_MATCH_QUERIES: [str; 11] = [
-    "alpha OR beta", "alpha NOT beta", "NEAR", "(alpha)", "alpha)", "{a}",
-    "alpha}", "^alpha", "a:alpha", "alpha + beta", "-alpha",
+priv const FTS5_UNSUPPORTED_MATCH_QUERIES: [str; 7] = [
+    "alpha NOT beta", "NEAR", "{a}",
+    "alpha}", "^alpha", "alpha + beta", "-alpha",
 ]
 
-priv const FTS5_MALFORMED_MATCH_QUERIES: [str; 11] = [
+priv const FTS5_MALFORMED_MATCH_QUERIES: [str; 21] = [
+    "OR alpha", "alpha OR", "alpha AND OR beta", "alpha OR OR beta", "alpha OR* beta",
+    "alpha)", "(alpha", "()", "alpha (beta)", "(alpha) beta",
     "", "   ", "\"unterminated", "AND", "AND alpha", "alpha AND",
     "alpha AND AND beta", "AND*", "OR*", "NOT*", "alpha ! beta",
 ]
@@ -1038,7 +1040,6 @@ test "fts5: tombstone page shape, format constants, and pure helpers" {
     assert !fts_is_magic_rowid("id")
     assert fts_has_pos([0, 5, 12], 5)
     assert !fts_has_pos([0, 5, 12], 6)
-    assert_fts5_rows_eq("fts_intersect_ids", fts_intersect_ids([-5, 0, 2, 9], [-1, 0, 9, 10]).view_of(), [0, 9])
 
     // Prefix-compressed leaf term header decoding and bounds rejection.
     let leaf = FtsLeafPage {
@@ -1077,15 +1078,16 @@ test "fts5: tombstone page shape, format constants, and pure helpers" {
     let tokenizer = FtsTokenizer {}
     for bad in FTS5_UNSUPPORTED_MATCH_QUERIES {
         let q_ret: u64 = 0
-        assert (try fts_parse_match(tokenizer, bad, mut q_ret)) is .Err(.Unsupported)
+        assert (try fts_parse_match(tokenizer, [], bad, mut q_ret)) is .Err(.Unsupported)
     }
     for bad in FTS5_MALFORMED_MATCH_QUERIES {
         let q_ret: u64 = 0
-        assert (try fts_parse_match(tokenizer, bad, mut q_ret)) is .Err(.Sql)
+        assert (try fts_parse_match(tokenizer, [], bad, mut q_ret)) is .Err(.Sql)
     }
     // NEAR* carries a prefix marker, so it parses as an ordinary prefix term rather than NEAR().
     let near_ret: u64 = 0
-    let (near_phrases, near_empty) = fts_parse_match(tokenizer, "NEAR*", mut near_ret)?
+    let (near_expr, near_empty) = fts_parse_match(tokenizer, [], "NEAR*", mut near_ret)?
+    let near_phrases = near_expr.phrases
     assert !near_empty
     assert near_phrases.len() == 1
     assert near_phrases[0].prefix
@@ -1495,7 +1497,8 @@ test "seeded fts5: MATCH query parser matches reference grammar" (seed: u64) {
             if !group_has_term { want_empty = true }
         }
         let ret: u64 = 0
-        let (got, got_empty) = fts_parse_match(tokenizer, raw, mut ret)?
+        let (expr, got_empty) = fts_parse_match(tokenizer, [], raw, mut ret)?
+        let got = expr.phrases
         std.test.assert_msg(got_empty == want_empty, "empty flag for '$raw'")
         std.test.assert_msg(got.len() == want.len(), "phrase count for '$raw'")
         for i in 0..want.len() {
@@ -1849,7 +1852,7 @@ test "fts5: MATCH syntax, phrase prefix, unicode61, and error parity" {
         assert_fts5_error(mut db, "SELECT f1.rowid FROM f f1 JOIN f f2 ON f1.rowid = f2.rowid WHERE f MATCH '\"qux\"'", .Ambiguous)
         assert_fts5_ids(mut db, "SELECT f1.rowid FROM f f1 JOIN f f2 ON f1.rowid = f2.rowid WHERE f1.f MATCH '\"foo\"' AND f2.f MATCH '\"qux\"'", [], [3])?
 
-        // Error parity: NULL/empty/bad syntax -> Sql; OR/NOT/NEAR/non-FTS -> Unsupported.
+        // Malformed MATCH expressions fail Sql. NOT, NEAR and SQL-level OR remain unsupported.
         assert_fts5_error_cases(mut db, FTS5_MATCH_ERROR_CASES)
         assert_fts5_prepare_unsupported(mut db, "SELECT 1 MATCH 2")?
         assert_fts5_error(mut db, "SELECT id FROM docs WHERE a MATCH 'foo'", .Unsupported)
@@ -3236,6 +3239,119 @@ test "FTS5 drops empty phrases within each implicit AND group (#3355)" {
         }
         for term in ["\"foo\" AND \"-\"", "\"-\" \"-\" AND \"bar\"", "\"foo\" AND \"-\" AND \"bar\""] {
             assert fts5_row_count(mut db, "SELECT rowid FROM f WHERE f MATCH '$term'")? == 0
+        }
+    }
+}
+
+test "fts5: OR precedence, empty branches, duplicates and hidden rank" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        fts_t_exec(mut db, "CREATE VIRTUAL TABLE f USING fts5(id UnIndexed, body); INSERT INTO f VALUES('private','alpha beta'),('alpha','beta'),('key','alpha'),('key','charlie delta'),('key','alpha charlie')")?
+        let sql = "SELECT rowid FROM f WHERE f MATCH ? ORDER BY rowid"
+        for q in ["alpha OR beta", "\"alpha\" OR \"beta\"", "alp* OR bet*"] {
+            assert_fts5_match_ids(mut db, sql, q, [1,2,3,5])?
+        }
+        for q in ["\"\" OR alpha", "alpha OR \"-\"", "alpha OR alpha", "alpha OR beta AND \"\""] {
+            assert_fts5_match_ids(mut db, sql, q, [1,3,5])?
+        }
+        assert_fts5_match_ids(mut db, sql, "\"-\" OR \"-\"", [])?
+        assert_fts5_match_ids(mut db, sql, "alpha beta OR charlie delta", [1,4])?
+        assert_fts5_match_ids(mut db, sql, "alpha AND beta OR charlie", [1,4,5])?
+        assert_fts5_match_ids(mut db, sql, "alpha OR beta AND charlie", [1,3,5])?
+        assert_fts5_match_ids(mut db, sql, "(alpha OR beta) AND charlie", [5])?
+        assert_fts5_match_ids(mut db, sql, "private", [])?
+        assert_fts5_match_ids(mut db, sql, "id:alpha", [])?
+        assert_fts5_match_ids(mut db, sql, "id:alpha OR body:(beta OR delta)", [1,2,4])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE id MATCH 'alpha'", [], [])?
+        assert fts_t_str_at(mut db, "SELECT * FROM f WHERE f MATCH 'beta'", 0, 0)? == "private"
+        assert fts_t_str_at(mut db, "SELECT rank FROM f", 0, 0)? == "<NULL>"
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM f WHERE bm25(f)=0.0")? == 5
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'alpha' ORDER BY rank, rowid", [], [3,1,5])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'alpha' ORDER BY bm25(f) LIMIT 1", [], [3])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'alpha' AND body='alpha charlie' LIMIT 1", [], [5])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'alpha OR beta' AND rowid>1 ORDER BY rowid LIMIT 2 OFFSET 1", [], [3,5])?
+        assert db.query("SELECT * FROM f WHERE f MATCH 'delta'")?.rows[0].vals.len() == 2
+        fts_t_exec(mut db, "CREATE VIRTUAL TABLE cd USING fts5(id UNINDEXED,a,b,content='',contentless_delete=1); BEGIN; INSERT INTO cd VALUES('tea','tea',''),('two','tea',''),('three','','tea'); COMMIT; DELETE FROM cd WHERE rowid=1")?
+        assert_fts5_ids(mut db, "SELECT rowid FROM cd WHERE cd MATCH 't*' LIMIT 1", [], [2])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM cd WHERE cd MATCH 'tea' ORDER BY bm25(cd, 0, ?1, ?2)", [.Real(1.0), .Real(9.0)], [3,2])?
+        assert_fts5_ids(mut db, "SELECT rowid FROM cd WHERE cd MATCH 'tea' ORDER BY bm25(cd, 0, ?1, ?2)", [.Real(9.0), .Real(1.0)], [2,3])?
+    }
+}
+
+test "fts5: UNINDEXED shadow format and BM25 scores agree with stock in both directions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !fts_t_has_stock_fts5() { return }
+        let tmp = std.r#test.TempDir.with_prefix("fts5-score")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/score.db"
+        let ddl = "CREATE VIRTUAL TABLE f USING fts5(id UNINDEXED, title, body); INSERT INTO f VALUES('private','alpha','alpha beta')"
+        {
+            let db = Database.open_writer(path, dir)?
+            defer Database.close(move db)
+            fts_t_exec(mut db, ddl)?
+            assert fts_t_str_at(mut db, "SELECT hex(sz) FROM f_docsize", 0, 0)? == "000102"
+            assert fts_t_str_at(mut db, "SELECT hex(block) FROM f_data WHERE id=1", 0, 0)? == "01000102"
+        }
+        assert_fts5_stock_eq(path, "INSERT INTO f(f,rank) VALUES('integrity-check',1); SELECT id FROM f WHERE f MATCH 'alpha'", "private")?
+        for add in ["", "INSERT INTO f VALUES('alpha','beta','')", "INSERT INTO f VALUES('key','alpha beta','alpha alpha'),('key','alpine','blue'),('key','','blue'),('key','green','tea'),('key','','')"] {
+            if add.len > 0 { let _ = b8_stock(path, add)? }
+            for term in ["alpha", "alpha beta", "\"alpha beta\"", "al*", "alpha OR blue", "alpha beta OR blue", "alpha OR beta AND blue", "alpha OR \"-\"", "alpha AND \"\" OR beta", "title:alpha OR body:blue", "id:alpha"] {
+                let sql = "SELECT rowid, printf('%.14g',rank), printf('%.14g',bm25(f)), printf('%.14g',bm25(f,0,7.5,0.5)) FROM f WHERE f MATCH '$term' ORDER BY rank, rowid"
+                let want = b8_stock(path, sql)?
+                let got = b8_run(dir, path, sql)?
+                std.test.assert_msg(got == want, "MATCH $term: $got vs stock $want")
+            }
+        }
+        let repeated = "SELECT rowid, printf('%.14g',rank) FROM f WHERE f MATCH 'alpha' AND f MATCH 'alpha' ORDER BY rowid"
+        assert b8_run(dir, path, repeated)? == b8_stock(path, repeated)?
+        let stock = "$dir/stock.db"
+        let _ = b8_stock(stock, "$ddl; CREATE TABLE src(id, body); INSERT INTO src VALUES('secret','word'); CREATE VIRTUAL TABLE ext USING fts5(id UNINDEXED, body, content='src'); CREATE VIRTUAL TABLE cl USING fts5(id UNINDEXED, body, content='')")?
+        {
+            let db = Database.open_writer(stock, dir)?
+            defer Database.close(move db)
+            fts_t_exec(mut db, "DELETE FROM f WHERE rowid=1; INSERT INTO f VALUES('secret','new','word'); INSERT INTO ext VALUES('secret','word'); INSERT INTO cl VALUES('secret','word')")?
+            for t in ["ext", "cl", "f"] {
+                assert_fts5_ids(mut db, "SELECT rowid FROM $t WHERE $t MATCH 'secret'", [], [])?
+                assert_fts5_ids(mut db, "SELECT rowid FROM $t WHERE $t MATCH 'word' ORDER BY rank", [], [1])?
+            }
+            assert fts_t_str_at(mut db, "SELECT id FROM ext WHERE ext MATCH 'word'", 0, 0)? == "secret"
+            assert fts_t_str_at(mut db, "SELECT id FROM cl WHERE cl MATCH 'word'", 0, 0)? == "<NULL>"
+        }
+        assert_fts5_stock_eq(stock, "INSERT INTO f(f,rank) VALUES('integrity-check',1); INSERT INTO ext(ext,rank) VALUES('integrity-check',1); INSERT INTO cl(cl) VALUES('integrity-check'); SELECT hex(sz) FROM ext_docsize", "0001")?
+    }
+}
+
+test "fts5: limited exact and prefix scans skip continuation pages after live hits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !fts_t_has_stock_fts5() { return }
+        let tmp = std.r#test.TempDir.with_prefix("fts5-limit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/limit.db"
+        let _ = b8_stock(path, """
+            CREATE VIRTUAL TABLE s USING fts5(body);
+            WITH RECURSIVE nums(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM nums WHERE n<50000)
+            INSERT INTO s SELECT CASE WHEN n%2=0 THEN 'tea toast' ELSE 'tea' END FROM nums;
+            DELETE FROM s WHERE rowid<6;
+            INSERT INTO s(rowid,body) VALUES(1,'toast'),(3,'other');
+            """)?
+        for term in ["tea", "t*"] {
+            let db = Database.open(path)?
+            defer Database.close(move db)
+            let base = "SELECT rowid FROM s WHERE s MATCH '$term'"
+            let before = db.session.pager.bytes_read
+            if term == "tea" {
+                assert_fts5_ids(mut db, "$base LIMIT 3", [], [6,7,8])?
+            } else {
+                assert_fts5_ids(mut db, "$base ORDER BY rowid LIMIT 3", [], [1,6,7])?
+            }
+            let limited = db.session.pager.bytes_read - before
+            let full = db.session.pager.bytes_read
+            assert fts5_row_count(mut db, base)? >= 49995
+            let rest = db.session.pager.bytes_read - full
+            std.test.assert_msg(limited * 3 < rest, "$term limited $limited bytes, full scan read another $rest")
         }
     }
 }

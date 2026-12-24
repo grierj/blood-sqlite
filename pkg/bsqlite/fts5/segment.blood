@@ -267,25 +267,26 @@ priv fn fts_load_leaf(mut p: Pager, sh: FtsShadows, segid: u64, pgno: u64, mut d
     FtsLeafPage { bytes: raw, roff, sz, offs }
 }
 
-priv fn fts_idx_seek_pg(mut p: Pager, sh: FtsShadows, seg: FtsSeg, key: [u8], mut d: Decode) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn fts_idx_seek_pg(mut p: Pager, sh: FtsShadows, seg: FtsSeg, key: [u8], after: bool, mut d: Decode) -> u64 needs { std.sys.Fs } fails { Error } {
     let kv: Vec<OwnedVal> = [.Int(seg.segid.to_i64()), .Blob(own_bytes(key))]
     let kbuf = std.bytes.Bytes.new()
     put_record(kv.view_of(), 0, [], mut kbuf)?
-    let c = open_cursor(p, sh.idx, .Current, .Desc)
-    let .Some(pos) = seek(mut p, sh.idx, mut c, .Record(kbuf.view_of(), 2u32), .Lower, mut d)? else {
-        return seg.pgno_first
+    let fallback = if after { seg.pgno_last + 1 } else { seg.pgno_first }
+    let c = open_cursor(p, sh.idx, .Current, if after { .Asc } else { .Desc })
+    let .Some(pos) = seek(mut p, sh.idx, mut c, .Record(kbuf.view_of(), 2u32), if after { .Upper } else { .Lower }, mut d)? else {
+        return fallback
     }
     let data = payload_at(mut p, sh.idx, c, pos)?
     load_payload(mut p, .Current, data, mut d.bytes)?
     rec_fill(d.bytes.view_of(), 3, mut d.left)?
     let sv = rec_val(d.bytes.view_of(), d.left, 0)?
-    let .Int(got) = sv else { return seg.pgno_first }
-    if got != seg.segid.to_i64() { return seg.pgno_first }
+    let .Int(got) = sv else { return fallback }
+    if got != seg.segid.to_i64() { return fallback }
     let pv = rec_val(d.bytes.view_of(), d.left, 2)?
     let .Int(enc) = pv else { fail Error.Corrupt }
     if enc < 2 { fail Error.Corrupt }
     let pg = (enc >> 1i64).to_u64()
-    if pg < seg.pgno_first { seg.pgno_first } else if pg > seg.pgno_last { seg.pgno_last } else { pg }
+    if pg < seg.pgno_first { seg.pgno_first } else if pg > seg.pgno_last { if after { fallback } else { seg.pgno_last } } else { pg }
 }
 
 priv fn fts_dr_ensure(mut p: Pager, sh: FtsShadows, mut dr: FtsDocReader, mut d: Decode) -> bool needs { std.sys.Fs } fails { Error } {
@@ -371,111 +372,168 @@ priv fn fts_decode_term_hdr(page: FtsLeafPage, ti: u64, mut cur_term: Vec<u8>) -
     (at + n_suf, next_off)
 }
 
-priv fn fts_scan_segment(
-    mut p: Pager,
-    sh: FtsShadows,
-    seg: FtsSeg,
-    seg_rank: u32,
-    key: [u8],
-    is_prefix: bool,
-    keep_pos: bool,
-    mut retained: u64,
-    mut out: Vec<FtsRawPosting>,
-    mut d: Decode,
-) needs { std.sys.Fs } fails { Error } {
-    if seg.pgno_first == 0 || seg.pgno_first > seg.pgno_last { return }
-    let tomb = fts_tomb_cache_new(seg)
-    defer { fts_tomb_cache_release(mut tomb, mut retained) }
-    let pg = fts_idx_seek_pg(mut p, sh, seg, key, mut d)?
-    let page = fts_load_leaf(mut p, sh, seg.segid, pg, mut d)?
-    let ti: u64 = 0
-    let cur_term: Vec<u8> = []
-    loop {
-        while ti >= page.offs.len() {
-            if pg >= seg.pgno_last { return }
-            pg += 1
-            page = fts_load_leaf(mut p, sh, seg.segid, pg, mut d)?
-            ti = 0
-            cur_term.clear()
-        }
-        let (doc_start, next_off) = fts_decode_term_hdr(page, ti, mut cur_term)?
-        let want = false
-        let past = false
-        let tv = cur_term.view_of()
-        if is_prefix {
-            if std.bytes.starts_with(tv, key) { want = true }
-            else if std.slice.cmp<u8>(tv, key) is .Greater { past = true }
-        } else {
-            match std.slice.cmp<u8>(tv, key) {
-                .Equal => want = true,
-                .Greater => past = true,
-                .Less => (),
-            }
-        }
-        if past { return }
-        if !want {
-            ti += 1
-            continue
-        }
+/// One cursor per matching term and segment. The heap orders postings by
+/// rowid, then token and term, then newest segment first. Prefix expansions
+/// share a row, but a deletion shadows only the same term.
+priv struct FtsPostingCursor {
+    dr: FtsDocReader,
+    token: u64,
+    term: Vec<u8>,
+    segment: u64,
+    rowid: i64 = 0,
+    first: bool = true,
+}
 
-        let start_pg = pg
-        let can_cont = ti + 1 == page.offs.len() && pg < seg.pgno_last
-        let dr = FtsDocReader {
-            segid: seg.segid, pgno_last: seg.pgno_last, pg, page: move page,
-            pos: doc_start, end: next_off, can_continue: can_cont,
-            on_cont: false, cont_roff: 0,
-        }
-        let first_row = true
-        let prev_rowid: i64 = 0
-        while fts_dr_ensure(mut p, sh, mut dr, mut d)? {
-            let is_abs = first_row || (dr.on_cont && dr.pos == dr.cont_roff)
-            let delta = fts_dr_varint(mut p, sh, mut dr, mut d)?
-            let rowid = if is_abs { delta.to_i64() } else { prev_rowid.wrapping_add(delta.to_i64()) }
-            if !first_row && rowid <= prev_rowid { fail Error.Corrupt }
-            if dr.on_cont && is_abs { dr.on_cont = false }
-            prev_rowid = rowid
-            first_row = false
-            let sz_del = fts_dr_varint(mut p, sh, mut dr, mut d)?
-            let is_del = (sz_del & 1u64) != 0u64
-            let pos_len = sz_del >> 1u64
-            if pos_len == 0 && !is_del { fail Error.Corrupt }
-            if pos_len > MAX_RETAINED { fail Error.Corrupt }
-            let has_pos = pos_len > 0u64
-            let dead = tomb.n_pg > 0 && fts_tomb_is_deleted(mut p, sh, mut tomb, rowid, mut retained, mut d)?
-            let keep_here = !dead && keep_pos && has_pos
-            let poslist: Vec<u8> = []
-            let add_bytes = if keep_here { pos_len } else { 0u64 }
-            if !dead {
-                charge(mut retained, 64 + cur_term.len())?
-                if add_bytes > MAX_RETAINED || retained > MAX_RETAINED - add_bytes { fail Error.ResourceLimit }
-            }
-            fts_dr_bytes(mut p, sh, mut dr, pos_len, keep_here, mut poslist, mut d)?
-            if dead { continue }
-            charge(mut retained, poslist.len())?
-            out.push(FtsRawPosting {
-                term: cur_term.clone(), rowid, seg_rank, delete: is_del, has_pos, poslist,
-            })
-        }
-        if !is_prefix { return }
-        page = move dr.page
-        if dr.pg != start_pg {
-            pg = dr.pg
-            ti = 0
-            cur_term.clear()
-        } else {
-            ti += 1
-        }
+priv struct FtsStreams {
+    lists: Vec<FtsPostingCursor> = [],
+    heap: Vec<u64> = [],
+    pending: Vec<u64> = [],
+    tombs: Vec<FtsTombCache> = [],
+}
+
+priv fn fts_post_before(a: FtsPostingCursor, b: FtsPostingCursor) -> bool {
+    if a.rowid != b.rowid { return a.rowid < b.rowid }
+    if a.token != b.token { return a.token < b.token }
+    match std.slice.cmp<u8>(a.term.view_of(), b.term.view_of()) {
+        .Less => true,
+        .Greater => false,
+        .Equal => a.segment < b.segment,
     }
 }
 
-priv fn fts_cmp_raw(a: FtsRawPosting, b: FtsRawPosting) -> std.Ordering {
-    match std.slice.cmp<u8>(a.term.view_of(), b.term.view_of()) {
-        .Equal => match a.rowid.cmp(b.rowid) {
-            .Equal => a.seg_rank.cmp(b.seg_rank),
-            ord => ord,
-        },
-        ord => ord,
+priv fn FtsStreams.push_head(mut streams: FtsStreams, idx: u64) {
+    let at = streams.heap.len()
+    streams.heap.push(idx)
+    while at > 0 {
+        let parent = (at - 1) / 2
+        let other = streams.heap[parent]
+        if !fts_post_before(streams.lists[idx], streams.lists[other]) { break }
+        streams.heap[at] = other
+        at = parent
     }
+    streams.heap[at] = idx
+}
+
+priv fn FtsStreams.pop_head(mut streams: FtsStreams) -> u64 fails { Error } {
+    let idx = streams.heap[0]
+    let .Ok(last) = try streams.heap.pop() else { fail Error.Corrupt }
+    let n = streams.heap.len()
+    if n == 0 { return idx }
+    let at: u64 = 0
+    while at * 2 + 1 < n {
+        let child = at * 2 + 1
+        if child + 1 < n && fts_post_before(streams.lists[streams.heap[child + 1]], streams.lists[streams.heap[child]]) {
+            child += 1
+        }
+        if !fts_post_before(streams.lists[streams.heap[child]], streams.lists[last]) { break }
+        streams.heap[at] = streams.heap[child]
+        at = child
+    }
+    streams.heap[at] = last
+    idx
+}
+
+priv fn fts_scan_segment(mut p: Pager, sh: FtsShadows, seg: FtsSeg, segment: u64, token: u64,
+                         key: [u8], prefix: bool, mut streams: FtsStreams, mut retained: u64,
+                         mut d: Decode) needs { std.sys.Fs } fails { Error } {
+    let pg = fts_idx_seek_pg(mut p, sh, seg, key, false, mut d)?
+    let term: Vec<u8> = []
+    while pg <= seg.pgno_last {
+        let page = fts_load_leaf(mut p, sh, seg.segid, pg, mut d)?
+        for ti in 0..page.offs.len() {
+            let (start, end) = fts_decode_term_hdr(page, ti, mut term)?
+            let tv = term.view_of()
+            if std.slice.cmp<u8>(tv, key) is .Less { continue }
+            if !std.bytes.starts_with(tv, key) || (!prefix && tv.len != key.len) { return }
+            // Keep just this doclist's bytes when many terms share a page.
+            charge(mut retained, 256 + term.len() + end - start)?
+            let dr = FtsDocReader {
+                segid: seg.segid, pgno_last: seg.pgno_last, pg,
+                page: FtsLeafPage { bytes: own_bytes(page.bytes.view_of()[start..end]), roff: 0, sz: end - start, offs: [] },
+                pos: 0, end: end - start, can_continue: ti + 1 == page.offs.len() && pg < seg.pgno_last,
+                on_cont: false, cont_roff: 0,
+            }
+            streams.pending.push(streams.lists.len())
+            streams.lists.push(FtsPostingCursor { dr, token, term: term.clone(), segment })
+            if !prefix { return }
+        }
+        if pg == seg.pgno_last { return }
+        // %_idx has a separator only for pages starting new terms. Jump
+        // over continuation pages without traversing the rest of a doclist.
+        let next = fts_idx_seek_pg(mut p, sh, seg, term.view_of(), true, mut d)?
+        if next <= pg { fail Error.Corrupt }
+        pg = next
+    }
+}
+
+priv fn fts_next_head(mut p: Pager, sh: FtsShadows, mut list: FtsPostingCursor, mut d: Decode) -> bool needs { std.sys.Fs } fails { Error } {
+    if !fts_dr_ensure(mut p, sh, mut list.dr, mut d)? { return false }
+    let absolute = list.first || (list.dr.on_cont && list.dr.pos == list.dr.cont_roff)
+    let delta = fts_dr_varint(mut p, sh, mut list.dr, mut d)?.to_i64()
+    let id = if absolute { delta } else { list.rowid.wrapping_add(delta) }
+    if !list.first && id <= list.rowid { fail Error.Corrupt }
+    if absolute { list.dr.on_cont = false }
+    list.first = false
+    list.rowid = id
+    true
+}
+
+priv struct FtsTokenState {
+    col: Option<u32>,
+    need_pos: bool,
+    found: bool = false,
+    positions: Vec<u64> = [],
+}
+
+/// Advance only after the caller requests another row, so the last accepted
+/// row never causes a read of the next continuation page.
+priv fn fts_next_hit(mut p: Pager, sh: FtsShadows, mut streams: FtsStreams, mut tokens: Vec<FtsTokenState>,
+                     mut buf: Vec<u8>, mut retained: u64, mut d: Decode) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    while streams.pending.len() > 0 {
+        let .Ok(idx) = try streams.pending.pop() else { fail Error.Corrupt }
+        retained -= streams.lists[idx].dr.page.bytes.len()
+        if fts_next_head(mut p, sh, mut streams.lists[idx], mut d)? {
+            charge(mut retained, streams.lists[idx].dr.page.bytes.len())?
+            streams.push_head(idx)
+        } else {
+            streams.lists[idx].dr.page.bytes = []
+        }
+    }
+    if streams.heap.is_empty() { return .None }
+    let id = streams.lists[streams.heap[0]].rowid
+    for token in mut tokens {
+        token.found = false
+        token.positions.clear()
+    }
+    let prev: Option<u64> = .None
+    let pos_bytes: u64 = 0
+    while streams.heap.len() > 0 && streams.lists[streams.heap[0]].rowid == id {
+        let idx = streams.pop_head()?
+        let ti = streams.lists[idx].token
+        let si = streams.lists[idx].segment
+        let shadowed = prev is .Some(j) && streams.lists[j].token == ti &&
+            std.slice.cmp<u8>(streams.lists[j].term.view_of(), streams.lists[idx].term.view_of()) is .Equal
+        let dead = shadowed || fts_tomb_is_deleted(mut p, sh, mut streams.tombs[si], id, mut retained, mut d)?
+        if !dead { prev = .Some(idx) }
+        let old = streams.lists[idx].dr.page.bytes.len()
+        let sz = fts_dr_varint(mut p, sh, mut streams.lists[idx].dr, mut d)?
+        let len = sz >> 1u64
+        if sz == 0 || len > MAX_RETAINED { fail Error.Corrupt }
+        let keep = !dead && (tokens[ti].need_pos || tokens[ti].col is .Some)
+        if keep && len > MAX_RETAINED - retained { fail Error.ResourceLimit }
+        buf.clear()
+        fts_dr_bytes(mut p, sh, mut streams.lists[idx].dr, len, keep, mut buf, mut d)?
+        retained -= old
+        charge(mut retained, streams.lists[idx].dr.page.bytes.len())?
+        streams.pending.push(idx)
+        if dead || len == 0 { continue }
+        let col = tokens[ti].col
+        let collect = tokens[ti].need_pos
+        if !keep || fts_decode_poslist(buf.view_of(), col, collect, mut pos_bytes, mut tokens[ti].positions)? {
+            tokens[ti].found = true
+        }
+    }
+    .Some(id)
 }
 
 priv fn fts_decode_poslist(poslist: [u8], col_filter: Option<u32>, collect: bool, mut retained: u64, mut out: Vec<u64>) -> bool fails { Error } {

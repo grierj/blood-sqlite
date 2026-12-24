@@ -5,7 +5,7 @@ namespace bsqlite
 //
 // Supported DDL:
 //   CREATE VIRTUAL TABLE [IF NOT EXISTS] [main.]name USING fts5(
-//       col1, col2, ...
+//       col1 [UNINDEXED], col2 [UNINDEXED], ...
 //       [, content='' | content='base_table']
 //       [, content_rowid='id_col']
 //       [, contentless_delete=0 | 1]
@@ -42,6 +42,7 @@ priv enum FtsContent {
 struct FtsTable {
     name: str,
     cols: Vec<str>,
+    unindexed: Vec<bool>,
     content: FtsContent,
     content_rowid: str,
     tokenizer: FtsTokenizer = FtsTokenizer {},
@@ -82,6 +83,8 @@ priv struct FtsSourcePlan {
     /// Bytes charged to `Scope.retained` for `queries` (stored on `plans[0]`, refunded in `run_query`).
     query_retained: u64 = 0,
     need_cols: Vec<bool>,
+    need_rank: bool = false,
+    bm25: bool = false,
     rowid_preds: Vec<FtsRowidPred> = [],
     /// Pushed single-source `(offset, limit, desc)` slice in `rowid` order;
     /// when set, `q.offset` is cleared to `0` so skipped rows are not projected.
@@ -139,17 +142,9 @@ priv struct FtsAvg {
 }
 
 priv struct FtsPhrase {
+    col: Option<u32>,
     tokens: Vec<Vec<u8>>,
     prefix: bool,
-}
-
-priv struct FtsRawPosting {
-    term: Vec<u8>,
-    rowid: i64,
-    seg_rank: u32,
-    delete: bool,
-    has_pos: bool,
-    poslist: Vec<u8>,
 }
 
 /// One posting per distinct (term, rowid). The previous posting's end
@@ -167,12 +162,6 @@ priv struct FtsTerms {
     priv posts: Vec<FtsPosting> = [],
     priv positions: std.bytes.Bytes = std.bytes.Bytes.new(),
     priv delete: bool = false,
-}
-
-priv struct FtsTokenHit {
-    rowid: i64,
-    /// Packed `(col << 32) | pos` when phrase/column filtering needs positions.
-    positions: Vec<u64>,
 }
 
 @derive(Copy)
@@ -651,6 +640,7 @@ priv fn fts_parse_ddl_if(sql: str) -> (FtsTable, bool) fails { Error } {
     let items = split_items(b, open.off + 1, close)
     if items.len() == 0 { fail Error.Unsupported }
     let cols: Vec<str> = []
+    let unindexed: Vec<bool> = []
     let content = ""
     let has_content = false
     let content_rowid = "rowid"
@@ -707,7 +697,13 @@ priv fn fts_parse_ddl_if(sql: str) -> (FtsTable, bool) fails { Error } {
                 fail Error.Unsupported
             }
         } else {
-            if t1.kind != TK_END && t1.off < item.1 { fail Error.Unsupported }
+            let skip = t1.kind != TK_END && t1.off < item.1
+            if skip {
+                if !tok_is(b, id.take(), "unindexed") { fail Error.Unsupported }
+                let extra = id.peek()
+                if extra.kind != TK_END && extra.off < item.1 { fail Error.Unsupported }
+            }
+            unindexed.push(skip)
             let col = span_text(b, t0)
             if col.len == 0 || name_eq(col, name) || name_eq(col, "rank") ||
                 name_eq(col, "rowid") || name_eq(col, "_rowid_") || name_eq(col, "oid") {
@@ -738,7 +734,7 @@ priv fn fts_parse_ddl_if(sql: str) -> (FtsTable, bool) fails { Error } {
     if content_rowid.len == 0 { content_rowid = "rowid" }
     let canonical = ddl_canonical("CREATE VIRTUAL TABLE ", raw_text(b, q.name), b[tok_after(q.name)..(close + 1)])?
     let shape = fts_build_shape(name, cols.view_of())
-    (FtsTable { name, cols, content: move mode, content_rowid, tokenizer, sql: canonical, shape }, optional)
+    (FtsTable { name, cols, unindexed, content: move mode, content_rowid, tokenizer, sql: canonical, shape }, optional)
 }
 
 priv fn fts_parse_ddl(sql: str) -> FtsTable fails { Error } {

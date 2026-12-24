@@ -7692,3 +7692,44 @@ test "writer admission leaves sparse, nullable and partial indexes for ordinary 
         assert fd_ok(mut db)?
     }
 }
+
+test "bind_owned keeps overflow INSERT bindings through reset and RETURNING" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(tag TEXT, b BLOB NOT NULL); BEGIN")?
+        let st = db.prepare("INSERT INTO t VALUES(?1,?2)")?
+        let run = try {
+            st.bind_owned(1, OwnedVal.text("bound"))?
+            st.bind_owned(2, .Blob(Vec.filled(262144, 97u8)))?
+            assert (try st.bind_owned(0, .Null)) is .Err(.Usage)
+            assert fd_try(mut st, mut db)?
+            for _ in 0..2 {
+                assert fd_step(mut st, mut db)? == .Done
+                assert st.retained == 262149
+            }
+            st.bind_owned(2, .Real(std.f64.NAN))?
+            assert st.retained == 5 && st.values[1] is .Null
+            assert (try st.step(mut db)) is .Err(.Constraint)
+            assert (try st.reset(mut db)) is .Err(.Constraint)
+        }
+        test_close_statement(move st, mut db)
+        if run is .Err(e) { fail e }
+        assert connection_int(mut db, "SELECT count(*) FROM t WHERE length(b)=262144 AND tag='bound' AND substr(b,-1)=x'61'")? == 3
+        let _ = db.exec("CREATE TABLE log(n); CREATE TRIGGER ai AFTER INSERT ON t BEGIN INSERT INTO log VALUES(length(new.b)); END")?
+        let ret = db.prepare("INSERT INTO t(b) VALUES(?) RETURNING length(b)")?
+        let again = try {
+            ret.bind_owned(1, .Blob(Vec.filled(262144, 42u8)))?
+            for _ in 0..2 {
+                assert ret.step(mut db)? == .Row && test_integer(ret, 0)? == 262144
+                assert (try ret.bind_owned(1, .Null)) is .Err(.Usage)
+                assert ret.step(mut db)? == .Done
+                ret.reset(mut db)?
+            }
+        }
+        checked_finish(move ret, mut db)?
+        if again is .Err(e) { fail e }
+        assert connection_int(mut db, "SELECT sum(n) FROM log")? == 524288
+        let _ = db.exec("COMMIT")?
+    }
+}

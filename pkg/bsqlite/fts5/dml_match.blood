@@ -49,18 +49,18 @@ priv fn fts_index_column(cfg: FtsTokenizer, raw: [u8], col: u32, mut terms: FtsT
     }
 }
 
-priv fn fts_build_doc_terms(tok_cfg: FtsTokenizer, rowid: i64, vals: [OwnedVal], ncols: u64, mut terms: FtsTerms, mut lens: Vec<u64>) -> u64 fails { Error } {
+priv fn fts_build_doc_terms(ft: FtsTable, rowid: i64, vals: [OwnedVal], mut terms: FtsTerms, mut lens: Vec<u64>) -> u64 fails { Error } {
     let occs: Vec<FtsDocTok> = []
     let retained: u64 = 0
     // Even a tokenless document changes the averages and must be flushed.
     let bytes: u64 = 1
-    for ci in 0..ncols {
+    for ci in 0..ft.cols.len() {
         let start = occs.len()
-        if ci < vals.len {
+        if !ft.unindexed[ci] && ci < vals.len {
             match vals[ci] {
-                .Text(raw) | .Blob(raw) => fts_index_column(tok_cfg, raw.view_of(), ci.to_u32(), mut terms, mut occs, mut retained, mut bytes)?,
+                .Text(raw) | .Blob(raw) => fts_index_column(ft.tokenizer, raw.view_of(), ci.to_u32(), mut terms, mut occs, mut retained, mut bytes)?,
                 .Null => (),
-                _ => fts_index_column(tok_cfg, fts_val_text_bytes(vals[ci]), ci.to_u32(), mut terms, mut occs, mut retained, mut bytes)?,
+                _ => fts_index_column(ft.tokenizer, fts_val_text_bytes(vals[ci]), ci.to_u32(), mut terms, mut occs, mut retained, mut bytes)?,
             }
         }
         lens.push(occs.len() - start)
@@ -141,7 +141,7 @@ priv fn fts_insert_row(
         fail Error.Constraint
     }
     let lens: Vec<u64> = Vec.with_capacity(ncols)
-    let bytes = fts_build_doc_terms(ft.tokenizer, id, row.vals.view_of(), ncols, mut terms, mut lens)?
+    let bytes = fts_build_doc_terms(ft, id, row.vals.view_of(), mut terms, mut lens)?
     if avg.n_row >= std.i64.MAX.to_u64() { fail Error.Full }
     avg.n_row += 1
     let ci: u64 = 0
@@ -233,7 +233,7 @@ priv fn fts_apply_insert(
                     }
                     let lens: Vec<u64> = Vec.with_capacity(ncols)
                     let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
-                    let _ = fts_build_doc_terms(ft.tokenizer, id, row.vals.view_of(), ncols, mut terms, mut lens)?
+                    let _ = fts_build_doc_terms(ft, id, row.vals.view_of(), mut terms, mut lens)?
                     let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
                     if avg.n_row < 1 { fail Error.Corrupt }
                     let ci: u64 = 0
@@ -308,7 +308,7 @@ priv fn fts_apply_delete(
             }
             let lens: Vec<u64> = Vec.with_capacity(ncols)
             let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
-            let _ = fts_build_doc_terms(ft.tokenizer, id, vals.view_of(), ncols, mut terms, mut lens)?
+            let _ = fts_build_doc_terms(ft, id, vals.view_of(), mut terms, mut lens)?
             let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
             if avg.n_row < 1 { fail Error.Corrupt }
             let ci: u64 = 0
@@ -339,175 +339,170 @@ priv fn fts_is_q_bare(c: u8) -> bool {
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == 26u8 || c >= 0x80u8
 }
 
-/// Parse an FTS5 `MATCH` query (quoted/bare space- or `AND`-separated terms with
-/// optional trailing `*` prefix marker). Empty/malformed queries fail `Sql`;
-/// `OR`/`NOT`/`NEAR` and unsupported syntax fail `Unsupported`.
-priv fn fts_parse_match(tok_cfg: FtsTokenizer, raw: [u8], mut retained: u64) -> (Vec<FtsPhrase>, bool) fails { Error } {
-    let phrases: Vec<FtsPhrase> = []
-    let saw_any = false
-    let pending_and = false
-    let group_hit = false
-    let force_empty = false
-    let i: u64 = 0
-    while i < raw.len {
-        while i < raw.len && fts_is_q_space(raw[i]) { i += 1 }
-        if i >= raw.len { break }
+/// Postfix operations keep evaluation iterative even for long chains. An
+/// implicit group discards empty phrases unless every phrase is empty.
+@derive(Copy)
+priv enum FtsOp { Phrase, Empty, And, Or }
+
+priv struct FtsExpression {
+    phrases: Vec<FtsPhrase> = [],
+    ops: Vec<FtsOp> = [],
+}
+
+priv fn fts_skip_space(raw: [u8], mut i: u64) {
+    while i < raw.len && fts_is_q_space(raw[i]) { i += 1 }
+}
+
+priv enum FtsAtom {
+    Word(FtsPhrase),
+    Open(Option<u32>),
+    Close,
+    And,
+    Or,
+    End,
+}
+
+priv fn fts_query_column(cols: [str], word: [u8]) -> u32 fails { Error } {
+    let name = std.text.from_utf8_slice(word) ?? ""
+    for i in 0..cols.len {
+        if name_eq(name, cols[i]) { return i.to_u32() }
+    }
+    fail Error.Sql { at: 0 }
+}
+
+/// A nested column restriction can only narrow the enclosing scope.
+priv fn fts_column_scope(outer: Option<u32>, inner: Option<u32>) -> Option<u32> {
+    let .Some(col) = inner else { return outer }
+    if outer is .Some(prior) && prior != col { return .Some(std.u32.MAX) }
+    inner
+}
+
+priv fn fts_query_atom(cfg: FtsTokenizer, cols: [str], raw: [u8], mut i: u64, mut retained: u64) -> FtsAtom fails { Error } {
+    let col: Option<u32> = .None
+    loop {
+        fts_skip_space(raw, mut i)
+        if i == raw.len {
+            if col is .Some { fail Error.Sql { at: 0 } }
+            return .End
+        }
         let c = raw[i]
-        if c == '"' {
-            i += 1
-            let inner: Vec<u8> = []
-            let closed = false
-            while i < raw.len {
-                if raw[i] == '"' {
-                    if i + 1 < raw.len && raw[i + 1] == '"' {
-                        if retained > MAX_RETAINED || inner.len() >= MAX_RETAINED - retained {
-                            fail Error.ResourceLimit
-                        }
-                        inner.push('"')
-                        i += 2
-                    } else {
-                        i += 1
-                        closed = true
-                        break
-                    }
-                } else {
-                    if retained > MAX_RETAINED || inner.len() >= MAX_RETAINED - retained {
-                        fail Error.ResourceLimit
-                    }
-                    inner.push(raw[i])
-                    i += 1
-                }
-            }
-            if !closed { fail Error.Sql { at: 0 } }
-            while i < raw.len && fts_is_q_space(raw[i]) { i += 1 }
-            let prefix = false
-            if i < raw.len && raw[i] == '*' {
-                prefix = true
-                i += 1
-            }
-            let toks: Vec<Vec<u8>> = []
-            if inner.len() > 0 { fts_tokenize_with(tok_cfg, inner.view_of(), mut toks, mut retained)? }
-            if toks.len() > 0 {
-                charge(mut retained, 32)?
-                if retained > MAX_RETAINED { fail Error.ResourceLimit }
-                phrases.push(FtsPhrase { tokens: move toks, prefix })
-                group_hit = true
-            }
-            saw_any = true
-            pending_and = false
-        } else if c == '*' {
-            fail Error.Sql { at: 0 }
-        } else if c == '(' || c == ')' || c == '{' || c == '}' || c == '^' || c == ':' || c == '+' || c == '-' {
-            fail Error.Unsupported
-        } else if fts_is_q_bare(c) {
+        if c == '(' { i += 1; return .Open(col) }
+        if c == ')' && col is .None { i += 1; return .Close }
+        let tokens: Vec<Vec<u8>> = []
+        if fts_is_q_bare(c) {
             let start = i
             while i < raw.len && fts_is_q_bare(raw[i]) { i += 1 }
             let word = raw[start..i]
-            while i < raw.len && fts_is_q_space(raw[i]) { i += 1 }
-            let prefix = false
-            if i < raw.len && raw[i] == '*' {
-                prefix = true
-                i += 1
+            fts_skip_space(raw, mut i)
+            let star = i < raw.len && raw[i] == '*'
+            if mu_bytes(word, b"AND") || mu_bytes(word, b"OR") || mu_bytes(word, b"NOT") {
+                if star || col is .Some { fail Error.Sql { at: 0 } }
+                if mu_bytes(word, b"NOT") { fail Error.Unsupported }
+                return if mu_bytes(word, b"AND") { .And } else { .Or }
             }
-            let ws = std.text.from_utf8_slice(word) ?? ""
-            if ws == "AND" {
-                if prefix || !saw_any || pending_and { fail Error.Sql { at: 0 } }
-                // Implicit AND binds first. Only a whole empty group fails.
-                if !group_hit { force_empty = true }
-                group_hit = false
-                pending_and = true
+            if i < raw.len && raw[i] == ':' && col is .None {
+                col = .Some(fts_query_column(cols, word)?)
+                i += 1
                 continue
             }
-            if ws == "OR" || ws == "NOT" {
-                if prefix { fail Error.Sql { at: 0 } }
-                fail Error.Unsupported
+            if mu_bytes(word, b"NEAR") && !star { fail Error.Unsupported }
+            fts_tokenize_with(cfg, word, mut tokens, mut retained)?
+        } else if c == '"' {
+            i += 1
+            let inner: Vec<u8> = []
+            loop {
+                if i == raw.len { fail Error.Sql { at: 0 } }
+                let byte = raw[i]
+                i += 1
+                if byte == '"' {
+                    if i == raw.len || raw[i] != '"' { break }
+                    i += 1
+                }
+                if inner.len() >= MAX_RETAINED - retained { fail Error.ResourceLimit }
+                inner.push(byte)
             }
-            if !prefix && ws == "NEAR" { fail Error.Unsupported }
-            let toks: Vec<Vec<u8>> = []
-            fts_tokenize_with(tok_cfg, word, mut toks, mut retained)?
-            if toks.len() > 0 {
-                charge(mut retained, 32)?
-                if retained > MAX_RETAINED { fail Error.ResourceLimit }
-                phrases.push(FtsPhrase { tokens: move toks, prefix })
-                group_hit = true
+            fts_skip_space(raw, mut i)
+            if i < raw.len && raw[i] == ':' && col is .None {
+                col = .Some(fts_query_column(cols, inner.view_of())?)
+                i += 1
+                continue
             }
-            saw_any = true
-            pending_and = false
-        } else {
-            fail Error.Sql { at: 0 }
-        }
+            fts_tokenize_with(cfg, inner.view_of(), mut tokens, mut retained)?
+        } else if c == '{' || c == '}' || c == '^' || c == '+' || c == '-' {
+            fail Error.Unsupported
+        } else { fail Error.Sql { at: 0 } }
+        let prefix = i < raw.len && raw[i] == '*'
+        if prefix { i += 1 }
+        return .Word(FtsPhrase { tokens, prefix, col })
     }
-    if !saw_any || pending_and { fail Error.Sql { at: 0 } }
-    (phrases, force_empty || !group_hit)
 }
 
-priv fn fts_cmp_hit(a: FtsTokenHit, b: FtsTokenHit) -> std.Ordering { a.rowid.cmp(b.rowid) }
+priv fn fts_parse_group(cfg: FtsTokenizer, cols: [str], raw: [u8], mut i: u64, depth: u32, scope: Option<u32>,
+                        mut expr: FtsExpression, mut retained: u64) -> bool fails { Error } {
+    if depth >= MAX_EXPR_DEPTH { fail Error.ResourceLimit }
+    let any_branch = false
+    let have_branch = false
+    let possible = true
+    let have_group = false
+    let have_word = false
+    let grouped = false
+    let nonempty = false
+    loop {
+        let atom = fts_query_atom(cfg, cols, raw, mut i, mut retained)?
+        match move atom {
+            .Word(phrase) => {
+                if grouped { fail Error.Sql { at: 0 } }
+                have_word = true
+                if phrase.tokens.is_empty() { continue }
+                charge(mut retained, 48)?
+                phrase.col = fts_column_scope(scope, phrase.col)
+                expr.phrases.push(move phrase)
+                expr.ops.push(.Phrase)
+                if nonempty { expr.ops.push(.And) }
+                nonempty = true
+            }
+            .Open(col) => {
+                if have_word { fail Error.Sql { at: 0 } }
+                nonempty = fts_parse_group(cfg, cols, raw, mut i, depth + 1, fts_column_scope(scope, col), mut expr, mut retained)?
+                have_word = true
+                grouped = true
+            }
+            op => {
+                if !have_word { fail Error.Sql { at: 0 } }
+                if !nonempty && !grouped {
+                    charge(mut retained, 2)?
+                    expr.ops.push(.Empty)
+                }
+                if have_group { expr.ops.push(.And) }
+                possible = possible && nonempty
+                have_word = false
+                grouped = false
+                nonempty = false
+                have_group = true
+                if op is .And { continue }
+                if have_branch { expr.ops.push(.Or) }
+                any_branch = any_branch || possible
+                if op is .Or {
+                    have_branch = true
+                    have_group = false
+                    possible = true
+                    continue
+                }
+                if (op is .Close) != (depth > 0) { fail Error.Sql { at: 0 } }
+                return any_branch
+            }
+        }
+    }
+}
+
+priv fn fts_parse_match(cfg: FtsTokenizer, cols: [str], raw: [u8], mut retained: u64) -> (FtsExpression, bool) fails { Error } {
+    let expr = FtsExpression {}
+    let i: u64 = 0
+    let possible = fts_parse_group(cfg, cols, raw, mut i, 0, .None, mut expr, mut retained)?
+    (move expr, !possible)
+}
+
 priv fn fts_cmp_u64(a: u64, b: u64) -> std.Ordering { a.cmp(b) }
-
-priv fn fts_lookup_token(
-    mut p: Pager,
-    sh: FtsShadows,
-    segs: [FtsSeg],
-    key: [u8],
-    is_prefix: bool,
-    col_filter: Option<u32>,
-    want_pos: bool,
-    mut d: Decode,
-) -> Vec<FtsTokenHit> needs { std.sys.Fs } fails { Error } {
-    let keep_pos = want_pos || col_filter is .Some
-    let raw: Vec<FtsRawPosting> = []
-    let retained: u64 = 0
-    let si: u64 = 0
-    while si < segs.len {
-        fts_scan_segment(mut p, sh, segs[si], si.to_u32(), key, is_prefix, keep_pos, mut retained, mut raw, mut d)?
-        si += 1
-    }
-    if raw.len() == 0 { return [] }
-    raw.sort_by(fts_cmp_raw)
-    let hits: Vec<FtsTokenHit> = []
-    let has_prev = false
-    let prev_term: Vec<u8> = []
-    let prev_rowid: i64 = 0
-    for r in move raw {
-        let same_key = has_prev && r.rowid == prev_rowid &&
-            (std.slice.cmp<u8>(r.term.view_of(), prev_term.view_of()) is .Equal)
-        if same_key { continue }
-        has_prev = true
-        prev_term = r.term
-        prev_rowid = r.rowid
-        // In FTS5 v4, bit 0 marks an override/delete of older segments; an entry
-        // is live whenever its position list is non-empty (e.g. merged UPDATEs).
-        if !r.has_pos { continue }
-        let positions: Vec<u64> = []
-        if keep_pos {
-            let ok = fts_decode_poslist(r.poslist.view_of(), col_filter, want_pos, mut retained, mut positions)?
-            if !ok { continue }
-        }
-        charge(mut retained, 48)?
-        if retained > MAX_RETAINED { fail Error.ResourceLimit }
-        hits.push(FtsTokenHit { rowid: r.rowid, positions })
-    }
-    if hits.len() <= 1 { return hits }
-    hits.sort_by(fts_cmp_hit)
-    let merged: Vec<FtsTokenHit> = []
-    for h in move hits {
-        if merged.len() > 0 && merged[merged.len() - 1].rowid == h.rowid {
-            if want_pos {
-                for ps in h.positions { merged[merged.len() - 1].positions.push(ps) }
-            }
-        } else {
-            merged.push(move h)
-        }
-    }
-    if want_pos {
-        let mi: u64 = 0
-        while mi < merged.len() {
-            merged[mi].positions.sort_by(fts_cmp_u64)
-            mi += 1
-        }
-    }
-    merged
-}
 
 priv fn fts_has_pos(sorted: [u64], target: u64) -> bool {
     let lo: u64 = 0
@@ -521,75 +516,65 @@ priv fn fts_has_pos(sorted: [u64], target: u64) -> bool {
     false
 }
 
-priv fn fts_eval_phrase(
-    mut p: Pager,
-    sh: FtsShadows,
-    segs: [FtsSeg],
-    phrase: FtsPhrase,
-    col_filter: Option<u32>,
-    mut d: Decode,
-) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
-    let m = phrase.tokens.len()
-    if m == 0 { return [] }
-    let want_pos = m > 1
-    let cur = fts_lookup_token(mut p, sh, segs, phrase.tokens[0].view_of(), m == 1 && phrase.prefix, col_filter, want_pos, mut d)?
-    let ti: u64 = 1
-    while ti < m && cur.len() > 0 {
-        let is_pref = ti + 1 == m && phrase.prefix
-        let nxt = fts_lookup_token(mut p, sh, segs, phrase.tokens[ti].view_of(), is_pref, col_filter, true, mut d)?
-        let joined: Vec<FtsTokenHit> = []
-        let keep_ret: u64 = 0
-        let a: u64 = 0
-        let b: u64 = 0
-        while a < cur.len() && b < nxt.len() {
-            if cur[a].rowid < nxt[b].rowid { a += 1 }
-            else if cur[a].rowid > nxt[b].rowid { b += 1 }
-            else {
-                let keep: Vec<u64> = []
-                let npos = nxt[b].positions.view_of()
-                for sp in cur[a].positions {
-                    let col = sp >> 32u64
-                    let ps = sp & 0xffff_ffffu64
-                    if ps < 0xffff_ffffu64 {
-                        let want = (col << 32u64) | (ps + 1u64)
-                        if fts_has_pos(npos, want) {
-                            charge(mut keep_ret, 8)?
-                            keep.push(want)
-                        }
-                    }
-                }
-                if keep.len() > 0 {
-                    joined.push(FtsTokenHit { rowid: cur[a].rowid, positions: move keep })
-                }
-                a += 1
-                b += 1
-            }
-        }
-        cur = move joined
-        ti += 1
+/// Position lists for prefix tokens may come from several terms. Only the
+/// last token of a phrase can be a prefix. Test each end against its starts.
+priv fn fts_eval_phrase(tokens: [FtsTokenState], phrase: u64, score: bool, mut ranking: FtsRanking) -> bool {
+    for token in tokens { if !token.found { return false } }
+    if tokens.len == 1 && !score { return true }
+    let found = false
+    let last = tokens.len - 1
+    for pos in tokens[last].positions {
+        if (pos & 0xffff_ffffu64) < last { continue }
+        let start = pos - last
+        let ok = for i in 0..last {
+            if !fts_has_pos(tokens[i].positions.view_of(), start + i) { break false }
+        } else { true }
+        if !ok { continue }
+        if !score { return true }
+        found = true
+        ranking.instances.push((phrase.to_u32(), (pos >> 32u64).to_u32()))
     }
-    let out: Vec<i64> = Vec.with_capacity(cur.len())
-    for h in cur { out.push(h.rowid) }
-    out
+    if found { ranking.df[phrase] += 1 }
+    found
 }
 
-priv fn fts_intersect_ids(a: [i64], b: [i64]) -> Vec<i64> {
-    let out: Vec<i64> = []
-    let i: u64 = 0
-    let j: u64 = 0
-    while i < a.len && j < b.len {
-        if a[i] < b[j] { i += 1 }
-        else if a[i] > b[j] { j += 1 }
-        else { out.push(a[i]); i += 1; j += 1 }
+/// Retain instances only for satisfied branches, but count each phrase's
+/// document frequency independently across the entire index.
+priv fn fts_eval_row(ops: [FtsOp], ends: [u64], tokens: [FtsTokenState], score: bool,
+                     mut stack: Vec<(bool, u64)>, mut ranking: FtsRanking) -> bool fails { Error } {
+    stack.clear()
+    let phrase: u64 = 0
+    let start: u64 = 0
+    for op in ops {
+        match op {
+            .Phrase => {
+                let before = ranking.instances.len()
+                let end = ends[phrase]
+                let found = fts_eval_phrase(tokens[start..end], phrase, score, mut ranking)
+                stack.push((found, before))
+                start = end
+                phrase += 1
+            }
+            .Empty => stack.push((false, ranking.instances.len())),
+            .And | .Or => {
+                let .Ok((rhs, _)) = try stack.pop() else { fail Error.Corrupt }
+                let .Ok((lhs, before)) = try stack.pop() else { fail Error.Corrupt }
+                let ok = if op is .And { lhs && rhs } else { lhs || rhs }
+                if !ok && score { ranking.instances.truncate(before) }
+                stack.push((ok, before))
+            }
+        }
     }
-    out
+    if stack.len() != 1 { fail Error.Corrupt }
+    stack[0].0
 }
 
 priv fn fts_eval_constraints(
     mut p: Pager,
     s: Schema,
     ft: FtsTable,
-    constraints: [FtsConstraint],
+    fp: FtsSourcePlan,
+    mut ranking: FtsRanking,
     queries: [Vec<u8>],
     base_retained: u64,
 ) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
@@ -600,21 +585,22 @@ priv fn fts_eval_constraints(
     // errors still surface on empty indexes without multiplying memory across repeated MATCH terms.
     let retained: u64 = base_retained
     let parsed_map: Vec<Option<u64>> = Vec.filled(queries.len, .None)
-    let parsed_pool: Vec<(Vec<FtsPhrase>, bool)> = []
+    let constraints = fp.constraints.view_of()
+    let parsed_pool: Vec<(FtsExpression, bool)> = []
     let empty_all = false
     for con in constraints {
         if con.query_idx >= queries.len { fail Error.Corrupt }
         let slot: u64 = match parsed_map[con.query_idx] {
             .Some(idx) => idx,
             .None => {
-                let (phrases, is_empty) = fts_parse_match(ft.tokenizer, queries[con.query_idx].view_of(), mut retained)?
+                let (phrases, is_empty) = fts_parse_match(ft.tokenizer, ft.cols.view_of(), queries[con.query_idx].view_of(), mut retained)?
                 let idx = parsed_pool.len()
                 parsed_pool.push((move phrases, is_empty))
                 parsed_map[con.query_idx] = .Some(idx)
                 idx
             }
         }
-        if parsed_pool[slot].1 { empty_all = true }
+        if parsed_pool[slot].1 || (con.col_filter is .Some(col) && ft.unindexed[col]) { empty_all = true }
     }
     if empty_all { return [] }
     let st = fts_read_struct(mut p, sh, mut d)?
@@ -631,19 +617,72 @@ priv fn fts_eval_constraints(
         }
     }
     if segs.len() == 0 { return [] }
-    let acc: Option<Vec<i64>> = .None
+    let streams = FtsStreams {}
+    for seg in segs { streams.tombs.push(fts_tomb_cache_new(seg)) }
+    let tokens: Vec<FtsTokenState> = []
+    let ends: Vec<u64> = []
+    let ops: Vec<FtsOp> = []
+    let score = fp.need_rank || fp.bm25
     for con in constraints {
         let .Some(slot) = parsed_map[con.query_idx] else { fail Error.Corrupt }
-        for phrase in parsed_pool[slot].0 {
-            let ids = fts_eval_phrase(mut p, sh, segs.view_of(), phrase, con.col_filter, mut d)?
-            acc = match move acc {
-                .None => .Some(move ids),
-                .Some(prev) => .Some(fts_intersect_ids(prev.view_of(), ids.view_of())),
+        let expr = parsed_pool[slot].0
+        let combine = !ops.is_empty()
+        for op in expr.ops { ops.push(op) }
+        if combine { ops.push(.And) }
+        for phrase in expr.phrases {
+            let col = fts_column_scope(con.col_filter, phrase.col)
+            let disabled = col is .Some(ci) && (ci.to_u64() >= ft.cols.len() || ft.unindexed[ci])
+            for i in 0..phrase.tokens.len() {
+                charge(mut retained, 80)?
+                let prefix = phrase.prefix && i + 1 == phrase.tokens.len()
+                for si in 0..segs.len() {
+                    if disabled { break }
+                    fts_scan_segment(mut p, sh, segs[si], si, tokens.len(), phrase.tokens[i].view_of(), prefix,
+                                     mut streams, mut retained, mut d)?
+                }
+                tokens.push(FtsTokenState { col, need_pos: score || phrase.tokens.len() > 1 })
             }
-            if acc is .Some(v) && v.len() == 0 { return [] }
+            ends.push(tokens.len())
         }
     }
-    acc ?? []
+    if score { ranking.df = Vec.filled(ends.len(), 0u64) }
+    let ids: Vec<i64> = []
+    let stack: Vec<(bool, u64)> = []
+    let buf: Vec<u8> = []
+    // Ascending OFFSET consumes no output slots. Scoring still needs all
+    // document frequencies, even when only a few scores will be returned.
+    let skip = 0u64
+    let cap = std.u64.MAX
+    if fp.rowid_slice is .Some((off, lim, false)) {
+        skip = off
+        cap = lim ?? std.u64.MAX
+    }
+    while score || ids.len() < cap {
+        let .Some(id) = fts_next_hit(mut p, sh, mut streams, mut tokens, mut buf, mut retained, mut d)? else { break }
+        let before = ranking.instances.len()
+        if !fts_eval_row(ops.view_of(), ends.view_of(), tokens.view_of(), score, mut stack, mut ranking)? { continue }
+        if !fts_rowid_matches_preds(id, fp.rowid_preds.view_of()) || ids.len() >= cap {
+            ranking.instances.truncate(before)
+            continue
+        }
+        if skip > 0 {
+            skip -= 1
+            ranking.instances.truncate(before)
+            continue
+        }
+        charge(mut retained, 8)?
+        ids.push(id)
+        if score {
+            charge(mut retained, 16 + 8 * (ranking.instances.len() - before))?
+            ranking.docs.push((id, ranking.instances.len()))
+        }
+    }
+    if fp.rowid_slice is .Some((off, lim, true)) {
+        if off >= ids.len() { return [] }
+        ids.truncate(ids.len() - off)
+        if lim is .Some(n) && n < ids.len() { return ids.slice(ids.len() - n, ids.len()) }
+    }
+    ids
 }
 
 // ---- Query planning & source materialization ----------------------------------
@@ -809,7 +848,7 @@ priv fn fts_expr_has_bad_rhs(q: Query, src_cols: [Option<FtsSrcCols>], e: ExprId
             fts_expr_has_bad_rhs(q, src_cols, b, depth + 1, mut used_outer, mut min_non_trig, mut min_outer_depth, mut outer_refs, mut outer_track)?,
         .IsNull(ba) => fts_expr_has_bad_rhs(q, src_cols, ba.operand, depth + 1, mut used_outer, mut min_non_trig, mut min_outer_depth, mut outer_refs, mut outer_track)?,
         .Call(c) => {
-            if c.func is .Core(.FtsMatch) { return true }
+            if c.func is .Core(.FtsMatch | .Bm25 | .FtsBm25) { return true }
             let k: u64 = 0
             while k < c.count.to_u64() {
                 if fts_expr_has_bad_rhs(q, src_cols, q.args[c.first.to_u64() + k], depth + 1, mut used_outer, mut min_non_trig, mut min_outer_depth, mut outer_refs, mut outer_track)? { return true }
@@ -1079,7 +1118,7 @@ priv fn fts_collect_and_matches(
                     }
                     if same_col && existing.query_idx == qidx { break true }
                 } else { false }
-                if !dup {
+                if !dup || plans[chosen].need_rank || plans[chosen].bm25 {
                     plans[chosen].constraints.push(FtsConstraint { col_filter: hit_col, query_idx: qidx })
                 }
             }

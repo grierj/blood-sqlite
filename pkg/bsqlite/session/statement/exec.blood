@@ -166,14 +166,28 @@ priv fn write_binding_int64(mut st: Statement, slot: u32, value: i64) {
 }
 
 @inline
-priv fn set_binding(mut st: Statement, index: u32, value: Binding) fails { Error } {
+priv fn binding_slot(st: Statement, index: u32, n: u64) -> (u32, u64) fails { Error } {
     live_statement(st)?
     if !(st.state is .Ready) || index == 0 || index > st.parameter_count() { fail Error.Usage }
-    let n = match value { .Text(b) | .Blob(b) => b.len, _ => 0u64 }
     if n > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
     let slot = index - 1
     let bytes = st.retained - binding_bytes(st.values[slot])
     charge(mut bytes, n)?
+    (slot, bytes)
+}
+
+/// Transfer a value to a binding slot. Reset keeps the binding for the next step.
+pub fn Statement.bind_owned(mut st: Statement, index: u32, move value: OwnedVal) fails { Error } {
+    let (slot, bytes) = binding_slot(st, index, binding_bytes(value))?
+    if value is .Real(x) && std.f64.is_nan(x) { value = .Null }
+    st.values[slot] = move value
+    st.retained = bytes
+}
+
+@inline
+priv fn set_binding(mut st: Statement, index: u32, value: Binding) fails { Error } {
+    let n = match value { .Text(b) | .Blob(b) => b.len, _ => 0u64 }
+    let (slot, bytes) = binding_slot(st, index, n)?
     match value {
         .Null => st.values[slot] = .Null,
         .Int(i) => st.values[slot] = .Int(i),

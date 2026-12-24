@@ -447,7 +447,7 @@ priv fn scalar_may_fail(q: Query, c: Call) -> bool {
             .LastInsertRowid | .SqliteVersion | .Soundex => return false,
             .Substr => 1,
             .Replace | .Quote | .Unhex | .Zeroblob | .Printf | .Concat | .ConcatWs |
-            .Glob | .Like | .Random | .RandomBlob | .FtsMatch | .FtsCheck => return true,
+            .Glob | .Like | .Random | .RandomBlob | .FtsMatch | .FtsCheck | .Bm25 | .FtsBm25 => return true,
         },
     }
     if c.count == 0 { return false }
