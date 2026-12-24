@@ -2509,3 +2509,60 @@ test "order-only LIMIT scans the secondary index in either direction (#3633)" {
         assert isp_query_tsv(mut db, "SELECT id FROM w ORDER BY rank DESC,id LIMIT 3")?.0 == "5\n3\n4\n"
     }
 }
+
+test "automatic partial index proves only its predicate and narrowed keys" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, gone INT, rank INT, keep INT); BEGIN")?
+        let sql = "INSERT INTO t(gone,rank,keep) VALUES"
+        for i in 1..=2000 {
+            if i > 1 { sql.push(",") }
+            sql.push("(0,$i,${i%2})")
+        }
+        let _ = db.exec(sql)?
+        let _ = db.exec("INSERT INTO t VALUES(2001,1,101,1); COMMIT; CREATE INDEX live ON t(rank) WHERE gone=0")?
+        let before = db.session.pager.requests
+        let hit = db.query("SELECT id FROM t WHERE gone=0 AND rank=101")?
+        assert db.session.pager.requests - before < 12
+        assert hit.outcome.plan is .IndexEq && hit.outcome.plan_index == .Some("live")
+        assert hit.len() == 1 && hit.rows[0].vals[0].as_i64() == .Some(101)
+        let both = db.query("SELECT id FROM t WHERE rank=101")?
+        assert both.len() == 2 && both.outcome.plan is .TableScan && both.outcome.plan_index is .None
+        let ordered = db.query("SELECT id FROM t WHERE gone=0 ORDER BY rank DESC LIMIT 1")?
+        assert ordered.outcome.plan is .IndexScan && ordered.outcome.plan_index == .Some("live")
+        assert ordered.rows[0].vals[0].as_i64() == .Some(2000)
+        assert db.query("SELECT id FROM t ORDER BY rank LIMIT 1")?.outcome.plan_index is .None
+        let residual = db.query("SELECT id FROM t WHERE gone=0 AND rank>=100 AND keep=1 ORDER BY rank LIMIT 1")?
+        assert residual.rows[0].vals[0].as_i64() == .Some(101)
+        let range = db.query("SELECT id FROM t WHERE gone=0 AND rank>1998")?
+        assert range.outcome.plan is .IndexRange && range.outcome.plan_index == .Some("live")
+    }
+}
+
+test "a budgeted probe retries the selective index in either creation order" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, owner TEXT NOT NULL, state TEXT NOT NULL); INSERT INTO t(owner,state) VALUES('maple','done')")?
+        for _ in 0..15 {
+            let _ = db.exec("INSERT INTO t(owner,state) SELECT owner,state FROM t")?
+        }
+        let owner = "CREATE INDEX t_owner ON t(owner)"
+        let state = "CREATE INDEX t_state ON t(state)"
+        for ddl in ["$owner; $state", "$state; $owner"] {
+            let _ = db.exec(ddl)?
+            let before = db.session.pager.requests
+            let hit = db.query("SELECT count(*) FROM t WHERE state='failed' AND owner='maple'")?
+            let requests = db.session.pager.requests - before
+            assert hit.outcome.plan is .IndexEq && hit.outcome.plan_index == .Some("t_state")
+            assert hit.rows[0].vals[0].as_i64() == .Some(0)
+            let scan_start = db.session.pager.requests
+            let all = db.query("SELECT count(*) FROM t WHERE state='done' AND owner='maple'")?
+            assert all.outcome.plan is .TableScan && all.outcome.plan_index is .None
+            assert all.rows[0].vals[0].as_i64() == .Some(32768)
+            assert requests * 4 < db.session.pager.requests - scan_start
+            let _ = db.exec("DROP INDEX t_owner; DROP INDEX t_state")?
+        }
+    }
+}

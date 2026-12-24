@@ -96,7 +96,7 @@ priv struct ExprStripSet {
     priv ids: [u32; 16] = [0; 16],
 }
 
-priv fn ExprStripSet.add(mut s: ExprStripSet, id: ExprId) {
+priv fn add_strip_expr(mut s: ExprStripSet, id: ExprId) {
     for i in 0..s.count.to_u64() {
         if s.ids[i] == id.raw { return }
     }
@@ -574,21 +574,21 @@ priv fn narrow_col(q: Query, t: TableRef, key: IndexKey, aff: Affinity, allow_pa
 
 priv fn record_col_strip(n: ColNarrow, mut strip: ExprStripSet) {
     if n.equal {
-        if n.eq_expr is .Some(id) { strip.add(id) }
+        if n.eq_expr is .Some(id) { add_strip_expr(mut strip, id) }
         return
     }
     // Two-phase LIKE overwrites range bounds during the BLOB pass, so keep range/BETWEEN filters.
     if n.like_byte != 0 { return }
     if n.between_expr is .Some(be) {
-        if n.lo_expr == .Some(be) && n.hi_expr == .Some(be) { strip.add(be) }
+        if n.lo_expr == .Some(be) && n.hi_expr == .Some(be) { add_strip_expr(mut strip, be) }
         else {
-            if n.lo_expr is .Some(id) && id != be { strip.add(id) }
-            if n.hi_expr is .Some(id) && id != be { strip.add(id) }
+            if n.lo_expr is .Some(id) && id != be { add_strip_expr(mut strip, id) }
+            if n.hi_expr is .Some(id) && id != be { add_strip_expr(mut strip, id) }
         }
         return
     }
-    if n.lo_expr is .Some(id) { strip.add(id) }
-    if n.hi_expr is .Some(id) { strip.add(id) }
+    if n.lo_expr is .Some(id) { add_strip_expr(mut strip, id) }
+    if n.hi_expr is .Some(id) { add_strip_expr(mut strip, id) }
 }
 
 priv fn narrow_keys(q: Query, t: TableRef, keys: [IndexKey], fe: ExprId, allow_params: bool,

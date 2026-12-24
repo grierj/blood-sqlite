@@ -69,7 +69,7 @@ priv fn child_has_bad_ref(parent: Query, child: Query, s: Schema, env: Scope) ->
             if i >= child.projected && !node.no_alias && !node.in_main && find_select_alias(child.cols.view_of(), name) is .Some { continue }
             if parent_has_column(parent, name, s, env) || env_outer_has_unqual(env, name) { continue }
             let in_parent_tvf: bool = for ps in parent.sources {
-                if !(ps.tvf_kind is .None) && j_tvf_has_col(name) { break true }
+                if !(ps.tvf_kind is .None) && tvf_has_col(ps.tvf_kind, name) { break true }
             } else { false }
             if in_parent_tvf { continue }
             if !node.in_main && (node.hint & EXPR_HINT_QUOTED) == 0 && is_truth_name(name) { continue }
@@ -425,6 +425,37 @@ priv fn expr_any_std_child(q: Query, kind: ExprKind, mode: ExprWalk, depth: u32,
     false
 }
 
+/// Classify the call itself. The expression walk still checks every argument,
+/// including lazy branches. Invalid dates and math domains yield NULL in a
+/// query. Date restrictions on nondeterministic inputs apply only in schema SQL.
+/// Bound variable-sized scratch writes by the literal input. A dynamic format
+/// or a full-width row value can exceed the shared computed-value buffer.
+priv fn scalar_may_fail(q: Query, c: Call) -> bool {
+    let scale: u64 = match c.func {
+        .Abs | .Hex | .Char | .Json(_) => return true,
+        .Length | .Octets | .TypeOf | .BitNot | .Coalesce | .NullIf | .If |
+        .SimpleCase | .SearchedCase | .Least | .Greatest | .Math(_) => return false,
+        .Cast(aff) => if aff is .Text | .Blob { 1 } else { return false },
+        .Lower | .Upper => 1,
+        .Date(f) => {
+            if q.sql.schema { return true }
+            if f is .Strftime { 32 } else { return false }
+        }
+        .Core(f) => match f {
+            .Instr | .Trim | .LTrim | .RTrim | .Round | .Sign | .Unicode |
+            .Likely | .Unlikely | .Likelihood | .Changes | .TotalChanges |
+            .LastInsertRowid | .SqliteVersion | .Soundex => return false,
+            .Substr => 1,
+            .Replace | .Quote | .Unhex | .Zeroblob | .Printf | .Concat | .ConcatWs |
+            .Glob | .Like | .Random | .RandomBlob | .FtsMatch | .FtsCheck => return true,
+        },
+    }
+    if c.count == 0 { return false }
+    let arg = q.args[c.first]
+    let .Lit(v) = q.exprs[arg.raw].kind else { return true }
+    literal_text_len(v) > MAX_BUFFERED_RECORD / 4 / scale
+}
+
 priv fn expr_may_fail_mode(q: Query, e: ExprId, cols: [ColSpec], depth: u32, param_fails: bool) -> bool {
     if depth >= MAX_EXPR_DEPTH { return true }
     let kind = q.exprs[e.raw].kind
@@ -432,7 +463,8 @@ priv fn expr_may_fail_mode(q: Query, e: ExprId, cols: [ColSpec], depth: u32, par
     match kind {
         .Lit(_) | .Truth(_) | .Rowid => false,
         .Extension(_) => param_fails,
-        .Like(_) | .Call(_) | .SetTest(_) | .Agg(_) | .Win(_) => true,
+        .Like(_) | .SetTest(_) | .Agg(_) | .Win(_) => true,
+        .Call(c) if scalar_may_fail(q, c) => true,
         .Bin(x) if x.op == OP_CONCAT || x.op == OP_ARROW || x.op == OP_ARROW2 => true,
         _ => expr_any_std_child(q, kind, if param_fails { .MayFailParam } else { .MayFail }, depth + 1, cols, []),
     }

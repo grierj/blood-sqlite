@@ -186,3 +186,56 @@ test "Database.query on file and read-only connections enforces writer rules, TS
         }
     }
 }
+
+test "pragma table functions preserve direct pragma labels and typed rows" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, p INT REFERENCES t(id), name TEXT NOT NULL DEFAULT 'anon', n INT AS (length(name))); CREATE INDEX ix ON t(name DESC)")?
+        for pair in [("table_info","t"), ("table_xinfo","t"), ("index_list","t"), ("index_info","ix"), ("index_xinfo","ix"), ("foreign_key_list","t")] {
+            let kind = pair.0
+            let name = pair.1
+            let direct = db.query("PRAGMA ${kind}('$name')")?
+            let tvf = db.query_params("SELECT * FROM pragma_${kind}(?, 'MAIN')", [ss_text(name)])?
+            assert qp_col_names(tvf) == qp_col_names(direct)
+            assert tvf.len() > 0 && tvf.len() == direct.len()
+            for i in 0..tvf.len() {
+                for j in 0..tvf.columns.len() {
+                    assert owned_same(tvf.rows[i].vals[j], direct.rows[i].vals[j])
+                }
+            }
+            assert db.query("SELECT * FROM pragma_${kind}(NULL)")?.is_empty()
+            assert db.query("SELECT * FROM pragma_${kind}('missing')")?.is_empty()
+        }
+        let dbl = db.query("SELECT * FROM pragma_database_list()")?
+        assert qp_col_names(dbl) == ["seq", "name", "file"]
+        assert dbl.len() == 1 && dbl.rows[0].vals[1].as_str() == .Some("main")
+        assert dbl.rows[0].vals[2].as_str() == .Some("")
+        assert db.query("SELECT name FROM pragma_database_list")?.len() == 1
+        assert fs_prepared(mut db, "SELECT name FROM pragma_table_info(?) ORDER BY cid", [ss_text("t")])? == "id\np\nname\n"
+        assert (try db.query("SELECT * FROM pragma_database_list('main')")) is .Err(.Sql)
+    }
+}
+
+test "pragma table functions bind, join laterally and filter before ordering" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b BLOB); CREATE TABLE names(tbl); INSERT INTO names VALUES('t'),('missing')")?
+        let rows = db.query_params("SELECT p.name,p.rowid,p.arg,p.schema FROM pragma_table_info(?) p WHERE p.cid>0 ORDER BY p.cid DESC LIMIT 1", [ss_text("t")])?
+        assert rows.len() == 1 && rows.rows[0].vals[0].as_str() == .Some("b")
+        assert rows.rows[0].vals[1].as_i64() == .Some(3)
+        assert rows.rows[0].vals[2].as_str() == .Some("t") && rows.rows[0].vals[3] is .Null
+        let joined = db.query("SELECT n.tbl,p.name FROM names AS n LEFT JOIN pragma_table_info(n.tbl,'main') AS p ON p.pk=1 ORDER BY n.tbl")?
+        assert joined.len() == 2 && joined.rows[0].vals[1] is .Null
+        assert joined.rows[1].vals[1].as_str() == .Some("id")
+        assert db.query("SELECT * FROM pragma_table_info('t',NULL)")?.len() == 3
+        assert db.query("SELECT * FROM pragma_table_info('t','temp')")?.is_empty()
+        assert (try db.query("SELECT * FROM pragma_table_info('t','bad')")) is .Err(.Sql)
+        // The CTE reads the nearest source's name, never the DELETE target.
+        let _ = db.exec("CREATE TABLE target(name TEXT); INSERT INTO target VALUES('outer')")?
+        let deleted = db.exec("DELETE FROM target WHERE ('outer',1) = (
+            SELECT (WITH c(x) AS (SELECT name) SELECT x FROM c),1 FROM pragma_table_info('t'))")?
+        assert deleted.changes == 0 && db.query("SELECT name FROM target")?.len() == 1
+    }
+}

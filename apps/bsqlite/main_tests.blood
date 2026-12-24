@@ -51,6 +51,8 @@ test "help prints the user-facing description without the internal switch commen
             assert out.contains("Usage: bsqlite [OPTIONS] <DB> [SQL]")
             assert !out.contains("counts, not bools")
             assert !out.contains("parser total")
+            assert out.contains("--trusted") && out.contains("first write")
+            assert out.contains("local files")
             assert std.sys.Stdio.Capture.stderr_text()? == ""
         }
     }
@@ -75,6 +77,7 @@ test "duplicate, malformed and unknown flags and missing or extra operands are u
         assert exec_words(["--header=true", "/t.db", "SELECT * FROM empty"]) == 2u8
         assert exec_words(["--plan=1", "/t.db", "SELECT * FROM empty"]) == 2u8
         assert exec_words(["--bogus", "/t.db", "SELECT * FROM empty"]) == 2u8
+        assert exec_words(["--trusted", "--trusted", "/t.db", "SELECT 1"]) == 2u8
         assert exec_words(["--header", "--header", "/t.db", "SELECT * FROM empty"]) == 2u8
         assert exec_words(["--plan", "--plan", "/t.db", "SELECT * FROM empty"]) == 2u8
         assert exec_words(["/t.db", "SELECT * FROM empty", "extra"]) == 2u8
@@ -346,6 +349,9 @@ test "a spilled answer to a broken stdout is a quiet success that leaves nothing
 
 test "a repeated flag is refused once, with the standard duplicate block" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        assert exec_words(["--trusted", "--trusted", "/t.db", "SELECT 1"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("error: the argument '--trusted' cannot be used multiple times")
+        std.sys.Stdio.Capture.clear_stderr()
         assert exec_words(["--header", "--header", "/t.db", "SELECT 1"]) == 2u8
         assert std.sys.Stdio.Capture.stderr_text()?.starts_with("error: the argument '--header' cannot be used multiple times")
         assert std.sys.Stdio.Capture.stdout_text()? == ""
@@ -471,5 +477,22 @@ test "a full disk prints database or disk is full on stderr and exits 1" {
             assert std.sys.Stdio.Capture.stdout_bytes().len() == 0u64
             assert std.sys.Stdio.Capture.stderr_text()? == "bsqlite: database or disk is full\n"
         }
+    }
+}
+
+test "trusted writes an existing file and the normal reader sees the commit" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        assert exec_words(["/t.db", "CREATE TABLE t(x)"]) == 0u8
+        assert exec_words(["--trusted", "/t.db", "INSERT INTO t VALUES (42)"]) == 0u8
+        assert exec_words(["/t.db", "SELECT x FROM t"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "42\n"
+    }
+}
+
+test "plan names the selected secondary index" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let sql = "CREATE TABLE t(state TEXT); CREATE INDEX t_state ON t(state); SELECT state FROM t WHERE state='failed'"
+        assert exec_words(["--plan", ":memory:", sql]) == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "plan: secondary index equality probe (t_state)\n"
     }
 }

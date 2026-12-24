@@ -362,6 +362,7 @@ priv fn fast_dml(mut s: Session, fast: FastDml, prog: Program, values: [OwnedVal
         .Ok(done) => done
         .Err(e) => {
             s.pager.sql.changes = 0
+            if s.pager.page_limit_hit { abort_page_limit(mut s)? }
             fail e
         }
     }

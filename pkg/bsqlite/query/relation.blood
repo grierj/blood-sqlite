@@ -329,11 +329,14 @@ priv fn parse_subquery(sub: Subquery, mut env: Scope) -> Query fails { Error } {
 
 /// Uncorrelated SELECTs are independently bound. An unresolved outer name
 /// cannot silently attach to an unrelated local column.
-priv fn child_may_be_shadowed(child: Query, parent: Query) -> bool {
+priv fn child_may_be_shadowed(child: Query, parent: Query, env: Scope, had_ctes: bool) -> bool {
     // A qualified ancestor reference cannot be shadowed just because
     // two unrelated tables both have a rowid or a column with the same name.
-    if !child.arms.is_empty() || !child.ctes.is_empty() || !child.subqueries.is_empty() { return true }
-    for src in child.sources { if !src.sql.is_empty() { return true } }
+    // declare_ctes consumes the child's CTEs before this shadowing check.
+    if !child.arms.is_empty() || had_ctes || !child.subqueries.is_empty() { return true }
+    for src in child.sources {
+        if !src.sql.is_empty() || (!src.in_main && lookup_cte(env, src.name) is .Some) { return true }
+    }
     for node in child.exprs {
         if !node.from_outer { continue }
         let .Some(qualifier) = node.qualifier else { return true }
@@ -581,7 +584,7 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
             .Ok(sub_out) => {
                 if sub_out.used_outer {
                     if sub_out.used_non_trig_outer {
-                        if child_may_be_shadowed(child, q) && outer_shadowed_by_parent(mut p, q, probe, s, mut env, depth) {
+                        if child_may_be_shadowed(child, q, env, had_ctes) && outer_shadowed_by_parent(mut p, q, probe, s, mut env, depth) {
                             restore_spec_pending(mut env, spec_pending.view_of())
                             if allow_per_row {
                                 defer_nested_sub(mut env, mut q, i, target, pre_snap, false)?
@@ -924,7 +927,7 @@ priv fn read_storage<D: StorageRows>(mut p: Pager, table: Table, rowid: bool, lo
 
 priv fn source_data(mut p: Pager, s: Schema, mut env: Scope, src: Source, src_idx: u64, depth: u64) -> (u64, bool) needs { std.sys.Fs } fails { Error } {
     if !(src.tvf_kind is .None) {
-        return (store_table(mut env, j_tvf_describe_rel())?, false)
+        return (store_table(mut env, tvf_description(src.tvf_kind))?, false)
     }
     let saved_nvm: bool = env.no_values_merge
     defer { env.no_values_merge = saved_nvm }
@@ -1073,7 +1076,7 @@ priv fn tvf_hidden_needs(q: Query, bindings: [CteBinding]) -> (bool, bool) {
 /// so empty prefixes or falsy outer/ON guards never invoke them.
 /// Returns `false` when Pass 1 or Pass 2 statement-constant guards prove the query emits no
 /// joined rows (leaving shared source tables untouched; the caller substitutes empty scratch tables).
-priv fn eval_eager_tvfs(mut q: Query, t: TableRef, mut env: Scope, ids: [u64]) -> bool fails { Error } {
+priv fn eval_eager_tvfs(mut p: Pager, schema: Schema, mut q: Query, t: TableRef, mut env: Scope, ids: [u64]) -> bool needs { std.sys.Fs } fails { Error } {
     if q.arms.len() > 0 || q.sources.len() == 0 { return true }
     let has_any_tvf: bool = for src in q.sources { if !(src.tvf_kind is .None) { break true } } else { false }
     if !has_any_tvf { return true }
@@ -1110,7 +1113,7 @@ priv fn eval_eager_tvfs(mut q: Query, t: TableRef, mut env: Scope, ids: [u64]) -
         return false
     }
     let src0 = q.sources[0]
-    if (src0.tvf_kind is .None) || src0.tvf_args.len() == 0 { return true }
+    if src0.tvf_kind is .None { return true }
     let rv = RowView { table: t, payload: b"", types: [], offsets: [], values: [], aggs: [], rowid: 0, sql: q.sql }
     let avals: Vec<OwnedVal> = Vec.with_capacity(src0.tvf_args.len())
     for ae in src0.tvf_args {
@@ -1120,7 +1123,7 @@ priv fn eval_eager_tvfs(mut q: Query, t: TableRef, mut env: Scope, ids: [u64]) -
         avals.push(owned_of(v, buf))
     }
     let budget: u64 = if env.retained >= MAX_RETAINED { 0u64 } else { MAX_RETAINED - env.retained }
-    let r = j_tvf_eval(src0.tvf_kind, avals.view_of(), src0.tvf_need_json, src0.tvf_need_root, budget)?
+    let r = eval_tvf(mut p, schema, src0, avals.view_of(), budget)?
     charge(mut env.retained, r.retained)?
     env.tables[ids[0]] = move r
     true
@@ -1128,6 +1131,14 @@ priv fn eval_eager_tvfs(mut q: Query, t: TableRef, mut env: Scope, ids: [u64]) -
 
 priv fn prepare_sources(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, depth: u64, exists_only: bool, mut cols: Vec<ColSpec>, mut ids: Vec<u64>) needs { std.sys.Fs } fails { Error } {
     for i in 0..q.sources.len() {
+        // The zero-argument pragma is also an eponymous table. An ordinary
+        // table, view or CTE with the same name takes precedence.
+        if q.sources[i].tvf_kind is .None && q.sources[i].sql.is_empty() &&
+            name_eq(q.sources[i].name, "pragma_database_list") &&
+            (q.sources[i].in_main || lookup_cte(env, q.sources[i].name) is .None) &&
+            s.table_index(q.sources[i].name) is .None && s.view_index(q.sources[i].name) is .None {
+            q.sources[i].tvf_kind = .Pragma(.DatabaseList)
+        }
         let id: u64 = if q.arms.len() > 0 {
             compound_source(mut p, mut q, s, mut env, depth, exists_only)?
         } else if !(q.sources[i].tvf_kind is .None) {
@@ -1136,7 +1147,7 @@ priv fn prepare_sources(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, d
             q.sources[i].tvf_need_root = need_r
             q.sources[i].tvf_lateral = false
             q.sources[i].is_main_table = false
-            store_table(mut env, j_tvf_describe_rel())?
+            store_table(mut env, tvf_description(q.sources[i].tvf_kind))?
         } else {
             let (sid, is_main) = source_data(mut p, s, mut env, q.sources[i], i, depth)?
             q.sources[i].is_main_table = is_main

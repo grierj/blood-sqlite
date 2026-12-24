@@ -654,8 +654,9 @@ priv fn parse_sources(mut p: Parser, mut q: Query) fails { Error } {
                 in_main = true
             }
             if p.punct('(') {
-                if in_main { fail Error.Unsupported }
-                if name_eq(name, "json_each") { tvf_kind = .JsonEach }
+                if schema_pragma(name) is .Some(kind) { tvf_kind = .Pragma(kind) }
+                else if in_main { fail Error.Unsupported }
+                else if name_eq(name, "json_each") { tvf_kind = .JsonEach }
                 else if name_eq(name, "json_tree") { tvf_kind = .JsonTree }
                 else { fail Error.Unsupported }
                 let open_at = p.peek().off
@@ -668,7 +669,7 @@ priv fn parse_sources(mut p: Parser, mut q: Query) fails { Error } {
                     }
                 }
                 p.expect_punct(')')?
-                if tvf_args.len() > 2 { fail Error.Sql { at: open_at } }
+                if tvf_args.len() > 2 || (tvf_kind is .Pragma(.DatabaseList) && !tvf_args.is_empty()) { fail Error.Sql { at: open_at } }
             } else if p.syntax == .Track {
                 let src = q.sources.len().to_u32()
                 remember_token(mut q, p, .Source(src), p.toks[p.pos - 1])?

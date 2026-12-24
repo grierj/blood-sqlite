@@ -326,7 +326,7 @@ priv fn sub_refs_enclosing_alias(mut p: Pager, q: Query, other: Subquery, alias:
             let rid_alias: Option<u32> = .None
             let from_main: bool = false
             if !(psrc.tvf_kind is .None) {
-                let trel = j_tvf_describe_rel()
+                let trel = tvf_description(psrc.tvf_kind)
                 for c in move trel.cols {
                     if c.visibility is .Rowid { without_rid = false } else { scols.push(move c) }
                 }
@@ -439,7 +439,7 @@ priv fn parent_has_input_col(mut p: Pager, q: Query, name: str, s: Schema, mut e
     for si in 0..q.sources.len() {
         let psrc = q.sources[si]
         if !(psrc.tvf_kind is .None) {
-            if j_tvf_has_col(name) { return true }
+            if tvf_has_col(psrc.tvf_kind, name) { return true }
             continue
         }
         let need_desc: bool = psrc.sql.len > 0 || (!psrc.in_main && lookup_cte(env, psrc.name) is .Some) || s.table_index(psrc.name) is .None
@@ -970,6 +970,28 @@ priv fn reject_having_collate_between(t: TableRef, q: Query, e: ExprId, depth: u
 /// scratch budget without unbounded `tmp`-writing expressions. `HAVING`, `SELECT`,
 /// `ORDER BY`, `GROUP BY`, and aggregate filters stay fail-closed.
 priv fn reject_indexed_between(t: TableRef, q: Query) fails { Error } {
+    check_between_bounds(t, q, .None)?
+}
+
+/// For a direct filter on an ordinary, unindexed column, no range seek can
+/// reorder the two bounds. Evaluate them in row order, including short-circuit
+/// and overflow errors. Keep the conservative rule for nested predicates,
+/// rowids, views and any possible index on this column.
+priv fn scan_between_filter(s: Schema, t: TableRef, q: Query) -> Option<ExprId> {
+    let .Some(fe) = q.filter else { return .None }
+    let .Between(x) = q.exprs[fe.raw].kind else { return .None }
+    if t.root < 2 || t.without_rowid || q.sources.len() != 1 || q.outer is .Some ||
+        q.defer_key_err || q.facts[x.lo.raw].ep_collate || !q.subqueries.is_empty() { return .None }
+    let .Col(ci) = q.exprs[x.operand.raw].kind else { return .None }
+    if is_rowid_col(t, ci) || col_index_is_virtual(t.cols, ci) { return .None }
+    for ix in s.indexes {
+        if !name_eq(ix.table, q.sources[0].name) { continue }
+        if ix.layout.keys.is_empty() || ix.layout.keys[0].column == ci { return .None }
+    }
+    .Some(fe)
+}
+
+priv fn check_between_bounds(t: TableRef, q: Query, scan_filter: Option<ExprId>) fails { Error } {
     if q.sources.len() == 0 { return }
     let strict_budget: u64 = 0
     let check_budget: u64 = MAX_BUFFERED_RECORD / 4
@@ -988,7 +1010,7 @@ priv fn reject_indexed_between(t: TableRef, q: Query) fails { Error } {
                     (q.sets[st.id].between_mode is .CondTrue | .CondFalse),
             _ => false,
         }
-        if !is_cond { continue }
+        if !is_cond || (scan_filter is .Some(fe) && fe.raw.to_u64() == i) { continue }
         if !checked_ops && q.operands.len() > 0 {
             checked_ops = true
             was_operand = build_operand_mask(q)

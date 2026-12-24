@@ -10,7 +10,7 @@ enum PragmaOp {
     WalCheckpoint(Checkpoint),
     PageSize,
     SetPageSize(u64),
-    PageCount,
+    PageCount, MaxPageCount, SetMaxPageCount(u64),
     FreelistCount,
     SchemaVersion,
     UserVersion,
@@ -76,6 +76,7 @@ priv fn parse_pragma_inner(sql: [u8]) -> PragmaOp fails { Error } {
         if name_eq(name, "wal_autocheckpoint") { return .WalAutocheckpoint }
         if name_eq(name, "wal_checkpoint") { return .WalCheckpoint(.Passive) }
         if name_eq(name, "page_size") { return .PageSize }
+        if name_eq(name, "max_page_count") { return .MaxPageCount }
         if name_eq(name, "page_count") { return .PageCount }
         if name_eq(name, "freelist_count") { return .FreelistCount }
         if name_eq(name, "schema_version") { return .SchemaVersion }
@@ -131,6 +132,14 @@ priv fn parse_pragma_inner(sql: [u8]) -> PragmaOp fails { Error } {
         if name_eq(name, "foreign_keys") { return .SetForeignKeys(on) }
         if name_eq(name, "recursive_triggers") { return .SetRecursiveTriggers(on) }
         return .SetDeferForeignKeys(on)
+    }
+    if name_eq(name, "max_page_count") {
+        // Unlike pragma_number this accepts the full positive signed 64-bit range.
+        let n = if negative { 0u64 }
+            else if text.starts_with("0x") || text.starts_with("0X") { std.num.parse_u64_radix(text[2..text.len()], 16) ?? 0 }
+            else { std.num.parse_u64(text.trim()) ?? 0 }
+        if n == 0 || n > std.i64.MAX.to_u64() { return .MaxPageCount }
+        return .SetMaxPageCount(std.num.min(n, MAX_DB_PAGES))
     }
     if !signed && name_eq(name, "foreign_key_check") { return .ForeignKeyCheckTable(text) }
     if !signed && name_eq(name, "foreign_key_list") { return .ForeignKeyList(.Some(text)) }
@@ -280,6 +289,7 @@ priv fn pragma_labels(op: PragmaOp) -> Vec<str> {
         .WalCheckpoint => ["busy", "log", "checkpointed"],
         .PageSize => ["page_size"],
         .PageCount => ["page_count"],
+        .MaxPageCount | .SetMaxPageCount => ["max_page_count"],
         .FreelistCount => ["freelist_count"],
         .SchemaVersion => ["schema_version"],
         .UserVersion => ["user_version"],

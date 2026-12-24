@@ -401,13 +401,13 @@ test "load_schema marks autoindexes unique and view_type_override handles star a
         fresh_catalog(mut db.session)?
         let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
         let shadowed = CommonTable { name: "vs", columns: [], sql: "SELECT tv.a FROM tv x" }
-        let ov_s = view_type_overrides(cat, shadowed, 1)
+        let ov_s = view_type_overrides(cat.schema, shadowed, 1)
         assert ov_s.len() == 1 && ov_s[0] == ""
         let aliased = CommonTable { name: "va", columns: [], sql: "SELECT x.a FROM tv x" }
-        let ov_a = view_type_overrides(cat, aliased, 1)
+        let ov_a = view_type_overrides(cat.schema, aliased, 1)
         assert ov_a.len() == 1 && ov_a[0] == "INT"
         let shadowed_star = CommonTable { name: "vss", columns: [], sql: "SELECT tv.* FROM tv x" }
-        let ov_ss = view_type_overrides(cat, shadowed_star, 1)
+        let ov_ss = view_type_overrides(cat.schema, shadowed_star, 1)
         assert ov_ss.len() == 0
     }
 }

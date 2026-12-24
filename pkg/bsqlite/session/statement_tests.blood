@@ -1,11 +1,7 @@
 namespace bsqlite
 
 priv fn checked_finish(move st: Statement, mut db: Database) needs { std.sys.Fs } fails { Error } {
-    match Statement.finish(move st, mut db) {
-        .Closed => (),
-        .Failed(e) => fail e,
-        .WrongOwner(still_live) => { release_statement(move still_live); fail Error.Usage }
-    }
+    Statement.finish_owned(move st, mut db)?
 }
 
 priv fn test_close_statement(move st: Statement, mut db: Database) needs { std.sys.Fs } {
@@ -487,7 +483,7 @@ test "statement sticky failed step, reset once and finalize reporting" {
             st.bind(1, .Int(std.i64.MIN))?
             assert (try st.step(mut db)) is .Err(.IntegerOverflow)
         }
-        assert (try checked_finish(move st, mut db)) is .Err(.IntegerOverflow)
+        assert (try Statement.finish_owned(move st, mut db)) is .Err(.IntegerOverflow)
         if run is .Err(e) { fail e }
         assert db.family is .Some(f) && f.children == 0 && db.active_serial == 0
     }
@@ -2072,5 +2068,23 @@ test "standalone SQLite streams explicit and implicit rowid tiebreakers in index
         assert by_id.len() == 1 && by_id[0][0] == 2
         let rows = st_collect_int_rows(mut db, "SELECT id FROM t INDEXED BY implicit_id WHERE category=1 ORDER BY price, id DESC LIMIT ?", [.Int(2)])?
         assert rows.len() == 2 && rows[0][0] == 4 && rows[1][0] == 2
+    }
+}
+
+test "finish_owned commits early RETURNING and cancel_owned discards it" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(x)")?
+        let keep = db.prepare("INSERT INTO t VALUES(1) RETURNING x")?
+        let a = try keep.step(mut db)
+        Statement.finish_owned(move keep, mut db)?
+        assert a is .Ok(.Row)
+        let discard = db.prepare("INSERT INTO t VALUES(2) RETURNING x")?
+        let b = try discard.step(mut db)
+        Statement.cancel_owned(move discard, mut db)?
+        assert b is .Ok(.Row)
+        assert db.query("SELECT x FROM t")?.len() == 1
+        assert db.family is .Some(f) && f.children == 0
     }
 }

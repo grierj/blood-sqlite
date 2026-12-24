@@ -965,6 +965,25 @@ pub fn Statement.finish(move st: Statement, mut db: Database) -> StatementEnd ne
     .Closed
 }
 
+priv fn require_owner(owned: bool) requires owned {}
+
+priv fn check_owned_end(move end: StatementEnd) fails { Error } {
+    match move end {
+        .Closed => (),
+        .Failed(e) => fail e,
+        .WrongOwner(st) => {
+            require_owner(false)
+            release_statement(move st)
+        }
+    }
+}
+
+/// Finish a statement on the database that prepared it. A mismatched owner
+/// violates the caller's contract. Use finish to recover a mismatched statement.
+pub fn Statement.finish_owned(move st: Statement, mut db: Database) needs { std.sys.Fs } fails { Error } {
+    check_owned_end(Statement.finish(move st, mut db))?
+}
+
 priv fn cancel_draining_on_owner(st: Statement, mut db: Database) needs { std.sys.Fs } fails { Error } {
     if st.active_kind == .Writer && db.session.draining.len() != 0 {
         errdefer signal_poison(mut db)
@@ -984,4 +1003,10 @@ pub fn Statement.cancel(move st: Statement, mut db: Database) -> StatementEnd ne
     if cancelled is .Err(e) { return .Failed(e) }
     if result is .Err(e) { return .Failed(e) }
     .Closed
+}
+
+/// Cancel and close on the preparing database, with the same ownership
+/// contract as finish_owned. A pending RETURNING write is rolled back.
+pub fn Statement.cancel_owned(move st: Statement, mut db: Database) needs { std.sys.Fs } fails { Error } {
+    check_owned_end(Statement.cancel(move st, mut db))?
 }

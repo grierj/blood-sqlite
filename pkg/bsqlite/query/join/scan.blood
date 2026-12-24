@@ -505,7 +505,7 @@ priv fn join_next_step(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, 
             }
         }
         .Tvf(kind, args, res) => {
-            if args.len() > 0 {
+            if args.len() > 0 || kind is .Pragma(.DatabaseList) {
                 let is_lat: bool = q.sources[sp.source].tvf_lateral
                 let cached: Option<Relation> = if !is_lat && sp.source < acc.tvf_cache.len() {
                     std.mem.replace(mut acc.tvf_cache[sp.source], .None)
@@ -527,7 +527,7 @@ priv fn join_next_step(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, 
                         }
                         acc.tmp.clear()
                         let tvf_budget: u64 = join_probe_cap(env.retained, acc, 0)
-                        let r: Relation = j_tvf_eval(kind, avals.view_of(), q.sources[sp.source].tvf_need_json, q.sources[sp.source].tvf_need_root, tvf_budget)?
+                        let r: Relation = eval_tvf(mut p, schema, q.sources[sp.source], avals.view_of(), tvf_budget)?
                         acc.tvf_retained += r.retained
                         move r
                     }

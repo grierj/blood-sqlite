@@ -121,7 +121,7 @@ priv fn table_hidden(c: ColSpec) -> i64 {
     0
 }
 
-priv fn view_type_overrides(cat: Catalog, view: CommonTable, count: u64) -> Vec<str> {
+priv fn view_type_overrides(schema: Schema, view: CommonTable, count: u64) -> Vec<str> {
     if count == 0 { return [] }
     let q: Query = try { parse_select(view.sql)? } catch {
         Error.Io => return [],
@@ -146,8 +146,8 @@ priv fn view_type_overrides(cat: Catalog, view: CommonTable, count: u64) -> Vec<
     if q.arms.len() != 0 || q.sources.len() != 1 { return [] }
     let src = q.sources[0]
     if src.sql.len != 0 || !(src.tvf_kind is .None) { return [] }
-    let .Some(ti) = cat.schema.table_index(src.name) else { return [] }
-    let tcols = cat.schema.tables[ti].cols.view_of()
+    let .Some(ti) = schema.table_index(src.name) else { return [] }
+    let tcols = schema.tables[ti].cols.view_of()
     let out: Vec<str> = Vec.with_capacity(count)
     for col in q.cols {
         if out.len() >= count { break }
@@ -169,7 +169,7 @@ priv fn view_type_overrides(cat: Catalog, view: CommonTable, count: u64) -> Vec<
                     .None => true,
                 }
                 if qok {
-                    if cat.schema.tables[ti].col_index(span_str(q.lits.view_of(), span)) is .Some(ci) {
+                    if schema.tables[ti].col_index(span_str(q.lits.view_of(), span)) is .Some(ci) {
                         decl = tcols[ci].decl.clone()
                     }
                 }
@@ -180,11 +180,11 @@ priv fn view_type_overrides(cat: Catalog, view: CommonTable, count: u64) -> Vec<
     out
 }
 
-priv fn intro_view_info(mut p: Pager, cat: Catalog, view: CommonTable, xinfo: bool, mut r: Relation) needs { std.sys.Fs } fails { Error } {
+priv fn intro_view_info(mut p: Pager, schema: Schema, view: CommonTable, xinfo: bool, mut r: Relation) needs { std.sys.Fs } fails { Error } {
     let q = parse_select("SELECT * FROM ${quoted_name(view.name)}")?
     let fragments: Vec<ReadFragment> = []
-    let cols = describe_read(mut p, cat.schema, q, [], mut fragments)?
-    let overrides: Vec<str> = view_type_overrides(cat, view, cols.len())
+    let cols = describe_read(mut p, schema, q, [], mut fragments)?
+    let overrides: Vec<str> = view_type_overrides(schema, view, cols.len())
     for i in 0..cols.len() {
         let c = cols[i]
         let decl: str = if i < overrides.len() { overrides[i] } else { "" }
@@ -196,10 +196,10 @@ priv fn intro_view_info(mut p: Pager, cat: Catalog, view: CommonTable, xinfo: bo
     }
 }
 
-priv fn intro_table_info(mut p: Pager, cat: Catalog, name: str, xinfo: bool, mut r: Relation) needs { std.sys.Fs } fails { Error } {
-    if cat.schema.table_index(name) is .Some(ti) {
-        let t = cat.schema.tables[ti]
-        let def = table_def_for_with_key(t, cat.schema.hash_key)
+priv fn intro_table_info(mut p: Pager, schema: Schema, name: str, xinfo: bool, mut r: Relation) needs { std.sys.Fs } fails { Error } {
+    if schema.table_index(name) is .Some(ti) {
+        let t = schema.tables[ti]
+        let def = table_def_for_with_key(t, schema.hash_key)
         let cid = 0u64
         for i in 0..t.cols.len() {
             let c = t.cols[i]
@@ -227,8 +227,8 @@ priv fn intro_table_info(mut p: Pager, cat: Catalog, name: str, xinfo: bool, mut
         }
         return
     }
-    if cat.schema.fts_index(name) is .Some(fi) {
-        let ft = cat.schema.fts[fi]
+    if schema.fts_index(name) is .Some(fi) {
+        let ft = schema.fts[fi]
         let cid = 0u64
         for cname in ft.cols {
             let vals: Vec<OwnedVal> = [.Int(cid.to_i64()), ss_text(cname), ss_text(""), .Int(0), .Null, .Int(0)]
@@ -242,8 +242,8 @@ priv fn intro_table_info(mut p: Pager, cat: Catalog, name: str, xinfo: bool, mut
         }
         return
     }
-    let .Some(vi) = cat.schema.view_index(name) else { return }
-    intro_view_info(mut p, cat, cat.schema.views[vi], xinfo, mut r)?
+    let .Some(vi) = schema.view_index(name) else { return }
+    intro_view_info(mut p, schema, schema.views[vi], xinfo, mut r)?
 }
 
 @derive(Copy)
@@ -307,8 +307,8 @@ priv fn layout_terms(t: Table, keys: [IndexKey]) -> Vec<IndexTermInfo> {
     out
 }
 
-priv fn auto_declared_count(cat: Catalog, t: Table, ix: DbIndex) -> u64 {
-    let def = table_def_for_with_key(t, cat.schema.hash_key)
+priv fn auto_declared_count(schema: Schema, t: Table, ix: DbIndex) -> u64 {
+    let def = table_def_for_with_key(t, schema.hash_key)
     if def is .Some(d) {
         for auto in d.autos {
             if name_eq(auto.name, ix.name) { return auto.layout.keys.len() }
@@ -319,19 +319,19 @@ priv fn auto_declared_count(cat: Catalog, t: Table, ix: DbIndex) -> u64 {
 
 /// Terms for PRAGMA index_xinfo / index_info in storage key order.
 /// Returns (terms, key flags, is without rowid, owning table slot).
-priv fn intro_index_terms(cat: Catalog, name: str) -> (Vec<IndexTermInfo>, Vec<bool>, bool, Option<u64>) fails { Error } {
+priv fn intro_index_terms(schema: Schema, name: str) -> (Vec<IndexTermInfo>, Vec<bool>, bool, Option<u64>) fails { Error } {
     let keys: Vec<IndexTermInfo> = []
     let flags: Vec<bool> = []
-    for i in 0..cat.schema.tables.len() {
-        let t = cat.schema.tables[i]
-        for j in 0..cat.schema.indexes.len() {
-            let ix = cat.schema.indexes[j]
+    for i in 0..schema.tables.len() {
+        let t = schema.tables[i]
+        for j in 0..schema.indexes.len() {
+            let ix = schema.indexes[j]
             if !name_eq(ix.name, name) || !name_eq(ix.table, t.name) { continue }
             let declared: Vec<IndexTermInfo> = if ix.sql.len > 0 {
                 sql_index_terms(t, ix.sql)?
             } else {
                 let layout = layout_terms(t, ix.layout.keys)
-                let n = auto_declared_count(cat, t, ix)
+                let n = auto_declared_count(schema, t, ix)
                 if n < layout.len() {
                     let cut: Vec<IndexTermInfo> = []
                     for k in 0..n { cut.push(layout[k]) }
@@ -356,10 +356,10 @@ priv fn intro_index_terms(cat: Catalog, name: str) -> (Vec<IndexTermInfo>, Vec<b
         }
     }
     // WITHOUT ROWID primary key is not a sqlite_schema index row.
-    for i in 0..cat.schema.tables.len() {
-        let t = cat.schema.tables[i]
+    for i in 0..schema.tables.len() {
+        let t = schema.tables[i]
         if !t.without_rowid { continue }
-        let def = table_def_for_with_key(t, cat.schema.hash_key)
+        let def = table_def_for_with_key(t, schema.hash_key)
         let .Some(w) = def else { continue }
         let .Some(n) = w.primary_index else { continue }
         if !name_eq(name, ddl_auto_name(t.name, n)) { continue }
@@ -384,8 +384,8 @@ priv fn aux_rowid_term() -> IndexTermInfo {
     IndexTermInfo { cid: -1, desc: false, coll: .Binary }
 }
 
-priv fn intro_index_rows(cat: Catalog, name: str, xinfo: bool, mut r: Relation) fails { Error } {
-    let (terms, flags, without, owner) = intro_index_terms(cat, name)?
+priv fn intro_index_rows(schema: Schema, name: str, xinfo: bool, mut r: Relation) fails { Error } {
+    let (terms, flags, without, owner) = intro_index_terms(schema, name)?
     if terms.len() == 0 { return }
     let all: Vec<IndexTermInfo> = move terms
     let all_flags: Vec<bool> = move flags
@@ -398,7 +398,7 @@ priv fn intro_index_rows(cat: Catalog, name: str, xinfo: bool, mut r: Relation) 
         if !xinfo && !all_flags[i] { continue }
         let term = all[i]
         let name_val: OwnedVal = if term.cid >= 0 && owner is .Some(oi) {
-            let t = cat.schema.tables[oi]
+            let t = schema.tables[oi]
             if term.cid.to_u64() < t.cols.len() { ss_text(t.cols[term.cid.to_u64()].name) } else { .Null }
         } else { .Null }
         if xinfo {
@@ -429,18 +429,18 @@ priv fn auto_index_ordinal(table_name: str, index_name: str) -> Option<u64> {
     .Some(n)
 }
 
-priv fn intro_index_list(cat: Catalog, name: str, mut r: Relation) fails { Error } {
-    let .Some(ti) = cat.schema.table_index(name) else { return }
-    let t = cat.schema.tables[ti]
-    let def = table_def_for_with_key(t, cat.schema.hash_key)
+priv fn intro_index_list(schema: Schema, name: str, mut r: Relation) fails { Error } {
+    let .Some(ti) = schema.table_index(name) else { return }
+    let t = schema.tables[ti]
+    let def = table_def_for_with_key(t, schema.hash_key)
     let primary_n: Option<u64> = if def is .Some(d) { d.primary_index } else { .None }
     let seq = 0u64
     let pk_emitted: bool = false
-    let count = cat.schema.indexes.len()
+    let count = schema.indexes.len()
     let at = count
     while at > 0 {
         at -= 1
-        let ix = cat.schema.indexes[at]
+        let ix = schema.indexes[at]
         if !name_eq(ix.table, t.name) { continue }
         if t.without_rowid && ix.sql.len == 0 && !pk_emitted {
             if primary_n is .Some(pn) {
@@ -477,19 +477,27 @@ priv fn main_file_path(p: Pager) -> str {
     p.files.path.clone()
 }
 
+priv fn schema_report(mut p: Pager, schema: Schema, op: PragmaOp, mut r: Relation) needs { std.sys.Fs } fails { Error } {
+    match op {
+        .TableInfo(name) => if name is .Some(n) { intro_table_info(mut p, schema, n, false, mut r)? },
+        .TableXInfo(name) => if name is .Some(n) { intro_table_info(mut p, schema, n, true, mut r)? },
+        .IndexList(name) => if name is .Some(n) { intro_index_list(schema, n, mut r)? },
+        .IndexInfo(name) => if name is .Some(n) { intro_index_rows(schema, n, false, mut r)? },
+        .IndexXInfo(name) => if name is .Some(n) { intro_index_rows(schema, n, true, mut r)? },
+        .DatabaseList => {
+            report_row(mut r, [.Int(0), ss_text("main"), ss_text(main_file_path(p))])?
+        }
+        _ => fail Error.Unsupported,
+    }
+}
+
 priv fn introspection_report(mut s: Session, op: PragmaOp, labels: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
     fresh_catalog(mut s)?
     let .Some(cat) = s.catalog else { fail Error.Corrupt }
     let r = relation()
     match op {
-        .TableInfo(name) => if name is .Some(n) { intro_table_info(mut s.pager, cat, n, false, mut r)? },
-        .TableXInfo(name) => if name is .Some(n) { intro_table_info(mut s.pager, cat, n, true, mut r)? },
-        .IndexList(name) => if name is .Some(n) { intro_index_list(cat, n, mut r)? },
-        .IndexInfo(name) => if name is .Some(n) { intro_index_rows(cat, n, false, mut r)? },
-        .IndexXInfo(name) => if name is .Some(n) { intro_index_rows(cat, n, true, mut r)? },
-        .DatabaseList => {
-            report_row(mut r, [.Int(0), ss_text("main"), ss_text(main_file_path(s.pager))])?
-        }
+        .TableInfo | .TableXInfo | .IndexList | .IndexInfo | .IndexXInfo | .DatabaseList =>
+            schema_report(mut s.pager, cat.schema, op, mut r)?,
         .IntegrityCheck => {
             let tw = tree_work()
             let clean = true

@@ -414,7 +414,7 @@ priv fn clear_index_cells(mut p: Pager, spec: TreeSpec) needs { std.sys.Fs } fai
 }
 
 priv fn pragma_control(mut s: Session, op: PragmaOp, labels: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
-    if op is .ForeignKeyCheck | .ForeignKeyCheckTable | .ForeignKeyList | .PageCount | .FreelistCount |
+    if op is .ForeignKeyCheck | .ForeignKeyCheckTable | .ForeignKeyList | .PageCount | .MaxPageCount | .SetMaxPageCount | .FreelistCount |
         .Synchronous | .SetSynchronous | .JournalMode | .SetJournalMode { s.rules.schema_used = true }
     // A private volume has no journal or log to switch: like SQLite's
     // in-memory database, it reports and keeps memory mode.
@@ -452,6 +452,11 @@ priv fn pragma_control(mut s: Session, op: PragmaOp, labels: bool, mut out: Outp
         }
         .ForeignKeyCheck | .ForeignKeyCheckTable | .ForeignKeyList => {
             foreign_report(mut s, op, labels, mut out)?
+        }
+        .MaxPageCount | .SetMaxPageCount => {
+            let requested = if op is .SetMaxPageCount(n) { n } else { s.pager.max_page_count }
+            s.pager.max_page_count = std.num.max(page_count(s.pager), requested)
+            pragma_output(op, [.Int(s.pager.max_page_count.to_i64())], labels, mut out)?
         }
         .CacheSize | .SetCacheSize(_) => cache_pragma(mut s.pager, op, labels, mut out)?,
         .BusyTimeout => pragma_output(op, [.Int(s.pager.busy_timeout_ms)], labels, mut out)?,

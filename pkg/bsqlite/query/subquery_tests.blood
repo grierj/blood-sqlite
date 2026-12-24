@@ -256,3 +256,29 @@ test "CASE with correlated EXISTS and a bound filter" {
         if run is .Err(e) { fail e }
     }
 }
+
+test "BETWEEN accepts safe scalar bounds in filters, joins, groups and writes" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(day TEXT, n INT); INSERT INTO t VALUES('2024-01-20',2),('2024-02-02',7); CREATE INDEX days ON t(day); CREATE INDEX numbers ON t(n)")?
+        let dates = "day BETWEEN date('2024-01-01') AND date('2024-01-31')"
+        for pred in [dates.clone(), "n BETWEEN length('a') AND 4", "n BETWEEN coalesce(1,2) AND 4",
+            "n BETWEEN cast(n AS INT) AND 4", "n BETWEEN ifnull(NULL,1) AND max(3,4)",
+            "n BETWEEN unicode('A')-64 AND ceil(3.1)", "n BETWEEN iif(1,1,0) AND round(4.1)",
+            "day BETWEEN strftime('%Y-%m-%d','2024-01-01') AND substr('2024-01-31T00',1,10)"] {
+            let rs = db.query("SELECT n FROM t WHERE $pred")?
+            assert rs.len() == 1 && rs.rows[0].vals[0].as_i64() == .Some(2)
+        }
+        assert db.query("SELECT n FROM t JOIN (SELECT 1) ON $dates")?.len() == 1
+        assert db.query("SELECT day FROM t GROUP BY day HAVING $dates")?.len() == 1
+        assert db.exec("UPDATE t SET n=n+1 WHERE $dates")?.changes == 1
+        assert db.exec("DELETE FROM t WHERE n BETWEEN floor(7.9) AND 9")?.changes == 1
+        assert db.query("SELECT n FROM t")?.rows[0].vals[0].as_i64() == .Some(3)
+        let _ = db.exec("DROP INDEX numbers")?
+        assert (try db.query("SELECT n FROM t WHERE n BETWEEN abs(-9223372036854775808) AND 9")) is .Err(.IntegerOverflow)
+        assert db.query("SELECT n FROM t WHERE n BETWEEN 10 AND abs(-9223372036854775808)")?.is_empty()
+        assert (try db.query("SELECT n BETWEEN 1 AND abs(-9223372036854775808) FROM t")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT n FROM t WHERE day BETWEEN date('2024-01-01') AND coalesce(abs(-9223372036854775808),9)")) is .Err(.Unsupported)
+    }
+}

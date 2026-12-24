@@ -109,32 +109,6 @@ priv fn read_record(st: bsqlite.Statement, ncols: u32) -> sql.Record fails { sql
     sql.Record { vals }
 }
 
-priv fn trap_wrong_owner(wrong: bool) requires !wrong {}
-
-priv fn consume_unreachable_stmt(move st: bsqlite.Statement) {
-    let _: () = loop (cur: bsqlite.Statement = move st) {
-        match move bsqlite.Statement.release_closed(move cur) {
-            .None => break,
-            .Some(still) => {
-                trap_wrong_owner(true)
-                continue(move still)
-            }
-        }
-    }
-}
-
-priv fn end_stmt(move end: bsqlite.StatementEnd) -> Option<bsqlite.Error> {
-    match move end {
-        .Closed => .None,
-        .Failed(e) => .Some(e),
-        .WrongOwner(still) => {
-            // Unreachable: `st` was prepared directly on `db`.
-            consume_unreachable_stmt(move still)
-            .Some(bsqlite.Error.Usage)
-        }
-    }
-}
-
 @derive(Copy)
 priv enum StmtMode { Rows, Exec }
 
@@ -186,11 +160,11 @@ priv fn run_stmt(mut db: bsqlite.Database, query: str, params: [sql.Val], mode: 
     let ran: Result<(sql.Rows, i64), sql.Error> = try exec_bound_stmt(mut db, mut st, params, mode, read_only)
     match move ran {
         .Err(e) => {
-            let _ = end_stmt(bsqlite.Statement.cancel(move st, mut db))
+            cancel_stmt(move st, mut db)
             fail e
         }
         .Ok(out) => {
-            if end_stmt(bsqlite.Statement.finish(move st, mut db)) is .Some(fe) {
+            if (try bsqlite.Statement.finish_owned(move st, mut db)) is .Err(fe) {
                 fail map_bs_error_for(db, fe)
             }
             out

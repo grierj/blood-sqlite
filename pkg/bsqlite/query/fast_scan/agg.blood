@@ -158,7 +158,6 @@ priv fn eval_unary_fast(unary: FastUnaryOp, col: LocalCol, affinity: Affinity, f
 /// A finished aggregate, a shape this scan does not serve (another
 /// specialization may), or a row met mid-scan that only the general executor
 /// can serve, which therefore runs next.
-@derive(Copy)
 priv enum FastAggRun { Done(Outcome), Ineligible, BailToGeneric }
 
 priv fn fast_agg_plan(q: Query, t: TableRef) -> Option<FastAggPlan> {

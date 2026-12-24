@@ -254,6 +254,10 @@ pub struct Pager {
     priv observed: ProofWork = ProofWork {},
     // PRAGMA cache_size as last set: pages when positive, KiB when negative.
     priv cache_size: Option<i64> = .None,
+    priv max_page_count: u64 = MAX_DB_PAGES,
+    // Only a denied private allocation sets this. Physical ENOSPC must
+    // retain the usual close-only behavior after an uncertain write.
+    priv page_limit_hit: bool = false,
     priv files: Files,
     priv lease: Lease,
     priv snap: Snapshot,

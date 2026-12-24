@@ -65,9 +65,7 @@ priv fn conn_new(move db: bsqlite.Database, cap: u64) -> Conn {
 
 priv fn close_opt_stmt(move opt: Option<bsqlite.Statement>, mut db: bsqlite.Database) needs { std.sys.Fs } {
     match move opt {
-        .Some(st) => {
-            let _ = end_stmt(bsqlite.Statement.cancel(move st, mut db))
-        }
+        .Some(st) => cancel_stmt(move st, mut db),
         .None => (),
     }
 }
@@ -88,7 +86,9 @@ priv fn conn_close(move conn: Conn) needs { std.sys.Fs } {
 }
 
 priv fn cancel_stmt(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
-    let _ = end_stmt(bsqlite.Statement.cancel(move st, mut db))
+    // Best-effort cleanup of an idle entry or an already failed statement.
+    // Preserve the original execution error, even if cancellation repeats it.
+    let _ = (try bsqlite.Statement.cancel_owned(move st, mut db)).ok()
 }
 
 priv fn cancel_stmt_err(move st: bsqlite.Statement, mut db: bsqlite.Database, e: bsqlite.Error) -> sql.Error needs { std.sys.Fs } {

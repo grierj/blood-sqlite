@@ -250,10 +250,22 @@ priv fn begin_statement(mut s: Session) -> WriteBoundary needs { std.sys.Fs } fa
     boundary
 }
 
+/// A refused extension occurs before the write barrier. Tree editors mark
+/// interrupted mutations close-only on unwind, but here we can discard the
+/// entire private transaction, as SQLite does for SQLITE_FULL. Never resume it.
+priv fn abort_page_limit(mut s: Session) needs { std.sys.Fs } fails { Error } {
+    if !s.pager.page_limit_hit { return }
+    s.pager.page_limit_hit = false
+    s.pager.phase = .Editing
+    errdefer { s.pager.phase = .Poisoned }
+    abort_session(mut s)?
+}
+
 /// Never try to recover an uncertain editor or publisher. A local rollback
 /// retains its mark, so the *empty* level must also be released.
 priv fn cancel_statement(mut s: Session, boundary: WriteBoundary) needs { std.sys.Fs } fails { Error } {
     fts_finish_statement(mut s.work.fts, false)
+    if s.pager.page_limit_hit { return abort_page_limit(mut s)? }
     if !(s.pager.phase is .Editing) { return }
     match boundary {
         .Automatic => abort_session(mut s)?,
@@ -275,6 +287,7 @@ priv fn cancel_statement(mut s: Session, boundary: WriteBoundary) needs { std.sy
 priv fn failed_change(mut s: Session, boundary: WriteBoundary) -> bool needs { std.sys.Fs } fails { Error } {
     let flow = move s.rules.flow
     s.rules.flow = .Continue
+    if s.pager.page_limit_hit { abort_page_limit(mut s)?; return false }
     if !(s.pager.phase is .Editing) { return false }
     if flow is .Raise(action) {
         if action is .Rollback { abort_session(mut s)?; return false }
@@ -651,7 +664,7 @@ priv fn ss_needs_exclusive_start(sql: str, b: [u8], t: Token) -> bool {
 /// other transaction controls read no page.
 priv fn ss_reads_pages(op: Control, b: [u8], t: Token) -> bool {
     match op {
-        .Pragma(request) => request is .PageCount | .FreelistCount | .SchemaVersion | .UserVersion |
+        .Pragma(request) => request is .PageCount | .MaxPageCount | .SetMaxPageCount | .FreelistCount | .SchemaVersion | .UserVersion |
             .SetUserVersion | .ApplicationId | .SetApplicationId | .WalCheckpoint |
             .ForeignKeyCheck | .ForeignKeyCheckTable | .ForeignKeyList |
             .TableInfo(_) | .TableXInfo(_) | .IndexList(_) | .IndexInfo(_) | .IndexXInfo(_) |
@@ -738,24 +751,23 @@ priv fn ss_mode_change(sql: str, mode: MainMode) -> bool {
     false
 }
 
-priv fn open_session(path: str, sql: str, scratch: str, access: ScriptAccess) -> Session needs { std.sys.Fs } fails { Error } {
+priv fn open_session(path: str, sql: str, scratch: str, access: ScriptAccess, trusted: bool) -> Session needs { std.sys.Fs } fails { Error } {
     if path == ":memory:" { return writer_session(acquire_memory([], .Exclusive)?)? }
-    if access is .Write { return write_session(path, scratch)? }
-    let p = acquire(path, .Reader, "")?
-    if ss_mode_change(sql, journal_mode(header(p))) {
+    if access is .Read {
+        let p = acquire(path, .Reader, "")?
+        if !ss_mode_change(sql, journal_mode(header(p))) { return read_session(move p)? }
         Pager.close(move p)
-        return write_session(path, scratch)?
     }
-    read_session(move p)?
+    if trusted { write_session_trusted(path, scratch)? } else { write_session(path, scratch)? }
 }
 
 /// An earlier scratch failure takes precedence over a later SQL error of
 /// the same statement. Never retry an unsuccessful I/O operation.
-priv fn staged_outcome(result: Result<Outcome, Error>, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
+priv fn staged_outcome(move result: Result<Outcome, Error>, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
     if result is .Err(e) && (e is .Io | .Full | .BrokenPipe) { fail e }
     out.flush_ready()?
-    match result {
-        .Ok(done) => done,
+    match move result {
+        .Ok(done) => move done,
         .Err(e) => fail e,
     }
 }
@@ -775,7 +787,7 @@ priv fn run_statements(mut s: Session, sql: str, header: bool, mut out: Output) 
         let end = extent.end
         clear_pager_err(mut s.pager)
         let result = try ss_execute(mut s, sql[start.off..end], header, mut out, .Some(insert_tail(extent, start.off)))
-        res = staged_outcome(result, mut out)?
+        res = staged_outcome(move result, mut out)?
         at = end + 1
     }
     clear_pager_err(mut s.pager)
@@ -792,18 +804,18 @@ pub fn execute_script(path: str, sql: str, header: bool, fd: i32) -> Outcome nee
 
 /// Validate a script and open the session it needs: `.None` when it holds no statement,
 /// so an empty script never opens, creates or locks the database.
-priv fn open_script(path: str, sql: str, scratch: str) -> Option<Session> needs { std.sys.Fs } fails { Error } {
+priv fn open_script(path: str, sql: str, scratch: str, trusted: bool) -> Option<Session> needs { std.sys.Fs } fails { Error } {
     if until_nul(sql).len() != sql.len() { fail Error.Usage }
     let access = script_access(sql)
     if access is .Empty { return .None }
-    let s = open_session(path, sql, scratch, access)?
+    let s = open_session(path, sql, scratch, access, trusted)?
     s.boundary = .Script
     .Some(move s)
 }
 
 priv fn execute_script_with(path: str, sql: str, header: bool, fd: i32, scratch: str, mode: WalClose) -> Outcome needs { std.sys.Fs } fails { Error } {
     if fd < 0 { fail Error.Usage }
-    let .Some(s) = open_script(path, sql, scratch)? else { return ss_none() }
+    let .Some(s) = open_script(path, sql, scratch, false)? else { return ss_none() }
     defer close_session_with(move s, mode)
     let out = Output.staged(scratch)
     defer out.release()
@@ -826,7 +838,16 @@ pub fn execute_script_in(path: str, sql: str, header: bool, fd: i32, scratch: st
 /// reader that hung up fails `BrokenPipe`. SQL dates use the UTC time the script starts,
 /// read once from `std.sys.Clock`.
 pub fn execute_script_stdio(path: str, sql: str, header: bool, scratch: str) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error } {
-    let .Some(s) = open_script(path, sql, scratch)? else { return ss_none() }
+    run_stdio(path, sql, header, scratch, false)?
+}
+
+/// Skip full writer admission only for local databases the caller vouches for.
+pub fn execute_script_stdio_trusted(path: str, sql: str, header: bool, scratch: str) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error } {
+    run_stdio(path, sql, header, scratch, true)?
+}
+
+priv fn run_stdio(path: str, sql: str, header: bool, scratch: str, trusted: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error } {
+    let .Some(s) = open_script(path, sql, scratch, trusted)? else { return ss_none() }
     defer close_session(move s)
     s.pager.clock_wall_ns = .Some(std.sys.Clock.wall().ns)
     let out = Output.staged(scratch)

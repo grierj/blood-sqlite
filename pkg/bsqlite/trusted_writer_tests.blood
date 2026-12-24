@@ -940,8 +940,9 @@ test "partial index: INDEXED BY reordered conjuncts, prepared params, WITHOUT RO
         assert qp1 == "1\n2\n" && qpp1 is .IndexEq
         assert tw_query_unsupported(mut db, qp_sql, [OwnedVal.Int(0)])
         // COUNT(*) over a partial index stays accurate, including with an unindexed residual filter.
-        let (cnt, cntp) = tw_query_tsv(mut db, "SELECT count(*) FROM t INDEXED BY ix_a WHERE a = 1")?
-        assert cnt == "2\n" && cntp is .IndexEq
+        let cnt = db.query("SELECT count(*) FROM t INDEXED BY ix_a WHERE a = 1")?
+        assert tw_format_rows(cnt) == "2\n" && cnt.outcome.plan is .CountStar
+        assert cnt.outcome.plan_index == .Some("ix_a")
         let (cnt_r, cnt_rp) = tw_query_tsv(mut db, "SELECT count(*) FROM t INDEXED BY ix_a WHERE a = 1 AND b = 2")?
         assert cnt_r == "1\n" && cnt_rp is .IndexEq
         // WITHOUT ROWID partial index accepts exact implied predicate and rejects missing/mismatched ones.

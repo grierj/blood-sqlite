@@ -44,9 +44,9 @@ priv fn start_change(mut s: Session, prog: Program, values: [OwnedVal], fragment
     defer trim_execution(mut s.exec)
     let out = Output { destination: .Typed, buf: std.bytes.Bytes.new() }
     let ran = try {
-        let .Some(cat) = s.catalog else { fail Error.Corrupt }
         s.exec.values.clear()
         let quick: Option<Outcome> = if s.pager.fast_paths { fast_auto(mut s, boundary, fast, prog, values)? } else { .None }
+        let .Some(cat) = s.catalog else { fail Error.Corrupt }
         let tried = if quick is .Some || !s.pager.fast_paths { quick } else { try_bound_update_scan(mut s, cat, prog, values)? }
         let done = match tried {
             .Some(done) => done,

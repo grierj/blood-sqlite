@@ -513,3 +513,51 @@ test "failed automatic WAL backfill leaves INSERT and COMMIT successful and expl
         }
     }
 }
+
+priv fn check_page_limit(mut db: Database) needs { std.sys.Fs } fails { Error } {
+    assert query_count(mut db, "PRAGMA max_page_count")? == 4294967294
+    assert query_count(mut db, "PRAGMA max_page_count=' +17 '")? == 17
+    assert query_count(mut db, "PRAGMA max_page_count=0x10")? == 16
+    assert query_count(mut db, "PRAGMA main.max_page_count(12)")? == 12
+    assert query_count(mut db, "PRAGMA max_page_count=0")? == 12
+    assert query_count(mut db, "PRAGMA max_page_count=-1")? == 12
+    assert query_count(mut db, "PRAGMA max_page_count=9999999999")? == 4294967294
+    let _ = db.exec("CREATE TABLE t(x)")?
+    let pages = query_count(mut db, "PRAGMA page_count")?
+    assert pages >= 2
+    assert query_count(mut db, "PRAGMA max_page_count=1")? == pages
+    assert (try db.exec("CREATE TABLE extra(a)")) is .Err(.Full)
+    assert !db.is_poisoned()
+    assert (try db.exec("BEGIN; INSERT INTO t VALUES(1); INSERT INTO t VALUES(zeroblob(80000))")) is .Err(.Full)
+    assert !db.is_poisoned() && !in_transaction(db.session.pager)
+    assert query_count(mut db, "SELECT count(*) FROM t")? == 0
+    assert query_count(mut db, "SELECT count(*) FROM sqlite_master WHERE name='extra'")? == 0
+    assert (try db.exec_params("INSERT INTO t VALUES(?)", [.Blob(Vec.filled(50000, 1u8))])) is .Err(.Full)
+    assert query_count(mut db, "PRAGMA page_count")? == pages
+    let _ = db.exec("INSERT INTO t VALUES(42); VACUUM")?
+    assert query_count(mut db, "SELECT x FROM t")? == 42
+    assert query_count(mut db, "PRAGMA max_page_count")? == pages
+    assert integrity_ok(mut db)?
+}
+
+test "max_page_count rolls back growth and keeps memory, DELETE and WAL usable" {
+    provide { std.sys.MemFs } {
+        let mem = Database.open_memory_rw()?
+        defer Database.close(move mem)
+        check_page_limit(mut mem)?
+        for mode in ["DELETE", "WAL"] {
+            let path = "/$mode.db"
+            {
+                let db = Database.open_writer(path, "")?
+                defer Database.close(move db)
+                let _ = db.exec("PRAGMA journal_mode=$mode")?
+                check_page_limit(mut db)?
+            }
+            let reopened = Database.open(path)?
+            defer Database.close(move reopened)
+            assert query_count(mut reopened, "PRAGMA max_page_count")? == 4294967294
+            assert query_count(mut reopened, "SELECT x FROM t")? == 42
+            assert std.sys.Fs.read(path)?.len() == 8192
+        }
+    }
+}

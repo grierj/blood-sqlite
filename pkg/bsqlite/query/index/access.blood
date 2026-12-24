@@ -167,36 +167,38 @@ priv fn partial_expr_same_facts(pq: Query, pe: ExprId, q: Query, qe: ExprId, dep
     }
 }
 
-priv fn filter_has_conjunct(pq: Query, pe: ExprId, q: Query, qe: ExprId, depth: u32, mut budget: u32) -> bool {
+priv fn filter_has_conjunct(pq: Query, pe: ExprId, q: Query, qe: ExprId, depth: u32, mut budget: u32, mut strip: ExprStripSet) -> bool {
     if depth >= MAX_EXPR_DEPTH || budget == 0 || qe.raw.to_u64() >= q.exprs.len() { return false }
     budget -= 1
     // `partial_pred_implied` only passes non-`And` predicate leaves, so split
     // query `And` nodes first and validate `q`'s bounds/facts before `same_expr`.
     if q.exprs[qe.raw].kind is .And(l, r) {
-        return filter_has_conjunct(pq, pe, q, l, depth + 1, mut budget) ||
-            filter_has_conjunct(pq, pe, q, r, depth + 1, mut budget)
+        return filter_has_conjunct(pq, pe, q, l, depth + 1, mut budget, mut strip) ||
+            filter_has_conjunct(pq, pe, q, r, depth + 1, mut budget, mut strip)
     }
     let q_budget: u32 = PARTIAL_NODE_BUDGET
     let f_budget: u32 = PARTIAL_NODE_BUDGET
-    expr_partial_safe(q, qe, 0, mut q_budget) &&
+    let matched = expr_partial_safe(q, qe, 0, mut q_budget) &&
         same_expr(pq, pe, q, qe) &&
         partial_expr_same_facts(pq, pe, q, qe, 0, mut f_budget)
+    if matched { add_strip_expr(mut strip, qe) }
+    matched
 }
 
-priv fn partial_pred_implied(pq: Query, pe: ExprId, q: Query, qe: ExprId, depth: u32, mut budget: u32) -> bool {
+priv fn partial_pred_implied(pq: Query, pe: ExprId, q: Query, qe: ExprId, depth: u32, mut budget: u32, mut strip: ExprStripSet) -> bool {
     if depth >= MAX_EXPR_DEPTH || budget == 0 || pe.raw.to_u64() >= pq.exprs.len() { return false }
     if pq.exprs[pe.raw].kind is .And(l, r) {
-        return partial_pred_implied(pq, l, q, qe, depth + 1, mut budget) &&
-            partial_pred_implied(pq, r, q, qe, depth + 1, mut budget)
+        return partial_pred_implied(pq, l, q, qe, depth + 1, mut budget, mut strip) &&
+            partial_pred_implied(pq, r, q, qe, depth + 1, mut budget, mut strip)
     }
-    filter_has_conjunct(pq, pe, q, qe, 0, mut budget)
+    filter_has_conjunct(pq, pe, q, qe, 0, mut budget, mut strip)
 }
 
 /// True when `q` is a direct single-table query whose top-level `WHERE`
 /// conjuncts syntactically contain every conjunct of `ix`'s partial predicate.
-/// Callers must only accept this for explicit `INDEXED BY` and keep residual
-/// filtering intact (`all_stripped = false`, `unique_eq = false`).
-priv fn partial_index_implied(s: Schema, ix: DbIndex, q: Query, t: TableRef) -> bool {
+/// Record only the exact query leaves proved by the predicate. Discard the
+/// strip set if any part of the implication fails.
+priv fn partial_index_implied(s: Schema, ix: DbIndex, q: Query, t: TableRef, mut strip: ExprStripSet) -> bool {
     if q.sources.len() != 1 || q.sources[0].on is .Some || q.sources[0].sql.len != 0 { return false }
     if q.arms.len() != 0 || q.outer is .Some || q.defer_key_err || q.defer_filter is .Some { return false }
     let .Some(fe) = q.filter else { return false }
@@ -215,14 +217,18 @@ priv fn partial_index_implied(s: Schema, ix: DbIndex, q: Query, t: TableRef) -> 
     let p_budget: u32 = PARTIAL_NODE_BUDGET
     if !expr_partial_safe(pq, root, 0, mut p_budget) { return false }
     let c_budget: u32 = PARTIAL_CONJ_BUDGET
-    partial_pred_implied(pq, root, q, fe, 0, mut c_budget)
+    partial_pred_implied(pq, root, q, fe, 0, mut c_budget, mut strip)
 }
 
 /// A hint is binding. An unsupported ordering never becomes a partial proof:
-/// either walk the specified index in full (accepting a partial index only for
-/// explicit `INDEXED BY` when `WHERE` syntactically implies its predicate) or
-/// reject it.
+/// either walk the specified index in full or reject it.
 priv fn choose_index(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> fails { Error } {
+    choose_remaining_index(s, q, t, [])?
+}
+
+/// Rank again only after an over-budget probe. Exclude completed probes by
+/// physical root so a retry can never scan the same tree twice.
+priv fn choose_remaining_index(s: Schema, q: Query, t: TableRef, tried: [u32]) -> Option<IndexPlan> fails { Error } {
     if t.root == 0 {
         for src in q.sources { if src.hint is .Force { fail Error.Unsupported } }
         return .None
@@ -238,7 +244,9 @@ priv fn choose_index(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> fail
         if !name_eq(ix.table, src.name) { continue }
         if src.hint is .Force(name) && !name_eq(ix.name, name) { continue }
         let is_partial: bool = ix.predicate.len > 0
-        if is_partial && (!forced || !partial_index_implied(s, ix, q, t)) {
+        if (for root in tried { if root == ix.root { break true } } else { false }) { continue }
+        let strip = ExprStripSet {}
+        if is_partial && !partial_index_implied(s, ix, q, t, mut strip) {
             if forced { fail Error.Unsupported }
             continue
         }
@@ -252,28 +260,22 @@ priv fn choose_index(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> fail
             all_stripped: !is_partial && q.filter is .None && ix.layout.keys.len() > 0,
         }
         if q.filter is .Some(fe) && ix.layout.keys.len() > 0 {
-            let strip = ExprStripSet {}
             if narrow_keys(q, t, ix.layout.keys.view_of(), fe, false, mut strip) is .Some(access) {
                 plan.access = access
-                if !is_partial {
-                    plan.unique_eq = ix.unique && is_full_eq_access(access, ix.layout.keys.len())
-                    plan.all_stripped = expr_all_stripped(q, fe, strip)
-                    let ord_bonus: u64 = if plan.all_stripped && !has_second_phase(plan) &&
-                        match_keys_order_limit(q, t, ix.layout.keys.view_of(), access, std.u64.MAX) is .Some { 8u64 } else { 0u64 }
-                    let sc = access_score(access, false, ix.unique, ix.layout.keys.len()) + ord_bonus
-                    if sc > best_score {
-                        best_score = sc
-                        best = .Some(plan)
-                    }
-                }
+                plan.unique_eq = ix.unique && is_full_eq_access(access, ix.layout.keys.len())
             }
+            plan.all_stripped = expr_all_stripped(q, fe, strip)
         }
         if forced { return .Some(plan) }
-        // With no predicate, only a complete ordering proof can bound the walk.
         let cap = if t.without_rowid { std.u64.MAX } else { MAX_INDEX_IDS }
-        if order_only && plan.all_stripped &&
-            match_keys_order_limit(q, t, ix.layout.keys.view_of(), .All, cap) is .Some {
-            return .Some(plan)
+        let ordered = plan.all_stripped && !has_second_phase(plan) &&
+            match_keys_order_limit(q, t, ix.layout.keys.view_of(), plan.access, cap) is .Some
+        if plan.access is .All && !ordered { continue }
+        let score = access_score(plan.access, false, ix.unique, ix.layout.keys.len()) +
+            (if ordered { 8u64 } else { 0u64 }) + (if is_partial { 1u64 } else { 0u64 })
+        if score > best_score {
+            best_score = score
+            best = .Some(plan)
         }
     }
     // The primary tree of a WITHOUT ROWID table is a clustered index b-tree with

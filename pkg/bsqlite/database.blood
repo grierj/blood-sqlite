@@ -709,7 +709,7 @@ priv fn pragma_query_params(mut db: Database, sql: str, params: [OwnedVal]) -> R
     returning_params_with_cap(mut db, sql, params, MAX_RETAINED)?
 }
 
-priv fn write_rowset_tsv(rs: RowSet, header: bool, fd: i32) -> Outcome needs { std.sys.Fs } fails { Error } {
+priv fn write_rowset_tsv(move rs: RowSet, header: bool, fd: i32) -> Outcome needs { std.sys.Fs } fails { Error } {
     let out = Output.memory()
     if header && rs.rows.len() > 0 && rs.columns.len() > 0 {
         for k in 0..rs.columns.len() {
@@ -763,7 +763,7 @@ pub fn Database.write_tsv_params(mut db: Database, sql: str, params: [OwnedVal],
         clear_pager_err(mut db.session.pager)
         if fd < 0 { fail Error.Usage }
         let rs = pragma_query_params(mut db, sql, params)?
-        return write_rowset_tsv(rs, header, fd)?
+        return write_rowset_tsv(move rs, header, fd)?
     }
     errdefer signal_poison(mut db)
     clear_pager_err(mut db.session.pager)

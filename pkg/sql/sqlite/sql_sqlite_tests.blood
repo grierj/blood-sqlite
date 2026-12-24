@@ -760,14 +760,14 @@ test "RETURNING decode failure cancels write in autocommit and explicit tx witho
         defer bsqlite.Database.close(move db)
         let _ = db.exec("CREATE TABLE s(v INT); INSERT INTO s VALUES(1),(2)")?
         let st_idle = db.prepare("SELECT v FROM s")?
-        assert end_stmt(bsqlite.Statement.cancel(move st_idle, mut db)) is .None
+        assert (try bsqlite.Statement.cancel_owned(move st_idle, mut db)).err() is .None
         let st_mid = db.prepare("SELECT v FROM s")?
         let mid_step = try st_mid.step(mut db)
-        let mid_end = end_stmt(bsqlite.Statement.cancel(move st_mid, mut db))
+        let mid_end = (try bsqlite.Statement.cancel_owned(move st_mid, mut db)).err()
         assert mid_step is .Ok(.Row) && mid_end is .None
         let st_done = db.prepare("SELECT v FROM s WHERE v = 99")?
         let done_step = try st_done.step(mut db)
-        let done_end = end_stmt(bsqlite.Statement.cancel(move st_done, mut db))
+        let done_end = (try bsqlite.Statement.cancel_owned(move st_done, mut db)).err()
         assert done_step is .Ok(.Done) && done_end is .None
     }
 }
@@ -794,17 +794,17 @@ test "Statement.cancel rejects wrong owner without touching either database pend
         }
         match move st2_res {
             .Err(_) => {
-                let _ = end_stmt(bsqlite.Statement.cancel(move st1, mut db1))
+                let _ = (try bsqlite.Statement.cancel_owned(move st1, mut db1)).err()
                 assert false
             }
             .Ok(st2) => {
                 let s2 = try st2.step(mut db2)
                 let (wrong_owner, f1): (bool, Option<bsqlite.Error>) = match move bsqlite.Statement.cancel(move st1, mut db2) {
-                    .WrongOwner(st1_back) => (true, end_stmt(bsqlite.Statement.finish(move st1_back, mut db1))),
+                    .WrongOwner(st1_back) => (true, (try bsqlite.Statement.finish_owned(move st1_back, mut db1)).err()),
                     .Closed => (false, .None),
                     .Failed(e) => (false, .Some(e)),
                 }
-                let f2 = end_stmt(bsqlite.Statement.finish(move st2, mut db2))
+                let f2 = (try bsqlite.Statement.finish_owned(move st2, mut db2)).err()
                 assert s1 is .Ok(.Row)
                 assert s2 is .Ok(.Row)
                 assert wrong_owner

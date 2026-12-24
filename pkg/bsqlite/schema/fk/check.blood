@@ -195,9 +195,9 @@ priv fn report_row(mut r: Relation, move vals: Vec<OwnedVal>) fails { Error } {
     r.rows.push(OutRow { vals, keys: [], ord: r.rows.len(), bytes })
 }
 
-priv fn list_references(cat: Catalog, rules: [ReferenceRule], mut r: Relation) fails { Error } {
+priv fn list_references(schema: Schema, rules: [ReferenceRule], mut r: Relation) fails { Error } {
     for rule in rules {
-        let t = cat.schema.tables[rule.owner.raw]
+        let t = schema.tables[rule.owner.raw]
         for i in 0..rule.columns.len() {
             let parent = if rule.parent_columns.len() > 0 { ss_text(rule.parent_columns[i]) } else { OwnedVal.Null }
             report_row(mut r, [.Int(rule.ordinal.to_i64()), .Int(i.to_i64()), ss_text(rule.parent_name),
@@ -253,7 +253,7 @@ priv fn foreign_report(mut s: Session, op: PragmaOp, labels: bool, mut out: Outp
         let end = start + 1
         while end < rules.len && rules[end].owner == owner { end += 1 }
         if reporting(cat.schema, op, owner) {
-            if op is .ForeignKeyList { list_references(cat, rules[start..end], mut r)? }
+            if op is .ForeignKeyList { list_references(cat.schema, rules[start..end], mut r)? }
             else { check_references(mut s.pager, cat, rules[start..end], s.facts, mut certs, mut tw, mut r)? }
         }
         start = end

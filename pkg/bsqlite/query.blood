@@ -163,7 +163,7 @@ priv fn describe_values(q: Query, merge_runs: bool, mut rel: Relation) -> u64 {
 }
 
 priv fn finish(q: Query, t: TableRef, plan: Plan, mode: Run, move acc: Acc, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
-    if q.stream { return Outcome { plan, rows: acc.visible, peak_rows: 0 } }
+    if q.stream { return Outcome { plan, plan_index: move acc.plan_index, rows: acc.visible, peak_rows: 0 } }
     if q.has_agg { finish_groups(q, t, mut acc.buckets, mut acc.results)? }
     if has_win(q) { finish_windows(q, t, mut acc.tmp, mut acc.results)? }
     let peak: u64 = acc.buckets.groups.len() + acc.results.peak
@@ -180,7 +180,7 @@ priv fn finish(q: Query, t: TableRef, plan: Plan, mode: Run, move acc: Acc, mut 
         rel.row_errs = move row_errs
         rel.poison_errs = move poison_errs
     }
-    Outcome { plan, rows: shown, peak_rows: peak }
+    Outcome { plan, plan_index: move acc.plan_index, rows: shown, peak_rows: peak }
 }
 
 /// Hand the window OFFSET and LIMIT select from finished `rows` to the
@@ -339,7 +339,7 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
         }
         .None => if mode.exists_only { suppress_exists_projection(mut q) },
     }
-    reject_indexed_between(t, q)?
+    check_between_bounds(t, q, scan_between_filter(s, t, q))?
     if q.defer_key_err && q.filter is .Some(fe) && expr_may_fail_mode(q, fe, t.cols, 0, false) {
         q.defer_filter = .Some(fe)
         q.filter = .None
@@ -428,7 +428,7 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
     if q.limit == .Some(0) { return Outcome { rows: 0, plan: Plan.LimitZero, peak_rows: 0 } }
     if env.describe_only { return ss_none() }
     let empty_ids: Vec<u64> = []
-    if ids.len > 0 && !eval_eager_tvfs(mut q, t, mut env, ids)? {
+    if ids.len > 0 && !eval_eager_tvfs(mut p, s, mut q, t, mut env, ids)? {
         empty_ids.reserve(ids.len)
         for id in ids {
             let er: Relation = relation()
@@ -452,7 +452,9 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
     if p.fast_paths && mode.trusted_indexes && mode.depth == 0 && t.root >= 2 && !t.without_rowid && !q.has_per_row_sub {
         if index is .Some(ix) && is_count_star_eq(q, ix) {
             let n: u64 = count_index_eq(mut p, ix, q.lits.view_of())?
-            return emit_count_star(q, mode, n, mut rel, mut out)?
+            let done = emit_count_star(q, mode, n, mut rel, mut out)?
+            done.plan_index = index_name_for_root(s, ix.root)
+            return done
         }
     }
     if p.fast_paths && t.root != 0 && (!t.without_rowid || t.root >= 2) && index is .None && !q.has_per_row_sub && is_count_star(q) {
@@ -467,7 +469,9 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
         let n = if ix_root >= 2 { count_index_cells(mut p, ix_root)? }
             else if t.without_rowid { count_index_cells(mut p, t.root)? }
             else { count_cells(mut p, t.root)? }
-        return emit_count_star(q, mode, n, mut rel, mut out)?
+        let done = emit_count_star(q, mode, n, mut rel, mut out)?
+        if ix_root >= 2 { done.plan_index = index_name_for_root(s, ix_root) }
+        return done
     }
     q.resident = resident_slots(q, t)
     if want_pull && !can_pull && t.root != 0 && !t.without_rowid {
@@ -479,13 +483,14 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
                 rel.pull = .Some(ScanSpec { root: t.root, table, index: .None })
                 return Outcome { rows: 0, plan: Plan.RowidSeek(key), peak_rows: 0 }
             }
-            .Rowids { ids: probed_ids, plan, .. } => {
+            .Rowids { ids: probed_ids, plan, root, .. } => {
+                let plan_index = index_name_for_root(s, root)
                 if probed_ids.len() == 0 {
-                    return Outcome { rows: 0, plan, peak_rows: 0 }
+                    return Outcome { rows: 0, plan, plan_index, peak_rows: 0 }
                 }
                 rel.pull = .Some(ScanSpec { root: t.root, table, index: .None })
                 rel.rowids = move probed_ids
-                return Outcome { rows: 0, plan, peak_rows: 0 }
+                return Outcome { rows: 0, plan, plan_index, peak_rows: 0 }
             }
             .Fallback(_) => {
                 rel.pull = .Some(ScanSpec { root: t.root, table, index: .None })
@@ -528,6 +533,7 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
     }
     let acc: Acc = accumulator_with_key(q, mode.header, env.hash_key)
     let plan: Plan = if t.without_rowid && index is .Some(ix) {
+        if ix.tail is .Primary(i) { acc.plan_index = .Some(s.indexes[i].name.clone()) }
         scan_secondary(mut p, q, t, s, ix, mut acc, mut out)?
     } else if t.without_rowid {
         let trimmed_primary = false

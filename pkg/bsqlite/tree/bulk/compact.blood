@@ -14,6 +14,10 @@ priv struct BkSpace { priv next: u64, priv old: u64, priv high: u64 }
 priv fn bk_claim(mut p: Pager, mut s: BkSpace) -> PageId needs { std.sys.Fs } fails { Error } {
     let g = p.pool.geometry
     let at = s.next
+    if at > p.max_page_count {
+        p.page_limit_hit = true
+        fail Error.Full
+    }
     let id = page_id(g, at, MAX_DB_PAGES)?
     s.next = next_page(g, at)
     if at > s.high { s.high = at }

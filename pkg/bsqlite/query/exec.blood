@@ -14,6 +14,7 @@ pub struct TableRef {
 }
 
 priv struct Acc {
+    priv plan_index: Option<str> = .None,
     priv results: Results,
     priv buckets: Buckets,
     priv tmp: std.bytes.Bytes,
@@ -702,8 +703,9 @@ pub enum Plan {
 }
 
 /// The rows produced and the path that produced them.
-@derive(Copy)
 pub struct Outcome {
+    /// Name of the secondary index actually used, including after a retry.
+    pub plan_index: Option<str> = .None,
     pub rows: u64,
     pub plan: Plan,
     /// Peak admitted output rows plus retained groups in this SELECT.
@@ -764,6 +766,13 @@ priv fn probe_budget(p: Pager) -> u64 {
     std.num.max(INDEX_PROBE_CAP, std.num.min(131_072u64, page_count(p)))
 }
 
+priv fn index_name_for_root(s: Schema, root: u32) -> Option<str> {
+    for ix in s.indexes {
+        if ix.root == root { return .Some(ix.name.clone()) }
+    }
+    .None
+}
+
 priv fn plan_index_keys(s: Schema, q: Query, ix: IndexPlan) -> Option<[IndexKey]> from { s } {
     match ix.tail {
         .Clustered(ti) => {
@@ -775,7 +784,7 @@ priv fn plan_index_keys(s: Schema, q: Query, ix: IndexPlan) -> Option<[IndexKey]
             .None
         }
         .Primary(i) => {
-            if i < s.indexes.len() && s.indexes[i].predicate.len == 0 {
+            if i < s.indexes.len() {
                 return .Some(s.indexes[i].layout.keys.view_of())
             }
             .None
@@ -783,7 +792,7 @@ priv fn plan_index_keys(s: Schema, q: Query, ix: IndexPlan) -> Option<[IndexKey]
         .Rowid => {
             let src = q.sources[0]
             for db_ix in s.indexes {
-                if db_ix.root != ix.root || db_ix.predicate.len != 0 || !name_eq(db_ix.table, src.name) { continue }
+                if db_ix.root != ix.root || !name_eq(db_ix.table, src.name) { continue }
                 if src.hint is .Force(hname) && !name_eq(db_ix.name, hname) { continue }
                 return .Some(db_ix.layout.keys.view_of())
             }
@@ -854,7 +863,7 @@ priv enum PhysicalIndex { Done(Plan), Fallback(RowRange) }
 priv enum IndexProbeResult {
     Empty(RowRange),
     Point(i64),
-    Rowids { ids: Vec<i64>, plan: Plan, trimmed: bool, cap: u64 },
+    Rowids { ids: Vec<i64>, plan: Plan, root: u32, trimmed: bool, cap: u64 },
     Fallback(RowRange),
 }
 
@@ -868,7 +877,9 @@ priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ind
     if range.lo > range.hi { return .Empty(range) }
     let forced = q.sources[0].hint is .Force
     if !forced && range.lo == range.hi { return .Point(range.lo) }
-    if index is .Some(ix) {
+    let candidate = index
+    let tried: Vec<u32> = []
+    while candidate is .Some(ix) {
         // An automatic full-index walk was chosen only for a proven ORDER
         // BY bound. It need not speculate about a range's selectivity.
         let base_cap: u64 = if forced || ix.access is .All { MAX_INDEX_IDS } else { probe_budget(p) }
@@ -901,9 +912,13 @@ priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ind
                     if !trimmed && (q.row_order ?? false) { ids.reverse() }
                 }
             }
-            return .Rowids { ids, plan: index_plan(ix), trimmed, cap }
+            return .Rowids { ids, plan: index_plan(ix), root: ix.root, trimmed, cap }
         }
         if forced { fail Error.ResourceLimit }
+        // Bound speculative work even on tables with many redundant indexes.
+        if tried.len() >= 3 || tried.len() + 1 >= s.indexes.len() { break }
+        tried.push(ix.root)
+        candidate = choose_remaining_index(s, q, t, tried.view_of())?
     }
     .Fallback(range)
 }
@@ -920,7 +935,8 @@ priv fn scan_physical_probe(mut p: Pager, q: Query, t: TableRef, s: Schema, inde
             let b = scan_buffers(p)
             .Done(scan_point(mut p, q, t, key, mut b, mut acc, mut out)?)
         }
-        .Rowids { ids, plan, trimmed, cap } => {
+        .Rowids { ids, plan, root, trimmed, cap } => {
+            acc.plan_index = index_name_for_root(s, root)
             let b = scan_buffers(p)
             scan_rowids(mut p, ids.view_of(), q, t, true, mut b, mut acc, mut out)?
             if trimmed && ids.len() == cap && acc.seen < ids.len() { fail Error.Corrupt }

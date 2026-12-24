@@ -100,7 +100,12 @@ priv fn allocate_page(mut p: Pager, use_as: PageUse) -> Detached needs { std.sys
         return Detached { page: trunk, use_as }
     }
     if h.freelist_pages != 0 { fail Error.Corrupt }
-    let id = page_id(g, next_page(g, page_count(p)), MAX_DB_PAGES)?
+    let next = next_page(g, page_count(p))
+    if next > p.max_page_count {
+        p.page_limit_hit = true
+        fail Error.Full
+    }
+    let id = page_id(g, next, MAX_DB_PAGES)?
     sp_write(mut p, id, .Extend, .Fill(0, 0, 0))?
     Detached { page: id, use_as }
 }

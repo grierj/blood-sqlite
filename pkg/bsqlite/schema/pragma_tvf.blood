@@ -1,0 +1,113 @@
+namespace bsqlite
+
+@derive(Copy, Eq)
+priv enum SchemaPragma { TableInfo, TableXInfo, IndexList, IndexInfo, IndexXInfo, ForeignKeyList, DatabaseList }
+
+priv fn schema_pragma(name: str) -> Option<SchemaPragma> {
+    if name_eq(name, "pragma_table_info") { return .Some(.TableInfo) }
+    if name_eq(name, "pragma_table_xinfo") { return .Some(.TableXInfo) }
+    if name_eq(name, "pragma_index_list") { return .Some(.IndexList) }
+    if name_eq(name, "pragma_index_info") { return .Some(.IndexInfo) }
+    if name_eq(name, "pragma_index_xinfo") { return .Some(.IndexXInfo) }
+    if name_eq(name, "pragma_foreign_key_list") { return .Some(.ForeignKeyList) }
+    if name_eq(name, "pragma_database_list") { return .Some(.DatabaseList) }
+    .None
+}
+
+priv fn SchemaPragma.op(kind: SchemaPragma, move arg: Option<str>) -> PragmaOp {
+    match kind {
+        .TableInfo => .TableInfo(move arg),
+        .TableXInfo => .TableXInfo(move arg),
+        .IndexList => .IndexList(move arg),
+        .IndexInfo => .IndexInfo(move arg),
+        .IndexXInfo => .IndexXInfo(move arg),
+        .ForeignKeyList => .ForeignKeyList(move arg),
+        .DatabaseList => .DatabaseList,
+    }
+}
+
+priv fn tvf_has_col(kind: TvfKind, name: str) -> bool {
+    let .Pragma(k) = kind else { return j_tvf_has_col(name) }
+    if is_rowid_alias(name) { return true }
+    if !(k is .DatabaseList) && (name_eq(name, "arg") || name_eq(name, "schema")) { return true }
+    for label in pragma_labels(k.op(.None)) { if name_eq(label, name) { return true } }
+    false
+}
+
+/// SQLite declares no affinity for the visible pragma columns. The rowid
+/// starts at one and the two optional arguments are hidden from SELECT *.
+priv fn tvf_description(kind: TvfKind) -> Relation {
+    let .Pragma(k) = kind else { return j_tvf_describe_rel() }
+    let r = relation()
+    let rid = result_column("rowid", .Integer, .Binary, 0)
+    rid.visibility = .Rowid
+    rid.decl = "INTEGER"
+    rid.has_coll = false
+    r.cols.push(move rid)
+    r.set_coll.push(.None)
+    r.in_coll.push(.Binary)
+    let names = pragma_labels(k.op(.None))
+    let visible = names.len()
+    if !(k is .DatabaseList) { names.push("arg"); names.push("schema") }
+    for name in move names {
+        let col = result_column(move name, .None, .Binary, r.cols.len())
+        if r.cols.len() > visible { col.visibility = .Hidden }
+        r.cols.push(move col)
+        r.set_coll.push(.Some(.Binary))
+        r.in_coll.push(.Binary)
+    }
+    r
+}
+
+priv fn pragma_argument(args: [OwnedVal], i: u64) -> Option<str> {
+    if i >= args.len { return .None }
+    match args[i] {
+        .Null => .None,
+        .Text(b) | .Blob(b) => (try std.bytes.to_str(until_nul(b.view_of()))).ok(),
+        .Int(n) => .Some("$n"),
+        .Real(f) => {
+            let buf = std.bytes.Bytes.new()
+            fmt_real(f, mut buf)
+            (try buf.to_str()).ok()
+        }
+    }
+}
+
+priv fn eval_tvf(mut p: Pager, schema: Schema, src: Source, args: [OwnedVal], budget: u64) -> Relation needs { std.sys.Fs } fails { Error } {
+    let .Pragma(k) = src.tvf_kind else {
+        return j_tvf_eval(src.tvf_kind, args, src.tvf_need_json, src.tvf_need_root, budget)?
+    }
+    let r = tvf_description(src.tvf_kind)
+    let arg = pragma_argument(args, 0)
+    let db = pragma_argument(args, 1)
+    if db is .Some(name) && !name_eq(name, "main") {
+        if name_eq(name, "temp") { return r }
+        fail Error.Sql { at: 0 }
+    }
+    if k is .ForeignKeyList {
+        if arg is .Some(table) && schema.table_index(table) is .Some(i) {
+            let rules = declared_references(schema, TableId { raw: i.to_u32() }, schema.tables[i].sql)?
+            list_references(schema, rules.view_of(), mut r)?
+        }
+    } else {
+        schema_report(mut p, schema, k.op(arg.clone()), mut r)?
+    }
+    if r.retained > budget { fail Error.ResourceLimit }
+    let extra = 32u64
+    if !(k is .DatabaseList) {
+        extra += 64 + (if arg is .Some(a) { a.len() } else { 0 }) + (if db is .Some(d) { d.len() } else { 0 })
+    }
+    for i in 0..r.rows.len() {
+        charge_limit(mut r.retained, extra, budget)?
+        let vals: Vec<OwnedVal> = Vec.with_capacity(r.cols.len())
+        vals.push(.Int(i.to_i64() + 1))
+        for v in move std.mem.take(mut r.rows[i].vals) { vals.push(move v) }
+        if !(k is .DatabaseList) {
+            vals.push(if arg is .Some(a) { ss_text(a) } else { .Null })
+            vals.push(if db is .Some(d) { ss_text(d) } else { .Null })
+        }
+        r.rows[i].bytes += extra
+        r.rows[i].vals = move vals
+    }
+    r
+}

@@ -212,6 +212,7 @@ priv fn refresh_session_state(mut s: Session, access: Access, changed: bool) nee
     let need_admit = s.pager.proof is .Needed &&
         (access is .SharedWriter || (is_writer && !is_virtual(s.pager) && page_count(s.pager) != 0))
     if !changed && !need_admit { return }
+    s.pager.max_page_count = std.num.max(page_count(s.pager), s.pager.max_page_count)
     s.rollback_coverage.slots.clear()
     if is_writer && (access is .SharedWriter || s.pager.proof is .Needed) {
         s.facts = empty_evidence_for(s.trusted)
@@ -335,7 +336,7 @@ priv fn abort_pager_keep_read(mut s: Session) needs { std.sys.Fs } fails { Error
 
 priv fn is_read_only_pragma(op: PragmaOp) -> bool {
     op is .JournalMode | .Synchronous | .WalAutocheckpoint | .PageSize |
-        .PageCount | .FreelistCount | .SchemaVersion | .UserVersion |
+        .PageCount | .MaxPageCount | .FreelistCount | .SchemaVersion | .UserVersion |
         .ApplicationId | .Encoding | .ForeignKeys | .DeferForeignKeys |
         .RecursiveTriggers | .ForeignKeyCheck | .ForeignKeyCheckTable |
         .ForeignKeyList | .CacheSize | .TableInfo | .TableXInfo |

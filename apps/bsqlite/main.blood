@@ -6,10 +6,11 @@ priv const VERSION: str = "bsqlite 0.1.0"
 /// Run a SQL script against a SQLite database or :memory:.
 @derive(cli.Command)
 priv struct Cli {
-    // The two switches are counts, not bools: a count keeps the parser total, so a second
+    // The switches are counts, not bools: a count keeps the parser total, so a second
     // occurrence is refused here with the same `Duplicate` block a single-value option renders.
     @cli.Command(count: true, help: "print column names as the first row") priv header: u8,
     @cli.Command(count: true, help: "print the query plan on stderr") priv plan: u8,
+    @cli.Command(count: true, help: "skip full verification on first write (normally checks the entire database). Only for local files you vouch for") priv trusted: u8,
     @cli.Command(positional: true, value_name: "DB", help: "SQLite database file or :memory: for a private database") priv db: str,
     @cli.Command(positional: true, value_name: "SQL", help: "SQL script (default: standard input)") priv sql: Option<str>,
 }
@@ -52,7 +53,7 @@ priv fn repeated_flag(field: str) -> cli.Usage {
     }
 }
 
-/// Reports a repeated flag and returns its exit code, so the two checks stay one line each.
+/// Reports a repeated flag and returns its exit code, so the checks stay one line each.
 priv fn report_repeated(field: str) -> u8 needs { std.sys.Stdio } {
     let u: cli.Usage = repeated_flag(field)
     cli.report(move u)
@@ -80,10 +81,20 @@ priv fn run(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sy
         std.sys.Stdio.eprintln("bsqlite: ${bsqlite.error_text(bsqlite.Error.Usage)}")
         return 2
     }
-    let res: bsqlite.Outcome = bsqlite.execute_script_stdio(c.db, sql, c.header == 1, std.sys.temp_dir())?
+    let scratch = std.sys.temp_dir()
+    let res = if c.trusted == 1 {
+        bsqlite.execute_script_stdio_trusted(c.db, sql, c.header == 1, scratch)?
+    } else {
+        bsqlite.execute_script_stdio(c.db, sql, c.header == 1, scratch)?
+    }
     if c.plan == 1 && (!(res.plan is .NoTable) || res.ran) {
         // `eprintln` writes the newline: the text must not carry a second one
-        std.sys.Stdio.eprintln("plan: ${bsqlite.plan_text(res.plan)}")
+        let plan = bsqlite.plan_text(res.plan)
+        if res.plan_index is .Some(name) {
+            std.sys.Stdio.eprintln("plan: $plan ($name)")
+        } else {
+            std.sys.Stdio.eprintln("plan: $plan")
+        }
     }
     0
 }
@@ -96,6 +107,7 @@ pub fn exec_words(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
         },
     }
     if c.header > 1 { return report_repeated("header") }
+    if c.trusted > 1 { return report_repeated("trusted") }
     if c.plan > 1 { return report_repeated("plan") }
     try { run(c)? } catch {
         bsqlite.Error.BrokenPipe => 0u8,
