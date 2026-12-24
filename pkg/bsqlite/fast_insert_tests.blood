@@ -442,14 +442,14 @@ test "fast INSERT measures operands before copying and leaves outsized rows to o
             assert st.step(mut db)? == .Done
             st.reset(mut db)?
             assert db.session.insert.mark is .Some && fi_scratch_clear(db)
-            // Two 3000-byte copies overflow the leaf: ordinary DML chains them.
+            // Two 3000-byte copies overflow the leaf: fast_append chains them
+            // directly from bound slots without copying through ordinary DML (#2160).
             st.bind(1, .Int(2))?
             st.bind(2, .Blob(Vec.filled(3000, 8u8)))?
             assert st.step(mut db)? == .Done
             st.reset(mut db)?
             assert db.changes() == 1 && db.last_insert_rowid() == 2
-            // Ordinary DML moved the pager past the cached edge.
-            assert db.session.insert.mark is .Some(m) && m.edge.revision != db.session.pager.mutation
+            assert db.session.insert.mark is .None
             assert fi_scratch_clear(db)
             // One 34 MiB slot named twice exceeds the record budget.
             let total = db.total_changes()

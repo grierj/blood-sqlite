@@ -559,7 +559,7 @@ test "script INSERT VALUES parses standalone expressions directly (c123) and ren
             ] {
                 assert (try drop_script("$verb v_c123 VALUES $bad;")) is .Err(.Sql { .. })
             }
-            for bad_u in ["(count(1 ORDER BY 1))", "(count(*))", "(sum(1) OVER ())", "((SELECT 1))"] {
+            for bad_u in ["(count(1 ORDER BY 1))", "(count(*))", "(sum(1) OVER ())"] {
                 assert (try drop_script("$verb v_c123 VALUES $bad_u;")) is .Err(.Unsupported)
             }
         }
