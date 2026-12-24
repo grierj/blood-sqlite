@@ -98,8 +98,10 @@ priv fn verify_report_miss(mut p: Pager, cat: Catalog, table: TableId, spec: Tre
     if facts.trusted || mu_coverage_exact(cat, p, facts, spec) { return }
     let slot = id.raw.to_u64()
     if slot >= cat.schema.indexes.len() { fail Error.Corrupt }
-    if certs.len() <= slot { certs.reserve(slot + 1 - certs.len()) }
-    while certs.len() <= slot { certs.push(.Unseen) }
+    if certs.len() <= slot {
+        certs.reserve(slot + 1 - certs.len())
+        while certs.len() <= slot { certs.push(.Unseen) }
+    }
     match certs[slot] {
         .Certified => (),
         .Unseen => {

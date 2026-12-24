@@ -1,6 +1,8 @@
 .blood/
 bin/
+target/
 *.db
 *.db-wal
 *.db-shm
 *.db-journal
+

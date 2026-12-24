@@ -30,7 +30,7 @@ priv const OP_ARROW: u8 = 22
 priv const OP_ARROW2: u8 = 23
 priv const MAX_EXPR_DEPTH: u32 = 96
 priv const MAX_STORED_READ_TOKENS: u64 = 8_192
-// Portability ceilings matching compat/sqlite3_shim.c (SQLITE_LIMIT_FUNCTION_ARG,
+// Portability ceilings matching upstream compat/sqlite3_shim.c (SQLITE_LIMIT_FUNCTION_ARG,
 // SQLITE_LIMIT_COLUMN) and tested 127-limit SQLite builds; upstream SQLite raised
 // the default SQLITE_MAX_FUNCTION_ARG from 127 to 1000 in 3.48.0.
 priv const MAX_CALL_ARGS: u64 = 127

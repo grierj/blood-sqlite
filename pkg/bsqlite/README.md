@@ -59,4 +59,4 @@ On POSIX a read-only batch runs while SQLite commits and checkpoints in WAL mode
 
 ## Related packages
 
-See [sql.sqlite](../sql/sqlite/README.md) for the typed SQL adapter and [the project overview](../../README.md) for installation. The C and Wasm entry points, compatibility shim and external oracle scripts live in [upstream Blood](https://github.com/anomalyco/blood/tree/eb15346d291b45817df527904f02d94c310f8772/pkg/bsqlite).
+See [sql.sqlite](../sql/sqlite/README.md) for the typed SQL adapter and [the project overview](../../README.md) for installation. The Blood-side C/Wasm FFI entry points remain in `pkg/bsqlite/ffi/`, while the native C compatibility shim (`compat/`) and external oracle scripts live in [upstream Blood](https://github.com/anomalyco/blood/tree/eb15346d291b45817df527904f02d94c310f8772/pkg/bsqlite).

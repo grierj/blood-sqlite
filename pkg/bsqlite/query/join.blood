@@ -314,8 +314,10 @@ priv fn build_source_scan(q: Query, table: Table, start: u64, width: u64) -> Sou
         if end > scan.need { scan.need = end }
         if end > 0 {
             if scan.resident.len() == 0 { scan.resident = Vec.filled(ncols, false) }
-            if scan.resident.len() < end { scan.resident.reserve(end - scan.resident.len()) }
-            while scan.resident.len() < end { scan.resident.push(false) }
+            if scan.resident.len() < end {
+                scan.resident.reserve(end - scan.resident.len())
+                while scan.resident.len() < end { scan.resident.push(false) }
+            }
             scan.resident[end - 1] = true
         }
     }
@@ -324,8 +326,10 @@ priv fn build_source_scan(q: Query, table: Table, start: u64, width: u64) -> Sou
             let slot: i64 = table.cols[ci].slot
             if slot >= 0 && slot.to_u64() + 1 > scan.need { scan.need = slot.to_u64() + 1 }
         }
-        if scan.resident.len() < scan.need { scan.resident.reserve(scan.need - scan.resident.len()) }
-        while scan.resident.len() < scan.need { scan.resident.push(true) }
+        if scan.resident.len() < scan.need {
+            scan.resident.reserve(scan.need - scan.resident.len())
+            while scan.resident.len() < scan.need { scan.resident.push(true) }
+        }
         for item in mut scan.resident { item = true }
     }
     scan.need_cmp = scan.need

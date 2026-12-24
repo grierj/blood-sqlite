@@ -47,6 +47,7 @@ priv struct WinFrame {
 /// Reusable window definition: either a named `WINDOW w AS (...)` or an inline `OVER (...)`.
 /// `part_first`/`part_count` index into `Query.win_parts`; `ord_first`/`ord_count` index into
 /// `Query.win_orders` (with `is_ord = false`, since bare integers are constants inside `OVER`).
+@derive(Copy)
 priv struct WinSpec {
     priv base_name: Option<StrSpan> = .None,
     priv part_first: u32 = 0,
@@ -373,7 +374,7 @@ priv fn inherit_win_spec(base: WinSpec, spec: WinSpec, at: u64) -> WinSpec fails
     if base.frame is .Some { fail Error.Sql { at } }
     if spec.part_count > 0 { fail Error.Sql { at } }
     if base.ord_count > 0 && spec.ord_count > 0 { fail Error.Sql { at } }
-    let out: WinSpec = spec.clone()
+    let out: WinSpec = spec
     out.part_first = base.part_first
     out.part_count = base.part_count
     if out.ord_count == 0 {
@@ -388,7 +389,7 @@ priv fn resolve_win_def(mut q: Query, idx: u64, mut state: Vec<u8>) fails { Erro
     if state[idx] == 2u8 { return }
     if state[idx] == 1u8 { fail Error.Sql { at: q.window_defs[idx].at.to_u64() } }
     state[idx] = 1u8
-    let spec: WinSpec = q.window_defs[idx].spec.clone()
+    let spec: WinSpec = q.window_defs[idx].spec
     let at: u64 = q.window_defs[idx].at.to_u64()
     if spec.base_name is .Some(bn) {
         let .Some(bi) = find_win_def(q, bn) else { fail Error.Sql { at } }
@@ -444,7 +445,7 @@ priv fn bind_windows(mut q: Query) fails { Error } {
         let at: u64 = w.at.to_u64()
         if w.ref_name is .Some(rn) {
             let .Some(bi) = find_win_def(q, rn) else { fail Error.Sql { at } }
-            w.spec = q.window_defs[bi].spec.clone()
+            w.spec = q.window_defs[bi].spec
             w.ref_name = .None
         } else if w.spec.base_name is .Some(bn) {
             let .Some(bi) = find_win_def(q, bn) else { fail Error.Sql { at } }
