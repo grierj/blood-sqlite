@@ -119,6 +119,9 @@ priv fn trigger_header(sql: str, id: ObjectRef, target: ObjectRef) -> TriggerRul
         if !is_dml(sql, d.peek()) && !d.is_word("SELECT") { fail Error.Sql { at: start } }
         let extent = sql_extent(sql, start)?
         if extent.end == sql.len || extent.returning is .Some { fail Error.Sql { at: extent.end } }
+        if extent.conflict is .Some && (tok_is(sql, extent.main_verb, "INSERT") || tok_is(sql, extent.main_verb, "REPLACE")) {
+            fail Error.Unsupported
+        }
         let command = ddl_slice(sql, start, extent.end)?
         check_trigger_command(command)?
         body.push(move command)
@@ -293,6 +296,7 @@ priv fn trigger_syntax(sql: str, syntax: SyntaxUse) -> TriggerSyntax fails { Err
         if verb == .Update {
             p.expect("SET")?
             loop {
+                if p.punct('(') { fail Error.Unsupported }
                 fields.push(p.ident()?)
                 p.expect_punct('=')?
                 let expr = parse_expr(mut p, mut q, 0)?
@@ -300,6 +304,7 @@ priv fn trigger_syntax(sql: str, syntax: SyntaxUse) -> TriggerSyntax fails { Err
                 if !p.punct(',') { break }
                 p.pos += 1
             }
+            if p.word("FROM") { fail Error.Unsupported }
         }
         q.projected = q.exprs.len()
         if p.consume("WHERE") { q.filter = .Some(parse_expr(mut p, mut q, 0)?) }

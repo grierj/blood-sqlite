@@ -836,3 +836,21 @@ test "write_generation installs the new generation and poisons when the old map 
         }
     }
 }
+
+test "wal_write a commit beyond the WAL frame limit identifies the cap before appending" {
+    provide { std.sys.MemFs } {
+        lp_seed("/db", FIXTURE_WAL_DB)?
+        lp_seed("/db-wal", FIXTURE_WAL)?
+        let p = lp_open("/db", "/", 4)?
+        defer Pager.close(move p)
+        adopt(mut p, .Keep)?
+        // Move only the in-memory frontier to the cap, without writing a GiB.
+        let log = ww_log(p)?
+        log.committed.frames = MAX_WAL_PAGES.to_u32()
+        p.snap.base = .Wal(log)
+        assert (try lp_commit(mut p, 2, 4000, b"full", Settings {})) is .Err(.WalFrameLimit)
+        assert lp_read("/db-wal")?.view_of().eq(FIXTURE_WAL)
+        assert error_text(.WalFrameLimit).contains("262,144-frame WAL limit")
+        assert abi_code(.WalFrameLimit) == ABI_LIMIT
+    }
+}

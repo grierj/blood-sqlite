@@ -20,6 +20,7 @@ pub enum Error {
     Constraint,
     Mismatch,
     Transaction,
+    WalFrameLimit,
 }
 
 /// Sub-classification of [[Error.Constraint]] derived from the engine's last extended
@@ -92,6 +93,7 @@ pub fn error_text(e: Error) -> str {
         .Ambiguous => "ambiguous column name"
         .IntegerOverflow => "integer overflow"
         .ResourceLimit => "query exceeds resource limit"
+        .WalFrameLimit => "commit exceeds the 262,144-frame WAL limit"
         .Full => "database or disk is full"
         .Busy => "database is locked"
         .Constraint => "constraint failed"

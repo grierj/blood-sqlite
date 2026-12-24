@@ -21,7 +21,7 @@ priv fn map_bs_error(e: bsqlite.Error) -> sql.Error {
         .Truncated => .Internal,
         .Corrupt => .Internal,
         .InvalidHeader => .Internal,
-        .ResourceLimit => .Internal,
+        .ResourceLimit | .WalFrameLimit => .Internal,
         .Full => .Internal,
     }
 }

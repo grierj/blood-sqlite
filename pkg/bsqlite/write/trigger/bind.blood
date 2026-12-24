@@ -691,7 +691,7 @@ priv fn visit_actions(cat: Catalog, objects: SqlObjects, visit: TriggerVisit, mu
         sets.actions.insert(move akey, ())
         visits.actions.push((id, visit.verb))
         if action == .Cascade && visit.verb == .Delete {
-            visit_trigger(mut visits, .Table(rule.owner), .Delete, .Some(.Abort), [], [], false)?
+            visit_trigger(mut visits, .Table(rule.owner), .Delete, .None, [], [], false)?
         } else {
             let child = cat.schema.tables[rule.owner.raw]
             let fields: Vec<str> = []
@@ -706,8 +706,10 @@ priv fn visit_actions(cat: Catalog, objects: SqlObjects, visit: TriggerVisit, mu
     }
 }
 
-priv fn trigger_mode(outer: Option<ConflictPolicy>, inner: Option<ConflictPolicy>) -> Option<ConflictPolicy> {
-    if outer is .Some { outer } else { inner }
+priv fn trigger_mode(outer: Option<ConflictPolicy>, step: TriggerStep) -> Option<ConflictPolicy> {
+    // A DELETE step starts its own trigger chain with the default policy.
+    if step.verb == .Delete { return .None }
+    if step.target is .Some(.Virtual(_)) || outer is .None { step.mode } else { outer }
 }
 
 priv fn expand_trigger(mut p: Pager, cat: Catalog, rule: TriggerRule, mode: Option<ConflictPolicy>,
@@ -721,7 +723,7 @@ priv fn expand_trigger(mut p: Pager, cat: Catalog, rule: TriggerRule, mode: Opti
     for step in unit.steps {
         let .Some(t) = step.target else { continue }
         let verb: RowVerb = if step.verb == .Insert { .Insert } else if step.verb == .Delete { .Delete } else { .Update }
-        let policy = trigger_mode(mode, step.mode)
+        let policy = trigger_mode(mode, step)
         if state.foreign_keys && t is .Table(ti) { validate_event(cat, ti, verb, step.targets.view_of(), true)? }
         visit_trigger(mut visits, t, verb, policy, step.mentioned.view_of(), step.targets.view_of(), false)?
     }

@@ -134,7 +134,8 @@ priv fn checkpoint_run(mut p: Pager, mode: Checkpoint) -> CheckpointResult needs
         ww_stable_wal(p)?
         log.stable = .Through(gen.id, frames)
     }
-    errdefer { p.phase = .Poisoned }
+    // Backfill is retryable while the WAL still covers every page being
+    // copied. Only retirement below can invalidate the committed log.
     // The newest committed version of every address in ascending order, with
     // the effective page 1 last and no clean gap read.
     let buf = std.bytes.Bytes.new()
@@ -176,6 +177,7 @@ priv fn checkpoint_run(mut p: Pager, mode: Checkpoint) -> CheckpointResult needs
     next.restart = .NextAppend
     if mode is .Truncate {
         // Installation is finished and drained; the log retires to a drained zero.
+        errdefer { ww_poison_wal(mut p) }
         ww_cut(p, 0)?
         ww_stable_wal(p)?
         ww_drop_map(mut p, log.map)?
@@ -530,8 +532,9 @@ priv fn auto_checkpoint_after_commit(mut p: Pager, cfg: Settings) needs { std.sy
             }
         }
         .Err(e) => {
-            if !(e is .Busy) { fail e }
-            if p.phase is .Poisoned { fail Error.Io }
+            // The caller already committed. A later checkpoint can retry a
+            // failed backfill as long as the published snapshot is intact.
+            if !(p.phase is .Snapshot) || !(e is .Busy | .Full | .Io) { fail e }
         },
     }
     if p.phase is .Poisoned { fail Error.Io }

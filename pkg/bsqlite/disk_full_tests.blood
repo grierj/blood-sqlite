@@ -467,3 +467,49 @@ test "workspace scratch preserves Full on ENOSPC and maps scratch EOF to Io" {
         }
     }
 }
+
+priv layer Fs.BackfillFault: std.sys.Fs needs { std.sys.Fs, FaultCtrl } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if FaultCtrl.armed(.WriteAt) && same_regular_file(std.sys.Fs.stat_fd(fd)?, std.sys.Fs.stat("/db")?) {
+            if FaultCtrl.take(.WriteAt) is .Some(kind) { fail std.sys.io(kind, "/db") }
+        }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+test "failed automatic WAL backfill leaves INSERT and COMMIT successful and explicit checkpoints retryable" {
+    for mode in ["NORMAL", "EXCLUSIVE"] {
+        provide { std.sys.MemFs, FaultCtrl.Memory } {
+            {
+                let db = Database.open_writer("/db", "/")?
+                defer close_database_with(move db, .Keep)
+                let _ = db.exec("PRAGMA locking_mode=$mode; PRAGMA journal_mode=WAL;
+                    CREATE TABLE t(x); PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=1")?
+                provide { Fs.BackfillFault } {
+                    FaultCtrl.arm(.WriteAt, .Other { code: std.os.ENOSPC })
+                    let _ = db.exec("INSERT INTO t VALUES(1)")?
+                    assert !FaultCtrl.armed(.WriteAt) && db.session.pager.phase is .Snapshot
+                    assert query_count(mut db, "SELECT sum(x) FROM t")? == 1
+                    let _ = db.exec("BEGIN; INSERT INTO t VALUES(2)")?
+                    FaultCtrl.arm(.WriteAt, .Other { code: std.os.EIO })
+                    let _ = db.exec("COMMIT")?
+                    assert !FaultCtrl.armed(.WriteAt) && db.session.pager.phase is .Snapshot
+                    let wal = std.sys.Fs.read("/db-wal")?
+                    assert wal.len() > WAL_HEADER_LEN
+                    FaultCtrl.arm(.WriteAt, .Other { code: std.os.ENOSPC })
+                    assert (try db.exec("PRAGMA wal_checkpoint(PASSIVE)")) is .Err(.Full)
+                    assert std.sys.Fs.read("/db-wal")? == wal
+                    assert query_count(mut db, "SELECT sum(x) FROM t")? == 3
+                }
+            }
+            let reopened = Database.open_writer("/db", "/")?
+            defer Database.close(move reopened)
+            assert query_count(mut reopened, "SELECT sum(x) FROM t")? == 3
+            let _ = reopened.exec("PRAGMA wal_autocheckpoint=1; INSERT INTO t VALUES(4)")?
+            assert std.sys.Fs.stat("/db-wal")?.len == 0
+            assert query_count(mut reopened, "SELECT sum(x) FROM t")? == 7
+            assert integrity_ok(mut reopened)?
+        }
+    }
+}

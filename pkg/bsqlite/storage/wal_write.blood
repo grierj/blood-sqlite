@@ -609,7 +609,7 @@ priv fn append_log(mut p: Pager, batch: Sealed, config: Settings) -> Frontier ne
     let stride = wal_stride(gen.header)?
     if stride != WAL_FRAME_HEADER_LEN + size { fail Error.Corrupt }
     let start = log.committed.frames.to_u64()
-    if start + changed > MAX_WAL_PAGES { fail Error.ResourceLimit }
+    if start + changed > MAX_WAL_PAGES { fail Error.WalFrameLimit }
     let end = WAL_HEADER_LEN + (start + changed) * stride
     if end > std.sys.MAX_FILE_LEN { fail Error.ResourceLimit }
     // The chain continues from the last COMMITTING frame and its checksum, never

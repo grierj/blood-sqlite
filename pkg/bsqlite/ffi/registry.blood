@@ -86,7 +86,7 @@ priv fn abi_code(e: Error) -> i32 {
         .Io => ABI_IO,
         .Corrupt => ABI_CORRUPT,
         .NotFound => ABI_NOTFOUND,
-        .ResourceLimit => ABI_LIMIT,
+        .ResourceLimit | .WalFrameLimit => ABI_LIMIT,
         .Full => ABI_FULL,
         .Constraint => ABI_CONSTRAINT,
         .Mismatch => ABI_MISMATCH,

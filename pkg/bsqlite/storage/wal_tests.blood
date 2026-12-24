@@ -137,8 +137,10 @@ test "wal header rejects an unknown magic, an unsupported version and an invalid
     let magic = std.bytes.Bytes.from_vec(test_bytes(FIXTURE_WAL[0..32]))
     magic.set(3, 0x80)
     assert try { let _ = parse_wal_header(magic.view_of())?; false } catch { e => e is .InvalidHeader }
-    let version = std.bytes.Bytes.from_vec(test_bytes(FIXTURE_WAL[0..32]))
-    version.set(7, 0x19)
+    let torn = test_bytes(FIXTURE_WAL[0..32])
+    torn[7] ^= 1
+    assert (try parse_wal_header(torn.view_of())) is .Err(.Corrupt)
+    let version = da_wal_header(WAL_VERSION + 1)
     assert try { let _ = parse_wal_header(version.view_of())?; false } catch { e => e is .Unsupported }
     let shaped = std.bytes.Bytes.from_vec(test_bytes(FIXTURE_WAL[0..32]))
     shaped.set(8, 0)

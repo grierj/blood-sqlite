@@ -36,14 +36,16 @@ priv fn da_wal_header(version: u32) -> Vec<u8> {
 
 test "durability audit P0-1 a torn or zeroed unpinned WAL header recovers as zero frames" {
     provide { std.sys.MemFs } {
-        // Zero-filled 32-byte header.
         std.sys.Fs.write("/wal", test_bytes(FIXTURE_WAL_DB))?
-        let zeros = std.bytes.Bytes.zeroed(32)
-        std.sys.Fs.write("/wal-wal", std.bytes.Bytes.into_vec(move zeros))?
-        let z = open_test_log()?
-        assert wal_pages(z) == 0 && page_count(z) == 2
-        assert resolve(mut z, pg(1), .Current)? is .Main
-        Pager.close(move z)
+        for cut in [0u64, 2, 4] {
+            let torn = std.bytes.Bytes.zeroed(32)
+            torn.copy_from_slice(0, FIXTURE_WAL, 0, cut)
+            std.sys.Fs.write("/wal-wal", std.bytes.Bytes.into_vec(move torn))?
+            let z = open_test_log()?
+            assert wal_pages(z) == 0 && page_count(z) == 2
+            assert resolve(mut z, pg(1), .Current)? is .Main
+            Pager.close(move z)
+        }
         // A torn header over a whole committed log: its checksum no longer
         // matches, so every frame behind it is ignored rather than refused.
         let torn = std.bytes.Bytes.from_vec(test_bytes(FIXTURE_WAL))

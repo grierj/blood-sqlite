@@ -1649,3 +1649,44 @@ test "standalone SQLite rejects triggers and indexes on system tables before sch
         assert connection_int(mut db, "SELECT seq FROM sqlite_sequence WHERE name='t'")? == 2
     }
 }
+
+test "a trigger DELETE resets the outer conflict policy for nested inserts" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(a UNIQUE); CREATE TABLE queue(x); CREATE TABLE log(k PRIMARY KEY,v);
+            CREATE TRIGGER ti AFTER INSERT ON t BEGIN DELETE FROM queue; END;
+            CREATE TRIGGER tu AFTER UPDATE ON t BEGIN DELETE FROM queue; END;
+            CREATE TRIGGER td AFTER DELETE ON queue BEGIN INSERT INTO log VALUES('k','new'); END;
+            INSERT INTO queue VALUES(1); INSERT INTO log VALUES('k','old')")?
+        for policy in ["REPLACE", "IGNORE"] {
+            assert (try write_test_script("INSERT OR $policy INTO t VALUES(1)")) is .Err(.Constraint)
+            assert write_test_script("SELECT v FROM log; SELECT count(*) FROM queue; SELECT count(*) FROM t")? == "old\n1\n0\n"
+        }
+        let _ = write_test_script("DROP TRIGGER td;
+            CREATE TRIGGER td AFTER DELETE ON queue BEGIN INSERT OR IGNORE INTO log VALUES('k','new'); END;
+            INSERT OR ABORT INTO t VALUES(1)")?
+        assert write_test_script("SELECT v FROM log; SELECT count(*) FROM queue")? == "old\n0\n"
+        assert write_test_script("INSERT INTO queue VALUES(2);
+            INSERT INTO t VALUES(1) ON CONFLICT(a) DO UPDATE SET a=2;
+            SELECT v FROM log; SELECT count(*) FROM queue; SELECT a FROM t")? == "old\n0\n2\n"
+    }
+}
+
+test "valid unsupported trigger DML reports Unsupported at creation and catalog admission" {
+    for body in ["INSERT INTO totals VALUES('k',1) ON CONFLICT(k) DO UPDATE SET n=n+1",
+                 "INSERT INTO totals VALUES('k',1) ON CONFLICT DO NOTHING",
+                 "UPDATE totals SET (n)=(1)", "UPDATE totals SET n=t.x FROM t"] {
+        provide { std.sys.MemFs } {
+            let _ = write_test_script("CREATE TABLE t(x); CREATE TABLE totals(k PRIMARY KEY,n); CREATE TABLE other(x)")?
+            let prefix = "CREATE TRIGGER tr AFTER INSERT ON t BEGIN"
+            assert (try write_test_script("$prefix $body; END")) is .Err(.Unsupported)
+            // Substitute an equal-length stored body to exercise admission on reopen.
+            let stub = "SELECT 1"
+            while stub.len() < body.len() { stub.push(" ") }
+            let _ = write_test_script("$prefix $stub; END")?
+            let image = std.sys.Fs.read("/db")?
+            assert patch_exact_bytes(mut image, stub, body)
+            std.sys.Fs.write("/db", image)?
+            assert (try write_test_script("INSERT INTO other VALUES(1)")) is .Err(.Unsupported)
+        }
+    }
+}

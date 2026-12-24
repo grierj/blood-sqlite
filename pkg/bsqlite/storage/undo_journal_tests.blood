@@ -592,7 +592,33 @@ test "undo P1-1 stock PERSIST zeroed headers are inert and the next commit repla
     }
 }
 
-test "undo P0-2 a super-journal footer, a corrupt or torn armed segment 2 and foreign tails fail closed" {
+test "undo interrupted PERSIST replays only the shorter transaction over an older journal" {
+    provide { std.sys.MemFs } {
+        let original = lp_pages(4096, 24)?
+        let damaged = original.clone()
+        for i in 4096..(21u64 * 4096) { damaged[i] = 0xee }
+        lp_seed("/db", damaged.view_of())?
+        // A reused journal retains the old length. Its next sector lands
+        // inside an old record, whose contents are unrelated to this commit.
+        let journal = uj_header(23, 11, 24, 512, 4096)
+        let old = Vec.filled<u8>(4096, 0xa5)
+        for page in 2u32..=24 { journal.push_bytes(uj_record(page, old.view_of(), 11).view_of()) }
+        let current = uj_header(20, 77, 24, 512, 4096)
+        for page in 2u32..=21 {
+            let end = page.to_u64() * 4096
+            current.push_bytes(uj_record(page, original.view_of()[end - 4096..end], 77).view_of())
+        }
+        journal.copy_from_slice(0, current.view_of(), 0, current.len())
+        lp_seed("/db-journal", journal.view_of())?
+        let p = lp_open("/db", "/", 4)?
+        defer Pager.close(move p)
+        assert p.snap.base is .Recovered(r) && r.bytes == current.len()
+        restore_hot(mut p)?
+        assert uj_same("/db", original.view_of())? && !lp_exists("/db-journal")?
+    }
+}
+
+test "undo P0-2 a super-journal footer, foreign first header and corrupt or torn armed segment 2 fail closed" {
     provide { std.sys.MemFs } {
         let original = numbered_pages(12)?
         let damaged = original.clone()
@@ -626,12 +652,17 @@ test "undo P0-2 a super-journal footer, a corrupt or torn armed segment 2 and fo
         torn.push_bytes(base.view_of())
         let h3 = uj_header(1, 78, 12, 512, 512)
         torn.push_bytes(h3.view_range(0, 20))
+        let bad_sum = std.bytes.Bytes.new()
+        bad_sum.push_bytes(base.view_of())
+        bad_sum.push_bytes(h3.view_of())
+        bad_sum.push_bytes(uj_record(3, original.view_of()[1024..1536], 77).view_of())
         let foreign = std.bytes.Bytes.new()
-        foreign.push_bytes(base.view_of())
         foreign.push_bytes(b"garbage!garbage!garbage!garbage!")
+        let empty = uj_header(0, 77, 12, 512, 512)
+        empty.push_bytes(foreign.view_of())
         let cases: Vec<(std.bytes.Bytes, str)> = [
             (sj, "Unsupported"), (bare, "Unsupported"), (corrupt, "Corrupt"),
-            (torn, "Truncated"), (foreign, "Unsupported"),
+            (torn, "Truncated"), (bad_sum, "Corrupt"), (foreign, "Unsupported"), (empty, "Unsupported"),
         ]
         for c in cases {
             lp_seed("/db", damaged.view_of())?

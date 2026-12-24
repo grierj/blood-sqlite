@@ -196,10 +196,13 @@ priv fn journal_sum(seed: u32, page: [u8]) -> u32 {
 
 /// One sector-aligned segment header read from the journal, or .None once the
 /// validated chain has no further segment.
-priv fn uj_read_header(file: FileRef, at: u64, length: u64, mut dst: std.bytes.Bytes) -> Option<Segment> needs { std.sys.Fs } fails { Error } {
+priv fn uj_read_header(file: FileRef, at: u64, length: u64, after_records: bool, mut dst: std.bytes.Bytes) -> Option<Segment> needs { std.sys.Fs } fails { Error } {
     if at >= length { return .None }
     let n = std.num.min(UJ_TAGGED_HEAD, length - at)
     read_slot(file, at, n, mut dst)?
+    // PERSIST can leave old page bytes at the next sector after a shorter
+    // transaction. A matching magic still requires a complete, valid header.
+    if after_records && n >= 8 && !dst.view_range(0, 8).eq(UJ_JOURNAL_MAGIC[0..8]) { return .None }
     // The header was copied to offset 0 of dst; the segment starts at at.
     match journal_header(dst.view_of(), 0, n)? {
         .Some(s) => {
@@ -265,7 +268,7 @@ priv fn uj_cursor_open() -> UjCursor {
 /// segment must repeat.
 priv fn uj_first_segment(file: FileRef, length: u64) -> Segment needs { std.sys.Fs } fails { Error } {
     let head = std.bytes.Bytes.new()
-    let .Some(first) = uj_read_header(file, 0, length, mut head)? else { fail Error.Corrupt }
+    let .Some(first) = uj_read_header(file, 0, length, false, mut head)? else { fail Error.Corrupt }
     first
 }
 
@@ -286,7 +289,7 @@ priv fn uj_next_record(file: FileRef, length: u64, mut cur: UjCursor, first: Seg
         }
         cur.live = false
         if cur.next >= length { return .None }
-        let .Some(s) = uj_read_header(file, cur.next, length, mut scratch)? else { return .None }
+        let .Some(s) = uj_read_header(file, cur.next, length, false, mut scratch)? else { return .None }
         if s.size != first.size || s.sector != first.sector || s.original != first.original { fail Error.Corrupt }
         let n = uj_segment_count(s, length)?
         let .Some(after) = uj_next_segment(s, n) else { fail Error.Corrupt }
@@ -355,7 +358,7 @@ priv fn uj_scan_chain(journal: FileRef, length: u64, first: Segment, zero_only: 
         let .Some(after) = uj_next_segment(s, n) else { fail bad }
         end = s.start + uj_head_size(s) + n * stride
         segments += 1
-        cur = uj_read_header(journal, after, length, mut head)?
+        cur = uj_read_header(journal, after, length, n != 0, mut head)?
     }
     if segments == 0 { fail bad }
     UjChain { total, end, segments, layout }
@@ -363,14 +366,14 @@ priv fn uj_scan_chain(journal: FileRef, length: u64, first: Segment, zero_only: 
 
 /// Validate a hot journal completely before exposing a single preimage.
 /// An empty journal slot is not hot; a recognized unarmed prefix is inert.
-/// Every byte after the first header is either another checked segment or
-/// an inert end; nothing else is skipped (INTERFACE 1061-1063, P09).
+/// Only the validated chain is indexed or replayed, excluding any stale
+/// PERSIST tail beyond its last record.
 priv fn scan_hot(mut p: Pager) -> Option<Recovery> needs { std.sys.Fs } fails { Error } {
     let .Some(journal) = p.files.journal else { return .None }
     let length = slot_len(p.files.journal)?
     if length == 0 { return .None }
     let head = std.bytes.Bytes.new()
-    let .Some(first) = uj_read_header(journal, 0, length, mut head)? else { return .None }
+    let .Some(first) = uj_read_header(journal, 0, length, false, mut head)? else { return .None }
     uj_check_geometry(p, first.size)?
     if first.original.to_u64() > MAX_DB_PAGES { fail Error.Corrupt }
     let original = first.original
@@ -397,8 +400,8 @@ priv fn scan_hot(mut p: Pager) -> Option<Recovery> needs { std.sys.Fs } fails { 
     let at = 0u64
     let seen = 0u64
     loop {
-        let .Some(s) = uj_read_header(journal, at, length, mut head)? else { break }
-        let n = uj_segment_count(s, length)?
+        let .Some(s) = uj_read_header(journal, at, end, false, mut head)? else { break }
+        let n = uj_segment_count(s, end)?
         let head_size = uj_head_size(s)
         for i in 0..n {
             let off = s.start + head_size + i * stride
@@ -555,7 +558,7 @@ priv fn uj_replay_hot(mut p: Pager, r: Recovery) needs { std.sys.Fs } fails { Er
     let .Some(journal) = p.files.journal else { fail Error.Io }
     let .Some(main) = p.files.main else { fail Error.Io }
     errdefer { p.phase = .Poisoned }
-    let length = slot_len(p.files.journal)?
+    if slot_len(p.files.journal)? < r.bytes { fail Error.Truncated }
     let scratch = std.bytes.Bytes.new()
     let page = std.bytes.Bytes.new()
     let one: Option<u64> = .None
@@ -573,12 +576,12 @@ priv fn uj_replay_hot(mut p: Pager, r: Recovery) needs { std.sys.Fs } fails { Er
             }
         }
         .Replay(_) => {
-            let first = uj_first_segment(journal, length)?
+            let first = uj_first_segment(journal, r.bytes)?
             let cur = uj_cursor_open()
             // Every record in journal order: a repeated page ends on its last
             // record, exactly as the indexed map's last offset does.
             loop {
-                let .Some((pg, off)) = uj_next_record(journal, length, mut cur, first, mut scratch)? else { break }
+                let .Some((pg, off)) = uj_next_record(journal, r.bytes, mut cur, first, mut scratch)? else { break }
                 if pg == 1 {
                     one = .Some(off)
                 } else {
@@ -622,7 +625,7 @@ priv fn uj_replay_genesis(mut p: Pager) -> bool needs { std.sys.Fs } fails { Err
     let length = slot_len(p.files.journal)?
     if length == 0 { return false }
     let head = std.bytes.Bytes.new()
-    let .Some(seg) = uj_read_header(journal, 0, length, mut head)? else { return false }
+    let .Some(seg) = uj_read_header(journal, 0, length, false, mut head)? else { return false }
     if seg.original != 0 || !(seg.form is .Stock | .PriorFull) { fail Error.Busy }
     // Walk the segment chain exactly as scan_hot does; only zero-record
     // stock segments are genesis.

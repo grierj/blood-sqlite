@@ -180,6 +180,7 @@ priv fn check_error_and_mode_zero_alloc() -> bool {
         && map_bs_error(.Corrupt) == .Internal
         && map_bs_error(.InvalidHeader) == .Internal
         && map_bs_error(.ResourceLimit) == .Internal
+        && map_bs_error(.WalFrameLimit) == .Internal
         && map_bs_error(.Full) == .Internal
     let ok_kind = map_constraint_kind(.Some(.Unique)) == .UniqueViolation
         && map_constraint_kind(.Some(.PrimaryKey)) == .UniqueViolation

@@ -572,7 +572,10 @@ priv fn drive_event(mut p: Pager, cat: Catalog, mut facts: Evidence, mut state: 
                 let action = action_event(mut p, cat, frame.event, job, facts, mut state, mut tmp.decode)?
                 if action is .Some { frame.action_rule = .Some(job.rule) }
                 stack.frames.push(move frame)
-                if action is .Some(child) { push_event(mut stack, move child, .Some(.Abort), p.work.spool_top)? }
+                if action is .Some(child) {
+                    let policy: Option<ConflictPolicy> = if child.verb == .Delete { .None } else { .Some(.Abort) }
+                    push_event(mut stack, move child, policy, p.work.spool_top)?
+                }
                 continue
             }
             flush_action_changes(mut p, mut work, mut frame)

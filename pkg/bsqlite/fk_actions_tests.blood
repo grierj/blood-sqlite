@@ -885,3 +885,29 @@ test "BLOB parent delete seeks the child foreign key (#3814)" {
         let _ = db.exec("COMMIT")?
     }
 }
+
+test "foreign key cascaded deletes respect trigger policies while child updates force ABORT" {
+    for policy in ["REPLACE", "IGNORE"] {
+        provide { std.sys.MemFs } {
+            let setup = "PRAGMA foreign_keys=ON; CREATE TABLE p(id TEXT PRIMARY KEY);
+                CREATE TABLE ch(p TEXT REFERENCES p(id) ON DELETE CASCADE ON UPDATE CASCADE);
+                CREATE TABLE d(id TEXT PRIMARY KEY,k TEXT);
+                CREATE TRIGGER td AFTER DELETE ON ch BEGIN INSERT OR $policy INTO d VALUES(OLD.p,'new'); END;
+                CREATE TRIGGER tu AFTER UPDATE ON ch BEGIN INSERT OR $policy INTO d VALUES(OLD.p,'new'); END;
+                INSERT INTO d VALUES('p','old'); INSERT INTO p VALUES('p'); INSERT INTO ch VALUES('p')"
+            let _ = write_test_script(setup)?
+            assert (try write_test_script("PRAGMA foreign_keys=ON; UPDATE p SET id='q'")) is .Err(.Constraint)
+            let expected = if policy == "REPLACE" { "new" } else { "old" }
+            assert write_test_script("PRAGMA foreign_keys=ON; DELETE FROM p; SELECT * FROM d; SELECT count(*) FROM ch")? == "p\t$expected\n0\n"
+        }
+        provide { std.sys.MemFs } {
+            let _ = write_test_script("CREATE TABLE p(id TEXT PRIMARY KEY);
+                CREATE TABLE ch(p TEXT REFERENCES p(id) ON DELETE SET NULL);
+                CREATE TABLE d(id TEXT PRIMARY KEY,k TEXT);
+                CREATE TRIGGER tu AFTER UPDATE ON ch BEGIN INSERT OR $policy INTO d VALUES(OLD.p,'new'); END;
+                INSERT INTO d VALUES('p','old'); INSERT INTO p VALUES('p'); INSERT INTO ch VALUES('p')")?
+            assert (try write_test_script("PRAGMA foreign_keys=ON; DELETE FROM p")) is .Err(.Constraint)
+            assert write_test_script("SELECT p FROM ch; SELECT k FROM d")? == "p\nold\n"
+        }
+    }
+}
