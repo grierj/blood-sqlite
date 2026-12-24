@@ -22,14 +22,7 @@ Strings, numbers and other values written as `$name` or `${expr}` inside `sql"..
 
 ## Add it
 
-`sql` holds the interface. The adapters are separate packages: `sql.sqlite` for SQLite and `sql.pg` for PostgreSQL.
-
-```sh
-blood pkg add sql
-blood pkg add sql.sqlite
-```
-
-Use `sql.pg` instead of `sql.sqlite` for PostgreSQL. These packages ask for capabilities such as the clock and file access, so each command changes nothing at first and prints the `Dep` and `Grant` lines they need. Paste the first command's lines into `package.blood` (in a workspace, `grants` go in `workspace.blood`), run the second and paste its lines too, then run `blood pkg lock`. [Packages](../../docs/guide/packages.md) explains capabilities and grants.
+See [installation](../../README.md) to use `sql` and `sql.sqlite` from the same Git revision.
 
 ## Pick a database
 
@@ -188,7 +181,7 @@ Layers you can stack on any database:
 
 ## Limits
 
-- `sql.pg` uses Blood's cryptography and TLS, which are early pre-alpha and unaudited. Don't use them in production. See [sql.pg](pg/README.md).
+- `sql.pg` uses Blood's cryptography and TLS, which are early pre-alpha and unaudited. Don't use them in production. See [sql.pg](https://github.com/anomalyco/blood/tree/eb15346d/pkg/sql/pg).
 - `sql.sqlite.Open` can lose the last few commits if the machine loses power. To flush every commit, run `sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")` after opening. It is slower.
 - `sql.sqlite` groups and joins with a fixed hash key, so crafted data can make queries slow. Take care with values from untrusted users.
 - Adapters exist for SQLite and PostgreSQL only. `Mysql` and `Duckdb` are dialects that queries can render for, with no adapter. `sql.migrate` can't apply migrations on MySQL.
@@ -221,6 +214,6 @@ Layers you can stack on any database:
 ## More
 
 - [sql.sqlite](sqlite/README.md): SQLite layers, pooling and options
-- [sql.pg](pg/README.md): PostgreSQL pool and configuration
+- [sql.pg](https://github.com/anomalyco/blood/tree/eb15346d/pkg/sql/pg): PostgreSQL pool and configuration
 - [bsqlite](../bsqlite/README.md): the SQLite engine under `sql.sqlite`
-- [Packages](../../docs/guide/packages.md): adding dependencies and capabilities
+- [Packages](../../README.md): adding dependencies and capabilities
