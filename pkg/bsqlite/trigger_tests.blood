@@ -1632,3 +1632,20 @@ test "trigger, alter and view hash tables stay stamped with the session SipKey" 
         assert outs[2] == "1|5\n2|8\n"
     }
 }
+
+test "standalone SQLite rejects triggers and indexes on system tables before schema edits" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/triggers", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v);
+            INSERT INTO t(v) VALUES('kept')")?
+        for sql in ["CREATE TRIGGER g AFTER INSERT ON sqlite_sequence BEGIN SELECT 1; END",
+                    "CREATE INDEX q ON [SQLITE_sequence](name)",
+                    "CREATE TRIGGER IF NOT EXISTS g AFTER DELETE ON [Sqlite_Sequence] BEGIN SELECT 1; END"] {
+            assert (try db.exec(sql)) is .Err(.Unsupported)
+        }
+        assert connection_int(mut db, "SELECT count(*) FROM sqlite_schema WHERE name IN ('g','q')")? == 0
+        let _ = db.exec("INSERT INTO t(v) VALUES('second')")?
+        assert connection_int(mut db, "SELECT seq FROM sqlite_sequence WHERE name='t'")? == 2
+    }
+}

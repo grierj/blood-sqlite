@@ -133,6 +133,8 @@ priv fn trigger_header(sql: str, id: ObjectRef, target: ObjectRef) -> TriggerRul
 priv fn parse_trigger(cat: Catalog, rows: [SchemaLine], sql: str) -> TriggerRule fails { Error } {
     let id = new_object(rows)?
     let rule = trigger_header(sql, id, id)?
+    // Reject only new DDL so existing files can be repaired with DROP TRIGGER.
+    if admit_prefix(rule.owner, "sqlite_") { fail Error.Unsupported }
     rule.target = trigger_target(cat, rule.owner, rule.timing)?
     rule
 }
