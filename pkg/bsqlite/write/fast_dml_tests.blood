@@ -4229,18 +4229,22 @@ test "point_cells_fast decodes types directly and leaves cells untouched on bail
     assert !point_cells_fast(w10_make_plan(1u64, 1u64, f1), b"", 1i64, mut cells)?
     assert !point_cells_fast(w10_make_plan(1u64, 1u64, f1), b"\x01", 1i64, mut cells)?
     assert !point_cells_fast(w10_make_plan(1u64, 1u64, f1), b"\x80\x02\x00", 1i64, mut cells)?
-    assert !point_cells_fast(w10_make_plan(1u64, 1u64, f1), b"\x02\x07\x00\x00\x00\x00\x00\x00\x00\x00", 1i64, mut cells)?
+    assert !point_cells_fast(w10_make_plan(1u64, 1u64, f1), b"\x03\x81\x00", 1i64, mut cells)?
     assert !point_cells_fast(w10_make_plan(1u64, 1u64, f1), b"\x02\x0a", 1i64, mut cells)?
     assert !point_cells_fast(w10_make_plan(1u64, 1u64, f1), b"\x02\x0b", 1i64, mut cells)?
     assert !point_cells_fast(w10_make_plan(1u64, 1u64, f1), b"\x02\x02\x01", 1i64, mut cells)?
     assert !point_cells_fast(w10_make_plan(1u64, 1u64, f1), b"\x02\x09\xff", 1i64, mut cells)?
     assert cells.len() == 1u64 && cells[0] is .Int(v) && v == 1234i64
 
-    // 4. Full point_cells fallback succeeds on REAL and returns Unsupported on serial 10.
+    // 4. point_cells_fast decodes REAL (1.5 and NaN->NULL) directly; point_cells returns Unsupported on serial 10.
     let real_rec: [u8; 10] = [2u8, 7u8, 0x3fu8, 0xf8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
     cells.clear()
-    point_cells(w10_make_plan(1u64, 1u64, f1), real_rec, 1i64, mut cells)?
+    assert point_cells_fast(w10_make_plan(1u64, 1u64, f1), real_rec, 1i64, mut cells)?
     assert cells.len() == 1u64 && cells[0] is .Real(r) && r == 1.5
+    let nan_rec: [u8; 10] = [2u8, 7u8, 0x7fu8, 0xf8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    cells.clear()
+    assert point_cells_fast(w10_make_plan(1u64, 1u64, f1), nan_rec, 1i64, mut cells)?
+    assert cells.len() == 1u64 && cells[0] is .Null
     cells.clear()
     assert try { point_cells(w10_make_plan(1u64, 1u64, f1), b"\x02\x0a", 1i64, mut cells)?; false } catch { e => e is .Unsupported }
 }
