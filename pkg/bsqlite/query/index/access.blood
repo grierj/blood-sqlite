@@ -229,7 +229,8 @@ priv fn choose_index(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> fail
     }
     let src: Source = q.sources[0]
     let forced: bool = src.hint is .Force
-    if src.hint is .Table || (!forced && q.filter is .None) { return .None }
+    let order_only = q.filter is .None && q.limit is .Some && !q.order.is_empty()
+    if src.hint is .Table || (!forced && q.filter is .None && !order_only) { return .None }
     let best: Option<IndexPlan> = .None
     let best_score: u64 = 0
     for i in 0..s.indexes.len() {
@@ -268,6 +269,12 @@ priv fn choose_index(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> fail
             }
         }
         if forced { return .Some(plan) }
+        // With no predicate, only a complete ordering proof can bound the walk.
+        let cap = if t.without_rowid { std.u64.MAX } else { MAX_INDEX_IDS }
+        if order_only && plan.all_stripped &&
+            match_keys_order_limit(q, t, ix.layout.keys.view_of(), .All, cap) is .Some {
+            return .Some(plan)
+        }
     }
     // The primary tree of a WITHOUT ROWID table is a clustered index b-tree with
     // no index row in sqlite_schema. Reuse the same narrowing and cursor path.

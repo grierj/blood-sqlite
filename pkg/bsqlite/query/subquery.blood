@@ -258,6 +258,10 @@ priv fn try_build_int_set_with_key(keys: [Val], hash_key: std.crypto.SipKey, mut
     .Some(move out)
 }
 
+priv fn same_key_affinity(a: Affinity, b: Affinity) -> bool {
+    a == b || (numeric_affinity(a) && numeric_affinity(b))
+}
+
 priv fn index_set(f: ExprFacts, lookup: SetTest, lits: [u8], mut set: Membership, mut retained: u64) fails { Error } {
     // A self-key membership compares its outer key with the inner projection.
     // A differing lifted where-collation can only meet at BINARY, which keeps
@@ -276,7 +280,7 @@ priv fn index_set(f: ExprFacts, lookup: SetTest, lits: [u8], mut set: Membership
     if is_scalar {
         // Grouping by the inner key is legal only when its equality
         // classes coincide with the equality used by the correlation.
-        if coll != set.coll || (f.aff != set.aff && !(numeric_affinity(f.aff) && numeric_affinity(set.aff))) {
+        if coll != set.coll || !same_key_affinity(f.aff, set.aff) {
             fail Error.Unsupported
         }
     } else if lookup.kind is .SelfIn && has_deferred_errs && coll != where_coll {
@@ -603,6 +607,21 @@ priv fn find_correlation(
     })
 }
 
+/// Before lifting a scalar equality, check the two declared keys when
+/// each side is a single base table. Both names still live in the child.
+priv fn correlation_affinity(s: Schema, env: Scope, owner: Query, child: Query, e: ExprId) -> Option<Affinity> {
+    if owner.sources.len() != 1 || !is_base_table_source(owner.sources[0], env) || !owner.ctes.is_empty() { return .None }
+    let .Some(ti) = s.table_index(owner.sources[0].name) else { return .None }
+    let .Name(span) = child.exprs[e.raw].kind else { return .None }
+    let name = span_str(child.lits.view_of(), span)
+    let t = table_ref_of(s.tables[ti])
+    match (try resolve_column(owner, t, name, .None, false)) {
+        .Ok(.Some(.Col(ci))) => .Some(column_affinity(t, ci)),
+        .Ok(.Some(.Rowid)) => .Some(.Integer),
+        _ => .None,
+    }
+}
+
 priv fn same_inner_col(child: Query, proj_id: ExprId, inner_id: ExprId) -> bool {
     let proj: ExprNode = child.exprs[proj_id.raw]
     let inner: ExprNode = child.exprs[inner_id.raw]
@@ -734,6 +753,12 @@ priv fn decorrelate(
     let inner_cols: InnerSourceCols = InnerSourceCols {}
     let .Some(c) = find_correlation(mut p, q, child, s, mut env, depth, mut inner_cols, filter, 0) else {
         if cap_single { clamp_single_row(mut child) }
+        return .None
+    }
+    // Grouping TEXT keys such as '02' and '2' before comparing to an
+    // INTEGER would split an equality class. Use per-row binding instead.
+    if how is .ScalarValue && correlation_affinity(s, env, q, child, c.outer) is .Some(a) &&
+        correlation_affinity(s, env, child, child, c.inner) is .Some(b) && !same_key_affinity(a, b) {
         return .None
     }
     let grouped_agg: bool = false

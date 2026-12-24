@@ -100,7 +100,16 @@ priv struct ExecScratch {
 @derive(Copy)
 priv enum ErrorBoundary { Script, Statement }
 
+/// Only certified secondary slots from the committed snapshot at BEGIN.
+/// Keep the allocation reusable and independent of edits to the live catalog.
+priv struct RollbackCoverage {
+    priv snapshot: Epoch = Epoch { raw: 0 },
+    priv lease: Epoch = Epoch { raw: 0 },
+    priv slots: Vec<bool> = [],
+}
+
 priv struct Session {
+    priv rollback_coverage: RollbackCoverage = RollbackCoverage {},
     priv rules: RuleState,
     priv semantics: Epoch = Epoch { raw: 1 }, priv expire: Epoch = Epoch { raw: 1 }, priv reading: Vec<PendingRead> = [],
     /// The hot reusable execution frame for bound plans, shared across

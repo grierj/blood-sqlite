@@ -104,6 +104,16 @@ priv fn child_result(mut p: Pager, s: Schema, mut env: Scope, depth: u64, move q
     let rel: Relation = relation()
     let sink = Output.memory()
     let _ = run_query(mut p, mut q, s, mut env, Run { destination: .Typed, depth }, mut rel, mut sink)?
+    // Reading a REAL column of a derived table applies RealAffinity after
+    // set comparison. Top-level results and scalar subqueries keep their types.
+    if !q.arms.is_empty() {
+        for k in 0..rel.cols.len() {
+            if !(rel.cols[k].affinity is .Real) { continue }
+            for row in mut rel.rows {
+                if row.vals[k] is .Int(i) { row.vals[k] = .Real(i.to_f64()) }
+            }
+        }
+    }
     rel
 }
 

@@ -676,7 +676,7 @@ test "mutation UNIQUE certification stays exact across 5000 inserts, upserts, au
     }
 }
 
-test "mutation UNIQUE certification rekeys across WAL autocommit and invalidates on rollback, external write or corruption" {
+test "mutation UNIQUE certification rekeys across WAL autocommit and rollback and invalidates on external write or corruption" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("w3-mcert-wal")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -712,13 +712,13 @@ test "mutation UNIQUE certification rekeys across WAL autocommit and invalidates
         assert (try mt_exec(mut s, "INSERT INTO src VALUES('x1')")) is .Err(.Constraint)
         assert mt_exec(mut s, "SELECT count(*) FROM dst")? == "2\n"
 
-        // ROLLBACK never carries a certificate forward.
+        // ROLLBACK restores the certificate that was already exact at BEGIN.
         let _ = mt_exec(mut s, "INSERT INTO t VALUES(300, 300)")?
         assert mt_cov_exact(s, 0)
         let _ = mt_exec(mut s, "BEGIN")?
         let _ = mt_exec(mut s, "INSERT INTO t VALUES(301, 301)")?
         let _ = mt_exec(mut s, "ROLLBACK")?
-        assert !mt_cov_exact(s, 0)
+        assert mt_cov_exact(s, 0)
 
         // External writer commit forces reload and catches a colliding insert.
         let _ = mt_exec(mut s, "INSERT INTO t VALUES(301, 301)")?
@@ -1664,12 +1664,12 @@ test "mutation indexed range proof gate, coverage lifecycle and corrupt index re
             assert mt_exec(mut s, "SELECT id, c FROM t ORDER BY id")? == "1\tq\n2\tc1\n3\tc1\n4\tc1\n"
             assert mt_cov_exact(s, 1)
 
-            // ROLLBACK invalidates certification; next range DML re-certifies.
+            // The range proof was already valid at BEGIN and survives ROLLBACK.
             let _ = mt_exec(mut s, "BEGIN")?
             let _ = mt_exec(mut s, "UPDATE t SET c='rb' WHERE b BETWEEN 10 AND 20")?
             let _ = mt_exec(mut s, "ROLLBACK")?
-            assert !mt_cov_exact(s, 1)
-            assert mt_dml_proof(mut s, "DELETE FROM t WHERE b BETWEEN 10 AND 20")? is .Primary
+            assert mt_cov_exact(s, 1)
+            assert mt_dml_proof(mut s, "DELETE FROM t WHERE b BETWEEN 10 AND 20")? is .Complete(_)
             let _ = mt_exec(mut s, "UPDATE t SET c='ok' WHERE b BETWEEN 10 AND 20")?
             assert mt_cov_exact(s, 1)
 
@@ -3579,5 +3579,32 @@ test "computed mutation keys preserve row dependence, affinity, collation and la
         assert (try db.exec("DELETE FROM t WHERE k=abs(-9223372036854775808)")) is .Err(.IntegerOverflow)
         assert (try db.exec("DELETE FROM t WHERE abs(-9223372036854775808) AND k='x'||'y'")) is .Err(.IntegerOverflow)
         assert connection_int(mut db, "SELECT sum(v) FROM t")? == 9
+    }
+}
+
+test "rollback restores only previously certified secondary slots (#3785)" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/coverage", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY,key TEXT,v INT);
+            CREATE INDEX tk ON t(key); CREATE TABLE u(k TEXT UNIQUE); BEGIN")?
+        for i in 1..=1000 {
+            let _ = db.exec("INSERT INTO t VALUES($i,'k$i',0)")?
+        }
+        let _ = db.exec("COMMIT; UPDATE t SET v=v+1 WHERE key='k1'")?
+        assert mt_cov_exact(db.session, 0) && !mt_cov_exact(db.session, 1)
+        let _ = db.exec("BEGIN; INSERT INTO u VALUES('temp')")?
+        assert mt_cov_exact(db.session, 1)
+        let _ = db.exec("ROLLBACK")?
+        assert mt_cov_exact(db.session, 0) && !mt_cov_exact(db.session, 1)
+        for sql in ["BEGIN; ROLLBACK", "BEGIN; UPDATE t SET key='other' WHERE key='k1'; ROLLBACK",
+                    "BEGIN; DROP INDEX tk; CREATE INDEX replaced ON t(v); ROLLBACK"] {
+            let _ = db.exec(sql)?
+            let before = db.session.pager.requests
+            let _ = db.exec("UPDATE t SET v=v+1 WHERE key='k1'")?
+            assert db.session.pager.requests - before < 80
+            assert mt_cov_exact(db.session, 0)
+        }
+        assert fs_prepared(mut db, "SELECT v FROM t INDEXED BY tk WHERE key='k1'", [])? == "4\n"
     }
 }

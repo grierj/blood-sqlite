@@ -256,6 +256,8 @@ priv struct ExprFacts {
     /// even if `explicit` is `.None` (e.g. a tuple with a collation-less element 0).
     priv ep_collate: bool = false,
     priv depth: u32 = 1,
+    priv local_ref: bool = false,
+    priv outer_ref: bool = false,
     priv aggregate: bool = false,
     priv window: bool = false,
     priv need: u64 = 0,
@@ -319,6 +321,9 @@ priv struct OuterTrackSite {
     priv col: Option<u32>,
     priv aliased: bool,
 }
+
+@derive(Copy)
+priv enum FieldDemand { Octets, Length, Value }
 
 pub struct Query {
     priv outer: Option<OuterScope> = .None,
@@ -386,6 +391,7 @@ pub struct Query {
     /// straight from its overflow chain when it does not fit the leaf page.
     pub need_cmp: u64,
     pub resident: Vec<bool>,
+    priv length_slots: Vec<FieldDemand> = [],
     pub need: u64,
     pub has_agg: bool,
     pub has_ordered_agg: bool = false,

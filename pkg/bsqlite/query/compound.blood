@@ -422,6 +422,15 @@ priv fn compound_source(mut p: Pager, mut q: Query, schema: Schema, mut env: Sco
         } else {
             run_query(mut p, mut child, schema, mut env, Run { destination: .Typed, depth, exists_only: arm_exists }, mut rows, mut sink)?
         }
+        // A leading CAST AS REAL has synthesized compound type NUM,
+        // unlike a projected column whose declared type is REAL.
+        if ai == 0 {
+            for k in 0..rows.cols.len() {
+                if rows.cols[k].affinity is .Real && child.exprs[child.cols[k].expr.raw].kind is .Call(c) && c.func is .Cast {
+                    rows.cols[k].affinity = .Numeric
+                }
+            }
+        }
         child.outer = .None
         child.outer_extra = []
         env.retained -= outer_charge

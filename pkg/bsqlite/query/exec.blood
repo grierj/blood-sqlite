@@ -251,6 +251,10 @@ priv fn load_row(mut p: Pager, page: [u8], cell: TableCell, q: Query, mut rec: R
     for slot in 0..rec.types.len() {
         if slot >= q.need_cmp { break }
         if !q.resident[slot] { continue }
+        if slot < q.length_slots.len() && serial_has_length(rec.types[slot], q.length_slots[slot]) {
+            if tail.first < 2 || tail.first.to_u64() > page_count(p) { fail Error.Corrupt }
+            continue
+        }
         let start: u64 = rec.offs[slot]
         let width: u64 = serial_len(rec.types[slot])?
         let end: u64 = start + width
@@ -804,7 +808,8 @@ priv fn match_keys_order_limit(q: Query, t: TableRef, keys: [IndexKey], access: 
     let rev = false
     for i in 0..q.order.len() {
         let ok_ord = q.order[i]
-        if ok_ord.is_ord || !(ok_ord.nulls is .Native) { return .None }
+        if ok_ord.is_ord || (ok_ord.desc && ok_ord.nulls is .First) ||
+            (!ok_ord.desc && ok_ord.nulls is .Last) { return .None }
         let oc = match q.exprs[ok_ord.expr.raw].kind {
             .Col(column) => column,
             .Rowid => t.rowid_alias ?? ROWID_COL,
@@ -864,7 +869,9 @@ priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ind
     let forced = q.sources[0].hint is .Force
     if !forced && range.lo == range.hi { return .Point(range.lo) }
     if index is .Some(ix) {
-        let base_cap: u64 = if forced { MAX_INDEX_IDS } else { probe_budget(p) }
+        // An automatic full-index walk was chosen only for a proven ORDER
+        // BY bound. It need not speculate about a range's selectivity.
+        let base_cap: u64 = if forced || ix.access is .All { MAX_INDEX_IDS } else { probe_budget(p) }
         let (trimmed, rev_scan, cap): (bool, bool, u64) = match trim_index_order(s, q, t, ix, base_cap) {
             .Some(tr) => (true, tr.1, tr.0),
             .None => (false, false, base_cap),
@@ -883,9 +890,14 @@ priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ind
             if trimmed || expanded || q.row_order is .Some {
                 let n = ids.len()
                 if n > 1 {
-                    let sorted = ids.slice_mut(0, n)
+                    // An order-only scan must retain index order for ties,
+                    // including the reversed rowid suffix on a backward walk.
+                    let ordered = trimmed && ix.access is .All
+                    let check: Vec<i64> = if ordered { ids.clone() } else { std.mem.replace(mut ids, []) }
+                    let sorted = check.slice_mut(0, n)
                     sorted.sort_i64()
-                    for i in 1..n { if sorted[i] == sorted[i - 1] { fail Error.Corrupt } }
+                    for i in 1..n { if check[i] == check[i - 1] { fail Error.Corrupt } }
+                    if !ordered { ids = move check }
                     if !trimmed && (q.row_order ?? false) { ids.reverse() }
                 }
             }

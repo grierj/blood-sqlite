@@ -218,6 +218,13 @@ priv fn chars(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) 
     computed(bytes.view_of(), true, mut tmp)?
 }
 
+/// The validated serial type encodes byte length for BLOB and TEXT.
+/// Character length still needs the text itself, including any NUL.
+@inline
+priv fn serial_has_length(serial: u64, demand: FieldDemand) -> bool {
+    serial >= 12 && (demand is .Octets || (demand is .Length && serial % 2 == 0))
+}
+
 priv fn eval_call(q: Query, row: RowView, x: Call, mut tmp: std.bytes.Bytes) -> Val fails { Error } {
     let start: u64 = x.first.to_u64()
     let args: [ExprId] = q.args.view_of()[start..(start + x.count.to_u64())]
@@ -236,6 +243,16 @@ priv fn eval_call(q: Query, row: RowView, x: Call, mut tmp: std.bytes.Bytes) -> 
             if !(v is .Null) { return v }
         }
         return Val.Null
+    }
+    if x.func is .Length | .Octets && !row.missing && row.values.len == 0 &&
+        q.exprs[args[0].raw].kind is .Col(ci) {
+        let end = tree_slot(row.table, ci)
+        if end > 0 && end <= row.types.len {
+            let serial = row.types[end - 1]
+            if serial_has_length(serial, if x.func is .Length { .Length } else { .Octets }) {
+                return .Int(((serial - 12) / 2).to_i64())
+            }
+        }
     }
     let v: Val = eval_expr(q, row, args[0], mut tmp)?
     if x.func is .NullIf {

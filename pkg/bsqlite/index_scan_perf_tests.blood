@@ -2440,3 +2440,72 @@ test "automatic UNIQUE indexes remain readable with non-ABORT policies (#2400)" 
         assert write is .Err(.Unsupported)
     }
 }
+
+test "correlated outer literals seek numeric indexes without losing comparison affinity (#4267)" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/correlated", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE o(k INT); INSERT INTO o VALUES(10),(500),(950);
+            CREATE TABLE x(k INT,v INT,pad TEXT); CREATE INDEX xk ON x(k)")?
+        let ins = "INSERT INTO x VALUES"
+        for i in 1..=1000 {
+            if i > 1 { ins.push(",") }
+            ins.push("($i,$i,'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx')")
+        }
+        let _ = db.exec(ins)?
+        let before = db.session.pager.requests
+        assert fs_prepared(mut db, "SELECT o.k,(SELECT x.v FROM x WHERE x.k=o.k AND x.v=o.k) FROM o", [])? == "10\t10\n500\t500\n950\t950\n"
+        assert db.session.pager.requests - before < 50
+
+        let _ = db.exec("CREATE TABLE a(k INT,t TEXT,b BLOB,n NUMERIC,r REAL); INSERT INTO a VALUES(2,'02',2,2,2);
+            CREATE TABLE b(k INT,t TEXT,b BLOB); CREATE INDEX bk ON b(k); CREATE INDEX bt ON b(t); CREATE INDEX bb ON b(b);
+            INSERT INTO b VALUES(2,'02','02'),(2,'2',2),(3,'3',3)")?
+        // A single equality also needs per-row evaluation if grouping would
+        // split or merge keys under the other column's comparison affinity.
+        assert fs_prepared(mut db, "SELECT (SELECT count(*) FROM b WHERE b.k=a.t),
+            (SELECT count(*) FROM b WHERE a.k=b.t) FROM a", [])? == "2\t2\n"
+        assert fs_prepared(mut db, "SELECT (SELECT count(*) FROM b WHERE a.k=2 AND b.k=a.t),
+            (SELECT count(*) FROM b WHERE a.k=2 AND a.k=b.t),(SELECT count(*) FROM b WHERE a.k=2 AND b.t=a.b),
+            (SELECT count(*) FROM b WHERE a.k=2 AND b.b=a.t),(SELECT count(*) FROM b WHERE a.k=2 AND a.n=b.k),
+            (SELECT count(*) FROM b WHERE a.k=2 AND b.k=a.r),(SELECT count(*) FROM b WHERE a.k=2 AND b.b=a.k),
+            (SELECT count(*) FROM b WHERE a.k=2 AND b.t=a.t) FROM a", [])? == "2\t2\t0\t1\t2\t2\t2\t1\n"
+    }
+}
+
+test "order-only LIMIT scans the secondary index in either direction (#3633)" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/rank", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY,rank INT,gone INT,pad TEXT);
+            CREATE INDEX part ON t(rank) WHERE gone=0; CREATE INDEX by_rank ON t(rank)")?
+        let ins = "INSERT INTO t VALUES"
+        for i in 1..=1000 {
+            if i > 1 { ins.push(",") }
+            ins.push("($i,$i,$i%2,'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx')")
+        }
+        let _ = db.exec(ins)?
+        for (dir, want) in [("ASC", "1\n2\n3\n"), ("DESC", "1000\n999\n998\n")] {
+            let before = db.session.pager.requests
+            let (rows, plan) = isp_query_tsv(mut db, "SELECT id FROM t ORDER BY rank $dir LIMIT 3")?
+            assert plan is .IndexScan && rows == want
+            assert fs_prepared(mut db, "SELECT id FROM t ORDER BY rank $dir LIMIT ?", [.Int(3)])? == want
+            assert db.session.pager.requests - before < 50
+        }
+        let (offset, access) = isp_query_tsv(mut db, "SELECT id FROM t ORDER BY rank DESC,id DESC LIMIT 3 OFFSET 2")?
+        assert offset == "998\n997\n996\n" && access is .IndexScan
+        assert fs_prepared(mut db, "SELECT id FROM t WHERE gone=0 ORDER BY rank LIMIT 3", [])? == "2\n4\n6\n"
+        assert !(isp_query_tsv(mut db, "SELECT id FROM t NOT INDEXED ORDER BY rank LIMIT 3")?.1 is .IndexScan)
+        assert (try db.query("SELECT id FROM t INDEXED BY part ORDER BY rank LIMIT 3")) is .Err(.Unsupported)
+        let _ = db.exec("DELETE FROM t; INSERT INTO t(id,rank,gone) VALUES(1,NULL,1),(2,1,1),(3,2,0),(4,2,0),(5,3,0)")?
+        for (order, want) in [("rank DESC", "5\n4\n3\n"), ("rank DESC,id", "5\n3\n4\n"), ("rank", "1\n2\n3\n")] {
+            let sql = "SELECT id FROM t ORDER BY $order LIMIT 3"
+            assert isp_query_tsv(mut db, sql)?.0 == want && fs_prepared(mut db, sql, [])? == want
+        }
+        let _ = db.exec("CREATE TABLE w(id INT PRIMARY KEY, rank INT) WITHOUT ROWID;
+            CREATE INDEX wr ON w(rank); INSERT INTO w VALUES(1,NULL),(2,1),(3,2),(4,2),(5,3)")?
+        assert isp_query_tsv(mut db, "SELECT id FROM w ORDER BY rank NULLS FIRST LIMIT 2")?.0 == "1\n2\n"
+        assert isp_query_tsv(mut db, "SELECT id FROM w ORDER BY rank NULLS LAST,id LIMIT 3")?.0 == "2\n3\n4\n"
+        assert isp_query_tsv(mut db, "SELECT id FROM w ORDER BY rank DESC NULLS FIRST,id DESC LIMIT 3")?.0 == "1\n5\n4\n"
+        assert isp_query_tsv(mut db, "SELECT id FROM w ORDER BY rank DESC,id LIMIT 3")?.0 == "5\n3\n4\n"
+    }
+}

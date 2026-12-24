@@ -1895,3 +1895,52 @@ test "unused clock defaults permit ORDER BY LIMIT index trim (#3732)" {
         }
     }
 }
+
+test "length and octet_length skip overflow bytes only when the serial type suffices (#3636)" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/length", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE f(bytes BLOB)")?
+        for _ in 0..12 { let _ = db.exec("INSERT INTO f VALUES(zeroblob(20000))")? }
+        for sql in ["SELECT sum(length(bytes)) FROM f", "SELECT sum(octet_length(bytes)) FROM f"] {
+            let before = db.session.pager.requests
+            assert fs_prepared(mut db, sql, [])? == "240000\n"
+            assert db.session.pager.requests - before < 30
+        }
+        assert fs_prepared(mut db, "SELECT length(bytes),length(bytes||x'01'),hex(substr(bytes,19999)) FROM f LIMIT 1", [])? == "20000\t0\t0000\n"
+        // A folded WHERE comparison on the same column still loads its overflow bytes.
+        let target: Vec<u8> = Vec.filled(20000, 0u8)
+        assert fs_prepared(mut db, "SELECT count(*), min(length(bytes)) FROM f WHERE bytes=?", [.Blob(move target)])? == "12\t20000\n"
+        let _ = db.exec("INSERT INTO f VALUES('Å海'),(23),(2.5),(NULL),(x'6162');
+            CREATE TABLE g(b BLOB, v AS (b||'!')); INSERT INTO g(b) VALUES('Å海')")?
+        fs_assert_unary(mut db, "SELECT length(bytes),octet_length(bytes),length(bytes||x'01') FROM f WHERE rowid>12 ORDER BY rowid",
+            "2\t5\t3\n2\t2\t3\n3\t3\t4\n\t\t\n2\t2\t3\n")?
+        fs_assert_unary(mut db, "SELECT length(v),octet_length(v) FROM g", "3\t6\n")?
+    }
+}
+
+test "overflow length still validates serial widths and the first overflow pointer (#3636)" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA page_size=512; CREATE TABLE f(b BLOB); INSERT INTO f VALUES(zeroblob(20000))")?
+        let image = std.sys.Fs.read("/db")?
+        let base = 512u64
+        let page = image.view_of()[base..(base+512)]
+        assert page[0] == PAGE_LEAF_TABLE
+        let cell = table_leaf_cell(page, std.bytes.load_u16_be(page, 8).to_u64(), 512)?
+        let start = base + cell.payload_off
+        let (header, _) = page_varint(image.view_of(), start)
+        for bad_width in [true, false] {
+            let damaged = image.clone()
+            if bad_width {
+                // Increase the low byte of the BLOB serial type by one byte of payload.
+                damaged[start + header - 1] += 2
+            } else {
+                h_put_be32(mut damaged, start + cell.local, 0)
+            }
+            std.sys.Fs.write("/bad", damaged)?
+            let db = Database.open("/bad")?
+            defer Database.close(move db)
+            assert (try db.query("SELECT sum(length(b)) FROM f")) is .Err(.Corrupt)
+        }
+    }
+}

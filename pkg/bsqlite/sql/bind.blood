@@ -832,6 +832,8 @@ priv fn depend(mut facts: ExprFacts, q: Query, e: ExprId) fails { Error } {
     if child.depth >= MAX_EXPR_DEPTH { fail Error.Unsupported }
     if child.depth + 1 > facts.depth { facts.depth = child.depth + 1 }
     if child.need > facts.need { facts.need = child.need }
+    if child.local_ref { facts.local_ref = true }
+    if child.outer_ref { facts.outer_ref = true }
     if child.aggregate { facts.aggregate = true }
     if child.window { facts.window = true }
     if !facts.ep_collate {
@@ -843,6 +845,8 @@ priv fn depend(mut facts: ExprFacts, q: Query, e: ExprId) fails { Error } {
 priv fn expression_facts(q: Query, t: TableRef, node: ExprNode) -> ExprFacts fails { Error } {
     let f: ExprFacts = ExprFacts {
         aff: node.affinity,
+        local_ref: node.kind is .Col | .Rowid | .CmpCol,
+        outer_ref: node.from_outer && node.outer_col == NO_TRIGGER_OUTER_COL,
         explicit: node.collate,
         ep_collate: node.collate is .Some,
         declared: node.register_coll,
@@ -949,9 +953,21 @@ priv fn expression_facts(q: Query, t: TableRef, node: ExprNode) -> ExprFacts fai
         }
         .Agg(i) => {
             let spec: AggArg = q.agg_args[i]
-            if spec.arg is .Some(e) && q.facts[e.raw].aggregate { fail Error.Unsupported }
-            if spec.separator is .Some(e) && q.facts[e.raw].aggregate { fail Error.Unsupported }
-            if spec.filter is .Some(e) && q.facts[e.raw].aggregate { fail Error.Unsupported }
+            // SQLite assigns the aggregate to the nearest scope referenced
+            // by its inputs (including FILTER). A constant input stays local.
+            let inputs: [Option<ExprId>; 3] = [spec.arg, spec.separator, spec.filter]
+            let local = false
+            let outer = false
+            for input in inputs {
+                if input is .Some(e) {
+                    let arg = q.facts[e.raw]
+                    if arg.aggregate { fail Error.Unsupported }
+                    local = local || arg.local_ref
+                    outer = outer || arg.outer_ref
+                }
+            }
+            // Per-row evaluation cannot aggregate the enclosing query's rows.
+            if outer && !local { fail Error.Unsupported }
             f.aggregate = true
         }
         .Win(wi) => {
@@ -1012,11 +1028,22 @@ priv fn fold_comparison(q: Query, t: TableRef, bn: ExprBin) -> Option<ExprKind> 
     }
     let lit_node: ExprNode = q.exprs[lit_id.raw]
     let .Lit(lit) = lit_node.kind else { return .None }
-    if !(q.facts[lit_id.raw].aff is .None) { return .None }
+    let ci: u32 = match col { .Col(c) => c, .Rowid => ROWID_COL, _ => return .None }
+    let aff = column_affinity(t, ci)
+    let other = q.facts[lit_id.raw].aff
+    if !(other is .None) {
+        if !lit_node.from_outer || lit_node.outer_col != NO_TRIGGER_OUTER_COL { return .None }
+        // CmpCol compares against an affinity-less literal. Numeric keys
+        // already force numeric comparison. Otherwise two declared columns
+        // compare as-is, so never introduce a numeric-to-text conversion.
+        if !numeric_affinity(aff) {
+            if numeric_affinity(other) || aff is .None { return .None }
+            if aff is .Text && (is_num(lit) || t.root == 0) { return .None }
+        }
+    }
     // Keep subquery targets unfolded so provenance checks retain the target link and hint.
     if (lit_node.hint & EXPR_HINT_SCALAR_SUB) != 0 || find_sub_by_target(q, lit_id) is .Some { return .None }
-    let ci: u32 = match col { .Col(c) => c, .Rowid => ROWID_COL, _ => return .None }
-    .Some(ExprKind.CmpCol(CmpCol { col: ci, op, lit, aff: column_affinity(t, ci), coll: comparison_coll(q, bn.lhs, bn.rhs) }))
+    .Some(ExprKind.CmpCol(CmpCol { col: ci, op, lit, aff, coll: comparison_coll(q, bn.lhs, bn.rhs) }))
 }
 
 priv fn record_need(mut q: Query, e: ExprId, sample: bool) {
@@ -1044,6 +1071,7 @@ priv fn bind_query(mut q: Query, t: TableRef) fails { Error } {
     bind_names(mut q, t)?
     fts_reject_unlowered(q)?
     bind_defaults(mut q, t)?
+    let lengths: Vec<FieldDemand> = []
     for i in 0..q.exprs.len() {
         let node: ExprNode = q.exprs[i]
         let f: ExprFacts = expression_facts(q, t, node)?
@@ -1060,6 +1088,13 @@ priv fn bind_query(mut q: Query, t: TableRef) fails { Error } {
             }
         }
         if f.need > q.need { q.need = f.need }
+        if t.root > 1 && node.kind is .Call(c) && c.func is .Length | .Octets {
+            let arg = q.args[c.first]
+            if !q.exprs[arg.raw].from_outer && q.exprs[arg.raw].kind is .Col {
+                if lengths.is_empty() { lengths = Vec.filled(q.exprs.len(), FieldDemand.Value) }
+                lengths[arg.raw] = if c.func is .Length { .Length } else { .Octets }
+            }
+        }
         if !q.has_per_row_sub {
             if node.kind is .Bin(bn) {
                 if fold_comparison(q, t, bn) is .Some(k) { q.exprs[i].kind = k }
@@ -1176,6 +1211,28 @@ priv fn bind_query(mut q: Query, t: TableRef) fails { Error } {
     }
     if has_win(q) { record_win_needs(mut q) }
     if q.has_agg || has_win(q) || uses_generated { q.need_cmp = q.need }
+    // Any ordinary use of the same physical slot wins over a length
+    // request. Generated expressions and window rows can read other slots.
+    if !lengths.is_empty() && !uses_generated && !has_win(q) && !q.has_per_row_sub {
+        q.length_slots = Vec.filled(q.need, FieldDemand.Octets)
+        for i in 0..q.exprs.len() {
+            if q.exprs[i].from_outer { continue }
+            match q.exprs[i].kind {
+                .Col(ci) => {
+                    let end = tree_slot(t, ci)
+                    if end == 0 || end > q.length_slots.len() || q.length_slots[end - 1] is .Value { continue }
+                    if !(lengths[i] is .Octets) { q.length_slots[end - 1] = lengths[i] }
+                }
+                .CmpCol(x) => {
+                    if x.col != ROWID_COL {
+                        let end = tree_slot(t, x.col)
+                        if end > 0 && end <= q.length_slots.len() { q.length_slots[end - 1] = .Value }
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
 }
 
 /// Mark the slots that need actual bytes. A bare streamed projection needs only

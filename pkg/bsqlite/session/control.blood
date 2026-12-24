@@ -212,6 +212,7 @@ priv fn refresh_session_state(mut s: Session, access: Access, changed: bool) nee
     let need_admit = s.pager.proof is .Needed &&
         (access is .SharedWriter || (is_writer && !is_virtual(s.pager) && page_count(s.pager) != 0))
     if !changed && !need_admit { return }
+    s.rollback_coverage.slots.clear()
     if is_writer && (access is .SharedWriter || s.pager.proof is .Needed) {
         s.facts = empty_evidence_for(s.trusted)
     }
@@ -435,6 +436,14 @@ priv fn ensure_fresh_session_in(mut s: Session, maps: [ShmMap]) needs { std.sys.
 
 priv fn begin_session(mut s: Session, kind: Transaction) fails { Error } {
     begin(mut s.pager, kind)?
+    s.rollback_coverage.slots.clear()
+    if !(kind is .Auto) && vs_proven(s.pager) {
+        s.rollback_coverage.snapshot = s.pager.snap.id
+        s.rollback_coverage.lease = s.pager.lease.id
+        let stamp = Coverage.Exact(s.pager.schema_epoch, s.pager.mutation)
+        s.rollback_coverage.slots.reserve(s.facts.coverage.len())
+        for item in s.facts.coverage { s.rollback_coverage.slots.push(item == stamp) }
+    }
     if s.rules.foreign_keys { debt_mark(mut s.rules.log, LevelId { raw: 0 }) }
 }
 
@@ -502,6 +511,19 @@ priv fn abort_session(mut s: Session) needs { std.sys.Fs } fails { Error } {
         let mark = mark_restamp(s)
         advance_layout(mut s)?
         abort_pager_keep_read(mut s)?
+        // The original schema (and hence secondary numbering) is back,
+        // even if DDL made the live catalog stale. Its next load uses
+        // schema_epoch. Never adopt coverage learned from private pages.
+        s.facts.coverage.clear()
+        if s.pager.phase is .Snapshot && vs_proven(s.pager) &&
+            s.pager.snap.id == s.rollback_coverage.snapshot && s.pager.lease.id == s.rollback_coverage.lease {
+            let stamp = Coverage.Exact(s.pager.schema_epoch, s.pager.mutation)
+            s.facts.coverage.reserve(s.rollback_coverage.slots.len())
+            for exact in s.rollback_coverage.slots {
+                s.facts.coverage.push(if exact { stamp } else { .Unknown })
+            }
+        }
+        s.rollback_coverage.slots.clear()
         s.work.fts = FtsPending {}
         finish_rules_with_key(mut s.rules, s.hash_key)
         finish_restamp(mut s, mark)
@@ -601,6 +623,7 @@ priv fn commit_session_after(mut s: Session, proof: NameProof) needs { std.sys.F
                 s.pager.observed.successors == before_successors
         }
     }
+    s.rollback_coverage.slots.clear()
     finish_rules_with_key(mut s.rules, s.hash_key)
     // Committed counts follow the published state: adopt proved working
     // counts, drop everything when the working evidence was unproved
