@@ -121,6 +121,7 @@ test "wal shm map: commits publish through the writable map, keep a writer-locke
 priv fn wr_copy_sources(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dst)?
     for entry in std.sys.Fs.list(src)? {
+        if entry.name.ends_with("_tests.blood") || entry.name == "package.blood" { continue }
         let from = "$src/${entry.name}"
         let to = "$dst/${entry.name}"
         match entry.kind {
@@ -138,7 +139,7 @@ test "wal shm map: another package can read a borrowed map but cannot project ei
         let compiler = std.sys.Env.var("BLOOD_WS_TEST_COMPILER") ?? ""
         assert compiler.len() != 0
         let repo = for prefix in [".", "..", "../.."] {
-            if std.sys.Fs.exists("$prefix/std/package.blood")? && std.sys.Fs.exists("$prefix/pkg/bsqlite/package.blood")? {
+            if std.sys.Fs.exists("$prefix/pkg/bsqlite/package.blood")? {
                 break std.sys.Fs.resolve(prefix)?
             }
         } else { "" }
@@ -149,8 +150,11 @@ test "wal shm map: another package can read a borrowed map but cannot project ei
         let store = tmp.join("store")?
         std.sys.Fs.make_dir_all("$ws/pkg")?
         std.sys.Fs.make_dir_all("$ws/caller")?
-        for part in ["std", "pkg/bsqlite", "pkg/verify"] { wr_copy_sources("$repo/$part", "$ws/$part")? }
-        std.sys.write_text("$ws/workspace.blood", "Workspace { members: [\"std\", \"pkg/bsqlite\", \"pkg/verify\", \"caller\"] }\n")?
+        // Exercise the public boundary with the installed standard library and
+        // just the engine sources. The consumer does not need the test harness.
+        wr_copy_sources("$repo/pkg/bsqlite", "$ws/pkg/bsqlite")?
+        std.sys.write_text("$ws/pkg/bsqlite/package.blood", "Package { name: \"bsqlite\", caps: [.Clock, .Fs, .Stdio] }\n")?
+        std.sys.write_text("$ws/workspace.blood", "Workspace { members: [\"pkg/bsqlite\", \"caller\"] }\n")?
         std.sys.write_text("$ws/caller/package.blood", "Package { name: \"caller\", caps: [] }\n")?
         // Claiming bsqlite's namespace must not grant the other package access.
         std.sys.write_text("$ws/caller/main.blood", """
@@ -184,7 +188,7 @@ pub fn wal_borrow_map_variant(map: ShmMap) -> std.SharedRwHandle {
             for (key, value) in std.sys.Env.vars() {
                 if key != "BLOOD_STD_STORE" && key != "BLOOD_DAEMON" && key != "BLOOD_CALLS" && key != "BLOOD_DB" { envp.push("$key=$value") }
             }
-            envp.append_cloned(["BLOOD_STD_STORE=0", "BLOOD_DAEMON=0", "BLOOD_CALLS=0"])
+            envp.append_cloned(["BLOOD_DAEMON=0", "BLOOD_CALLS=0"])
             cmd.env = .Some(envp)
             std.sys.in_dir(mut cmd, ws)
             let out = std.sys.Process.run_status(cmd)?
