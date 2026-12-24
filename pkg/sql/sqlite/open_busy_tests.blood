@@ -302,7 +302,7 @@ priv fn assert_reader_busy_timeouts(
         match move std.sync.Channel.recv_timeout(ch, 0) {
             .Ok(conn) => {
                 let got = try {
-                    let rows = stmt_query_rows(mut conn.db, "PRAGMA busy_timeout", [])?
+                    let rows = stmt_query_rows(mut conn.body[0u64].db, "PRAGMA busy_timeout", [])?
                     decode_scalar_i64_rows(rows)?
                 }
                 if got != .Ok(want_ms) { all_match = false }

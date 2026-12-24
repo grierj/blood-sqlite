@@ -6,18 +6,20 @@ pub const DEFAULT_STMT_CACHE_CAP: u64 = 64u64
 
 priv const NO_SLOT: u64 = std.u64.MAX
 
-// Parallel arrays keep slot probing free of linear `bsqlite.Statement` borrows and allow
-// in-place extraction/replacement via `std.mem.replace`. `id_heads` + `id_next` index occupied
-// slots by `stmt_id` without copying or hashing SQL strings (colliding `stmt_id`s chain via
-// `id_next` and match on exact `sqls[i] == query`), `lru_head`/`lru_tail` maintain MRU..LRU
-// order in O(1) without a timestamp clock, and `free` recycles taken slots in LIFO order.
+// Parallel arrays keep slot probing free of linear `bsqlite.Statement` borrows. Each live slot
+// stores its statement in a 1-element `Vec` so cache hits execute `stmts[hit][0]` in place
+// without moving the ~944-byte `bsqlite.Statement` out of and back into the table. `id_heads`
+// + `id_next` index occupied slots by `stmt_id` without copying or hashing SQL strings
+// (colliding `stmt_id`s chain via `id_next` and match on exact `sqls[i] == query`),
+// `lru_head`/`lru_tail` maintain MRU..LRU order in O(1) without a timestamp clock, and `free`
+// recycles taken slots in LIFO order.
 priv linear struct StmtCache {
     priv ids: Vec<u64>,
     priv sqls: Vec<str>,
     priv id_next: Vec<u64>,
     priv lru_prev: Vec<u64>,
     priv lru_next: Vec<u64>,
-    priv stmts: Vec<Option<bsqlite.Statement>>,
+    priv stmts: Vec<Vec<bsqlite.Statement>>,
     priv id_heads: std.Map<u64, u64>,
     priv free: Vec<u64>,
     priv lru_head: u64,
@@ -29,10 +31,17 @@ priv linear struct StmtCache {
     priv evictions: u64,
 }
 
-/// One pooled SQLite connection paired with its per-connection prepared-statement cache.
-priv linear struct Conn {
+/// Heap-resident body of a pooled SQLite connection. Kept behind a 1-element `Vec` inside
+/// `Conn` so channel checkouts and `ActiveTx` handoffs move a ~32-byte handle instead of the
+/// ~7.4 KiB inline `bsqlite.Database`.
+priv linear struct ConnBody {
     priv db: bsqlite.Database,
     priv cache: StmtCache,
+}
+
+/// One pooled SQLite connection paired with its per-connection prepared-statement cache.
+priv linear struct Conn {
+    priv body: Vec<ConnBody>,
     priv reader: Option<u64> = .None,
     priv read_only: bool = false,
 }
@@ -46,7 +55,7 @@ priv fn stmt_cache_new(cap: u64) -> StmtCache {
         id_next: Vec.with_capacity<u64>(hint),
         lru_prev: Vec.with_capacity<u64>(hint),
         lru_next: Vec.with_capacity<u64>(hint),
-        stmts: Vec.with_capacity<Option<bsqlite.Statement>>(hint),
+        stmts: Vec.with_capacity<Vec<bsqlite.Statement>>(hint),
         id_heads: std.Map.new<u64, u64>(),
         free: Vec.new<u64>(),
         lru_head: NO_SLOT,
@@ -60,7 +69,9 @@ priv fn stmt_cache_new(cap: u64) -> StmtCache {
 }
 
 priv fn conn_new(move db: bsqlite.Database, cap: u64) -> Conn {
-    Conn { db: move db, cache: stmt_cache_new(cap) }
+    let body = Vec.with_capacity<ConnBody>(1u64)
+    body.push_linear(ConnBody { db: move db, cache: stmt_cache_new(cap) })
+    Conn { body: move body }
 }
 
 priv fn close_opt_stmt(move opt: Option<bsqlite.Statement>, mut db: bsqlite.Database) needs { std.sys.Fs } {
@@ -70,19 +81,34 @@ priv fn close_opt_stmt(move opt: Option<bsqlite.Statement>, mut db: bsqlite.Data
     }
 }
 
+priv fn close_stmt_slot(move slot: Vec<bsqlite.Statement>, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    for st in move slot {
+        cancel_stmt(move st, mut db)
+    }
+}
+
+priv fn clear_stmt_slot(mut slot: Vec<bsqlite.Statement>, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    while (move (try slot.pop_linear())) is .Ok(st) {
+        cancel_stmt(move st, mut db)
+    }
+}
+
 /// Cancel and release every cached statement against `db`. Must be called before `Database.close`.
 priv fn stmt_cache_close(move cache: StmtCache, mut db: bsqlite.Database) needs { std.sys.Fs } {
     let StmtCache { stmts, .. } = move cache
-    for opt in move stmts {
-        close_opt_stmt(move opt, mut db)
+    for slot in move stmts {
+        close_stmt_slot(move slot, mut db)
     }
 }
 
 /// Close all cached statements on `conn` before closing its underlying `bsqlite.Database`.
 priv fn conn_close(move conn: Conn) needs { std.sys.Fs } {
-    let Conn { db, cache } = move conn
-    stmt_cache_close(move cache, mut db)
-    bsqlite.Database.close(move db)
+    let Conn { body, .. } = move conn
+    for item in move body {
+        let ConnBody { db, cache } = move item
+        stmt_cache_close(move cache, mut db)
+        bsqlite.Database.close(move db)
+    }
 }
 
 priv fn cancel_stmt(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
@@ -140,7 +166,12 @@ priv fn stmt_cache_lru_push_front(mut cache: StmtCache, slot: u64) {
     cache.lru_head = slot
 }
 
+@inline
 priv fn stmt_cache_find(cache: StmtCache, stmt_id: u64, query: str) -> u64 {
+    let head = cache.lru_head
+    if head != NO_SLOT && cache.ids[head] == stmt_id && cache.sqls[head] == query {
+        return head
+    }
     let .Some(cur) = cache.id_heads.get_cloned(stmt_id) else { return NO_SLOT }
     while cur != NO_SLOT {
         if cache.sqls[cur] == query { return cur }
@@ -155,10 +186,13 @@ priv fn stmt_cache_take(mut cache: StmtCache, stmt_id: u64, query: str) -> Optio
     if hit == NO_SLOT { return .None }
     stmt_cache_evict_slot(mut cache, hit)
     cache.hits += 1u64
-    std.mem.replace<Option<bsqlite.Statement>>(mut cache.stmts[hit], .None)
+    match move (try cache.stmts[hit].pop_linear()) {
+        .Ok(st) => .Some(move st),
+        .Err(_) => .None,
+    }
 }
 
-/// Evict and free an already-extracted slot (whose statement is `.None`).
+/// Evict and free an already-emptied slot (whose statement slot is empty).
 priv fn stmt_cache_evict_slot(mut cache: StmtCache, slot: u64) {
     let stmt_id = cache.ids[slot]
     stmt_cache_bucket_remove(mut cache, stmt_id, slot)
@@ -183,8 +217,8 @@ priv fn stmt_cache_put(
             stmt_cache_lru_unlink(mut cache, hit)
             stmt_cache_lru_push_front(mut cache, hit)
         }
-        let prev = std.mem.replace<Option<bsqlite.Statement>>(mut cache.stmts[hit], .Some(move st))
-        close_opt_stmt(move prev, mut db)
+        clear_stmt_slot(mut cache.stmts[hit], mut db)
+        cache.stmts[hit].push_linear(move st)
         return
     }
     let n = cache.ids.len()
@@ -199,7 +233,9 @@ priv fn stmt_cache_put(
         cache.id_next.push(NO_SLOT)
         cache.lru_prev.push(NO_SLOT)
         cache.lru_next.push(NO_SLOT)
-        cache.stmts.push_linear(.Some(move st))
+        let box = Vec.with_capacity<bsqlite.Statement>(1u64)
+        box.push_linear(move st)
+        cache.stmts.push_linear(move box)
         cache.len += 1u64
         stmt_cache_bucket_insert(mut cache, stmt_id, n)
         stmt_cache_lru_push_front(mut cache, n)
@@ -217,14 +253,101 @@ priv fn stmt_cache_put(
     if cache.sqls[slot] != query { cache.sqls[slot] = query.clone() }
     stmt_cache_bucket_insert(mut cache, stmt_id, slot)
     stmt_cache_lru_push_front(mut cache, slot)
-    let prev = std.mem.replace<Option<bsqlite.Statement>>(mut cache.stmts[slot], .Some(move st))
-    close_opt_stmt(move prev, mut db)
+    clear_stmt_slot(mut cache.stmts[slot], mut db)
+    cache.stmts[slot].push_linear(move st)
 }
 
-/// Run a single statement on `conn`, reusing a cached `bsqlite.Statement` keyed by `(stmt_id, query)`
-/// when `stmt_id != 0` and `conn.cache.cap > 0`. Cache hits borrow the slot in-place without
-/// removing/reinserting its map entry. Failed statements are cancelled and evicted (never
-/// reinserted); cached statements are reset (and large >4 KiB bindings cleared) before reuse.
+/// Run a single statement on `body`, reusing a cached `bsqlite.Statement` keyed by `(stmt_id, query)`
+/// when `stmt_id != 0` and `body.cache.cap > 0`. Cache hits execute `body.cache.stmts[hit][0]`
+/// directly in place without moving `bsqlite.Statement` or touching `id_heads`. Failed statements
+/// are cancelled and evicted (never retained); cached statements are reset (and large >4 KiB
+/// bindings cleared) before reuse.
+priv fn run_stmt_cached_body(
+    mut body: ConnBody,
+    read_only: bool,
+    query: str,
+    params: [sql.Val],
+    mode: StmtMode,
+    stmt_id: u64,
+) -> (sql.Rows, i64) needs { std.sys.Fs } fails { sql.Error } {
+    if params.len() > MAX_PARAMS { fail sql.Error.Usage }
+    if stmt_id == 0u64 || body.cache.cap == 0u64 {
+        return run_stmt(mut body.db, query, params, mode, read_only)?
+    }
+    let hit = stmt_cache_find(body.cache, stmt_id, query)
+    if hit != NO_SLOT && !body.cache.stmts[hit].is_empty_linear() {
+        body.cache.hits += 1u64
+        let had_large = false
+        let ran: Result<(sql.Rows, i64), sql.Error> = try exec_bound_stmt_tracked(
+            mut body.db, mut body.cache.stmts[hit][0u64], params, mode, read_only, mut had_large,
+        )
+        match move ran {
+            .Err(e) => {
+                clear_stmt_slot(mut body.cache.stmts[hit], mut body.db)
+                stmt_cache_evict_slot(mut body.cache, hit)
+                fail e
+            }
+            .Ok(out) => {
+                if body.db.is_poisoned() {
+                    clear_stmt_slot(mut body.cache.stmts[hit], mut body.db)
+                    stmt_cache_evict_slot(mut body.cache, hit)
+                    return out
+                }
+                if (try body.cache.stmts[hit][0u64].reset(mut body.db)) is .Err(re) {
+                    let err = map_bs_error_for(body.db, re)
+                    clear_stmt_slot(mut body.cache.stmts[hit], mut body.db)
+                    stmt_cache_evict_slot(mut body.cache, hit)
+                    fail err
+                }
+                if had_large {
+                    if (try body.cache.stmts[hit][0u64].clear_bindings()) is .Err(ce) {
+                        let err = map_bs_error_for(body.db, ce)
+                        clear_stmt_slot(mut body.cache.stmts[hit], mut body.db)
+                        stmt_cache_evict_slot(mut body.cache, hit)
+                        fail err
+                    }
+                }
+                if hit != body.cache.lru_head {
+                    stmt_cache_lru_unlink(mut body.cache, hit)
+                    stmt_cache_lru_push_front(mut body.cache, hit)
+                }
+                return out
+            }
+        }
+    }
+    if hit != NO_SLOT {
+        stmt_cache_evict_slot(mut body.cache, hit)
+    }
+    body.cache.misses += 1u64
+    let st = try { body.db.prepare(query)? } catch { e => fail map_bs_error_for(body.db, e) }
+    let had_large = false
+    let ran: Result<(sql.Rows, i64), sql.Error> = try exec_bound_stmt_tracked(
+        mut body.db, mut st, params, mode, read_only, mut had_large,
+    )
+    match move ran {
+        .Err(e) => {
+            cancel_stmt(move st, mut body.db)
+            fail e
+        }
+        .Ok(out) => {
+            if body.db.is_poisoned() {
+                cancel_stmt(move st, mut body.db)
+                return out
+            }
+            if (try st.reset(mut body.db)) is .Err(re) {
+                fail cancel_stmt_err(move st, mut body.db, re)
+            }
+            if had_large {
+                if (try st.clear_bindings()) is .Err(ce) {
+                    fail cancel_stmt_err(move st, mut body.db, ce)
+                }
+            }
+            stmt_cache_put(mut body.cache, mut body.db, stmt_id, query, move st)
+            out
+        }
+    }
+}
+
 priv fn run_stmt_cached(
     mut conn: Conn,
     query: str,
@@ -232,68 +355,7 @@ priv fn run_stmt_cached(
     mode: StmtMode,
     stmt_id: u64,
 ) -> (sql.Rows, i64) needs { std.sys.Fs } fails { sql.Error } {
-    if params.len() > MAX_PARAMS { fail sql.Error.Usage }
-    if stmt_id == 0u64 || conn.cache.cap == 0u64 {
-        return run_stmt(mut conn.db, query, params, mode, conn.read_only)?
-    }
-    let hit = stmt_cache_find(conn.cache, stmt_id, query)
-    let st = if hit != NO_SLOT {
-        let opt = std.mem.replace<Option<bsqlite.Statement>>(mut conn.cache.stmts[hit], .None)
-        match move opt {
-            .Some(cached) => {
-                conn.cache.hits += 1u64
-                move cached
-            }
-            .None => {
-                stmt_cache_evict_slot(mut conn.cache, hit)
-                hit = NO_SLOT
-                conn.cache.misses += 1u64
-                try { conn.db.prepare(query)? } catch { e => fail map_bs_error_for(conn.db, e) }
-            }
-        }
-    } else {
-        conn.cache.misses += 1u64
-        try { conn.db.prepare(query)? } catch { e => fail map_bs_error_for(conn.db, e) }
-    }
-    let had_large = false
-    let ran: Result<(sql.Rows, i64), sql.Error> = try exec_bound_stmt_tracked(
-        mut conn.db, mut st, params, mode, conn.read_only, mut had_large,
-    )
-    match move ran {
-        .Err(e) => {
-            if hit != NO_SLOT { stmt_cache_evict_slot(mut conn.cache, hit) }
-            cancel_stmt(move st, mut conn.db)
-            fail e
-        }
-        .Ok(out) => {
-            if conn.db.is_poisoned() {
-                if hit != NO_SLOT { stmt_cache_evict_slot(mut conn.cache, hit) }
-                cancel_stmt(move st, mut conn.db)
-                return out
-            }
-            if (try st.reset(mut conn.db)) is .Err(re) {
-                if hit != NO_SLOT { stmt_cache_evict_slot(mut conn.cache, hit) }
-                fail cancel_stmt_err(move st, mut conn.db, re)
-            }
-            if had_large {
-                if (try st.clear_bindings()) is .Err(ce) {
-                    if hit != NO_SLOT { stmt_cache_evict_slot(mut conn.cache, hit) }
-                    fail cancel_stmt_err(move st, mut conn.db, ce)
-                }
-            }
-            if hit != NO_SLOT {
-                if hit != conn.cache.lru_head {
-                    stmt_cache_lru_unlink(mut conn.cache, hit)
-                    stmt_cache_lru_push_front(mut conn.cache, hit)
-                }
-                let prev = std.mem.replace<Option<bsqlite.Statement>>(mut conn.cache.stmts[hit], .Some(move st))
-                close_opt_stmt(move prev, mut conn.db)
-            } else {
-                stmt_cache_put(mut conn.cache, mut conn.db, stmt_id, query, move st)
-            }
-            out
-        }
-    }
+    run_stmt_cached_body(mut conn.body[0u64], conn.read_only, query, params, mode, stmt_id)?
 }
 
 priv fn stmt_query_cached(

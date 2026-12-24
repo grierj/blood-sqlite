@@ -578,7 +578,7 @@ test "poisoned writer closes and reopens on file DB, and fails closed on memory 
         defer pool_close(move fp)
         pool_exec_script(fp, "CREATE TABLE k(v INT); INSERT INTO k VALUES(7)")?
         let dirty = acquire_writer(fp)?
-        let _ = try dirty.db.exec("BEGIN; INSERT INTO k VALUES(99)")
+        let _ = try dirty.body[0u64].db.exec("BEGIN; INSERT INTO k VALUES(99)")
         release_writer(fp, move dirty, true)
         assert !is_poisoned(fp)
         let rows = pool_rows_at(fp, .Auto, .Query, "SELECT count(*) FROM k", [], 0u64)?
@@ -696,10 +696,10 @@ test "ResourceLimit does not poison Memory while real pager poison is detected a
             defer pool_close(move p)
             pool_exec_script(p, "CREATE TABLE q(k INT); INSERT INTO q VALUES(0)")?
             let w = acquire_writer(p)?
-            let _ = try w.db.exec("BEGIN; UPDATE q SET k = 1")
+            let _ = try w.body[0u64].db.exec("BEGIN; UPDATE q SET k = 1")
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1u64, space: 0u64 })
-            let _ = try w.db.exec("COMMIT")
-            let poisoned_flag = w.db.is_poisoned()
+            let _ = try w.body[0u64].db.exec("COMMIT")
+            let poisoned_flag = w.body[0u64].db.is_poisoned()
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
             release_writer(p, move w, false)
             assert poisoned_flag
@@ -964,8 +964,8 @@ test "poisoned active tx fails all three statement paths and preserves the activ
         match move lock_active(mp)? {
             .Some(tx) => {
                 let ActiveTx { id, conn, .. } = move tx
-                let _ = try conn.db.exec("ROLLBACK")
-                assert !conn.db.is_in_transaction()
+                let _ = try conn.body[0u64].db.exec("ROLLBACK")
+                assert !conn.body[0u64].db.is_in_transaction()
                 put_active(mp.active, .Some(ActiveTx { id, conn: move conn, poisoned: true }))
             }
             .None => {
@@ -994,8 +994,8 @@ test "poisoned active tx fails all three statement paths and preserves the activ
                 .Some(tx) => {
                     let ActiveTx { id, conn, .. } = move tx
                     std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1u64, space: 0u64 })
-                    let _ = try conn.db.exec("COMMIT")
-                    let pflag = conn.db.is_poisoned()
+                    let _ = try conn.body[0u64].db.exec("COMMIT")
+                    let pflag = conn.body[0u64].db.is_poisoned()
                     std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
                     put_active(fp.active, .Some(ActiveTx { id, conn: move conn, poisoned: false }))
                     pflag
@@ -1430,54 +1430,54 @@ test "per-connection LRU stmt_id cache handles hits, SQL mismatch, bypasses, evi
         assert r0.items[0u64].vals[0u64] == sql.text("one")
         let rn = stmt_query_cached(mut conn, q_get, [sql.int(2i64)], 0u64)?
         assert rn.items[0u64].vals[0u64] == sql.text("two")
-        assert conn.cache.len == 0u64 && conn.cache.hits == 0u64 && conn.cache.misses == 0u64 && conn.cache.evictions == 0u64
+        assert conn.body[0u64].cache.len == 0u64 && conn.body[0u64].cache.hits == 0u64 && conn.body[0u64].cache.misses == 0u64 && conn.body[0u64].cache.evictions == 0u64
 
         // Miss then hit for (10, q_get).
         let _ = stmt_query_cached(mut conn, q_get, [sql.int(1i64)], 10u64)?
-        assert conn.cache.len == 1u64 && conn.cache.hits == 0u64 && conn.cache.misses == 1u64
+        assert conn.body[0u64].cache.len == 1u64 && conn.body[0u64].cache.hits == 0u64 && conn.body[0u64].cache.misses == 1u64
         let h1 = stmt_query_cached(mut conn, q_get, [sql.int(2i64)], 10u64)?
         assert h1.items[0u64].vals[0u64] == sql.text("two")
-        assert conn.cache.len == 1u64 && conn.cache.hits == 1u64 && conn.cache.misses == 1u64
+        assert conn.body[0u64].cache.len == 1u64 && conn.body[0u64].cache.hits == 1u64 && conn.body[0u64].cache.misses == 1u64
 
         // stmt_id == 0 bypasses even when (10, q_get) is already cached (does not increment hits).
         let h_bypass = stmt_query_cached(mut conn, q_get, [sql.int(1i64)], 0u64)?
         assert h_bypass.items[0u64].vals[0u64] == sql.text("one")
-        assert conn.cache.hits == 1u64 && conn.cache.misses == 1u64
+        assert conn.body[0u64].cache.hits == 1u64 && conn.body[0u64].cache.misses == 1u64
 
         // Same stmt_id (10) with DIFFERENT SQL misses and returns the right result without confusion.
         let diff_sql = stmt_query_cached(mut conn, q_cnt, [], 10u64)?
         assert diff_sql.items[0u64].vals[0u64] == sql.int(2i64)
-        assert conn.cache.len == 2u64 && conn.cache.hits == 1u64 && conn.cache.misses == 2u64
+        assert conn.body[0u64].cache.len == 2u64 && conn.body[0u64].cache.hits == 1u64 && conn.body[0u64].cache.misses == 2u64
 
         // Touch (10, q_get) so (10, q_cnt) becomes LRU; inserting (20, q_add) evicts (10, q_cnt).
         let _ = stmt_query_cached(mut conn, q_get, [sql.int(1i64)], 10u64)?
-        assert conn.cache.hits == 2u64
+        assert conn.body[0u64].cache.hits == 2u64
         let sum = stmt_query_cached(mut conn, q_add, [sql.int(3i64), sql.int(4i64)], 20u64)?
         assert sum.items[0u64].vals[0u64] == sql.int(7i64)
-        assert conn.cache.len == 2u64 && conn.cache.evictions == 1u64 && conn.cache.misses == 3u64
+        assert conn.body[0u64].cache.len == 2u64 && conn.body[0u64].cache.evictions == 1u64 && conn.body[0u64].cache.misses == 3u64
 
         // (10, q_get) is still cached (hit), (10, q_cnt) was evicted (miss).
         let _ = stmt_query_cached(mut conn, q_get, [sql.int(2i64)], 10u64)?
-        assert conn.cache.hits == 3u64 && conn.cache.evictions == 1u64
+        assert conn.body[0u64].cache.hits == 3u64 && conn.body[0u64].cache.evictions == 1u64
         let _ = stmt_query_cached(mut conn, q_cnt, [], 10u64)?
-        assert conn.cache.misses == 4u64 && conn.cache.evictions == 2u64
+        assert conn.body[0u64].cache.misses == 4u64 && conn.body[0u64].cache.evictions == 2u64
 
         // Cached SELECT * rebinds cleanly across DDL change.
         let q_star = "SELECT * FROM kv WHERE k = ?"
         let s1 = stmt_query_cached(mut conn, q_star, [sql.int(1i64)], 30u64)?
         assert s1.columns.len() == 2u64
-        let _ = conn.db.exec("ALTER TABLE kv ADD COLUMN extra INT DEFAULT 7")?
+        let _ = conn.body[0u64].db.exec("ALTER TABLE kv ADD COLUMN extra INT DEFAULT 7")?
         let s2 = stmt_query_cached(mut conn, q_star, [sql.int(1i64)], 30u64)?
         assert s2.columns.len() == 3u64 && s2.items[0u64].vals[2u64] == sql.int(7i64)
 
         // Mid-drain RETURNING UTF-8 decode failure cancels write and evicts cached statement.
         let q_ret = "INSERT INTO kv(k, v) VALUES(?, ?) RETURNING k, CAST(v AS TEXT)"
         let _ = stmt_query_cached(mut conn, q_ret, [sql.int(3i64), sql.text("ok")], 40u64)?
-        let before_misses = conn.cache.misses
+        let before_misses = conn.body[0u64].cache.misses
         let bad_utf8: Vec<u8> = [0xffu8, 0xfeu8]
         let bad_res = try stmt_query_cached(mut conn, "INSERT INTO kv(k, v) VALUES(?, ?) RETURNING k, CAST(? AS TEXT)", [sql.int(4i64), sql.text("x"), sql.bytes(bad_utf8.view_of())], 41u64)
         assert err_of(bad_res) == .Some(sql.Error.Decode)
-        let check4 = stmt_query_rows(mut conn.db, "SELECT count(*) FROM kv WHERE k = 4", [])?
+        let check4 = stmt_query_rows(mut conn.body[0u64].db, "SELECT count(*) FROM kv WHERE k = 4", [])?
         assert check4.items[0u64].vals[0u64] == sql.int(0i64)
 
         // Error on an already-cached exec statement (constraint violation) evicts it cleanly.
@@ -1485,13 +1485,13 @@ test "per-connection LRU stmt_id cache handles hits, SQL mismatch, bypasses, evi
         assert stmt_exec_cached(mut conn, q_ins, [sql.int(5i64), sql.text("five")], 50u64)? == 1i64
         let dup = try stmt_exec_cached(mut conn, q_ins, [sql.int(5i64), sql.text("dup")], 50u64)
         assert err_of(dup) == .Some(sql.Error.UniqueViolation)
-        let misses_after_err = conn.cache.misses
+        let misses_after_err = conn.body[0u64].cache.misses
         assert misses_after_err == before_misses + 2u64
         assert stmt_exec_cached(mut conn, q_ins, [sql.int(6i64), sql.text("six")], 50u64)? == 1i64
-        assert conn.cache.misses == misses_after_err + 1u64
+        assert conn.body[0u64].cache.misses == misses_after_err + 1u64
 
         // Leave conn with live cached statements so defer release_writer + pool_close exercise stmt_cache_close before Database.close.
-        assert conn.cache.len == 2u64
+        assert conn.body[0u64].cache.len == 2u64
 
         // End-to-end via Memory stmt_id routing and run_batch with stmt_id.
         provide { Memory } {
@@ -1614,7 +1614,7 @@ test "WAL SqlitePool routes reads past held writer and cleans up dangling reader
         assert pool_reader_count(p) == 1u64
         match move std.sync.Channel.recv_timeout<Conn>(p.readers, p.busy_ns) {
             std.Result.Ok { value: reader_conn } => {
-                assert !reader_conn.db.is_in_transaction()
+                assert !reader_conn.body[0u64].db.is_in_transaction()
                 release_reader(p, move reader_conn, false)
             }
             std.Result.Err { .. } => assert false,
@@ -1966,7 +1966,7 @@ priv layer CachedMemoryDb(cap: u64): sql.Db, CacheStats needs { std.sys.Fs, std.
     fn rollback(tx_id: u64) fails { sql.Error } { pool_rollback(pool, tx_id)? }
     fn stats() -> (u64, u64, u64) fails { sql.Error } {
         let conn = acquire_writer(pool)?
-        let s = (conn.cache.hits, conn.cache.misses, conn.cache.len)
+        let s = (conn.body[0u64].cache.hits, conn.body[0u64].cache.misses, conn.body[0u64].cache.len)
         release_writer(pool, move conn, false)
         s
     }
@@ -2178,7 +2178,7 @@ priv fn assert_batch_tx_retired(pool: Pool, tx_id: u64) needs { std.sys.Fs, std.
     assert peek_active_slot(pool)? is .None
     assert !is_poisoned(pool)
     let w = acquire_writer(pool)?
-    let in_tx = w.db.is_in_transaction()
+    let in_tx = w.body[0u64].db.is_in_transaction()
     release_writer(pool, move w, false)
     assert !in_tx
 }
@@ -2258,20 +2258,20 @@ test "StmtCache LRU and id bucket chains handle cap 1, 3-way collisions, overwri
         {
             let c1 = acquire_writer(p1)?
             defer release_writer(p1, move c1, false)
-            let s1 = c1.db.prepare("SELECT 1")?
-            stmt_cache_put(mut c1.cache, mut c1.db, 7u64, "SELECT 1", move s1)
-            assert c1.cache.len == 1u64 && c1.cache.lru_head == 0u64 && c1.cache.lru_tail == 0u64
-            let s1b = c1.db.prepare("SELECT 1")?
-            stmt_cache_put(mut c1.cache, mut c1.db, 7u64, "SELECT 1", move s1b)
-            assert c1.cache.len == 1u64 && c1.cache.evictions == 0u64 && c1.cache.ids.len() == 1u64
-            let s2 = c1.db.prepare("SELECT 2")?
-            stmt_cache_put(mut c1.cache, mut c1.db, 8u64, "SELECT 2", move s2)
-            assert c1.cache.len == 1u64 && c1.cache.evictions == 1u64 && c1.cache.ids.len() == 1u64
-            assert !c1.cache.id_heads.contains(7u64) && c1.cache.id_heads.contains(8u64)
-            let got = stmt_cache_take(mut c1.cache, 8u64, "SELECT 2")
-            assert c1.cache.len == 0u64 && c1.cache.free.len() == 1u64 && c1.cache.lru_head == NO_SLOT && c1.cache.lru_tail == NO_SLOT
-            assert !c1.cache.id_heads.contains(8u64)
-            close_opt_stmt(move got, mut c1.db)
+            let s1 = c1.body[0u64].db.prepare("SELECT 1")?
+            stmt_cache_put(mut c1.body[0u64].cache, mut c1.body[0u64].db, 7u64, "SELECT 1", move s1)
+            assert c1.body[0u64].cache.len == 1u64 && c1.body[0u64].cache.lru_head == 0u64 && c1.body[0u64].cache.lru_tail == 0u64
+            let s1b = c1.body[0u64].db.prepare("SELECT 1")?
+            stmt_cache_put(mut c1.body[0u64].cache, mut c1.body[0u64].db, 7u64, "SELECT 1", move s1b)
+            assert c1.body[0u64].cache.len == 1u64 && c1.body[0u64].cache.evictions == 0u64 && c1.body[0u64].cache.ids.len() == 1u64
+            let s2 = c1.body[0u64].db.prepare("SELECT 2")?
+            stmt_cache_put(mut c1.body[0u64].cache, mut c1.body[0u64].db, 8u64, "SELECT 2", move s2)
+            assert c1.body[0u64].cache.len == 1u64 && c1.body[0u64].cache.evictions == 1u64 && c1.body[0u64].cache.ids.len() == 1u64
+            assert !c1.body[0u64].cache.id_heads.contains(7u64) && c1.body[0u64].cache.id_heads.contains(8u64)
+            let got = stmt_cache_take(mut c1.body[0u64].cache, 8u64, "SELECT 2")
+            assert c1.body[0u64].cache.len == 0u64 && c1.body[0u64].cache.free.len() == 1u64 && c1.body[0u64].cache.lru_head == NO_SLOT && c1.body[0u64].cache.lru_tail == NO_SLOT
+            assert !c1.body[0u64].cache.id_heads.contains(8u64)
+            close_opt_stmt(move got, mut c1.body[0u64].db)
         }
 
         // cap = 3: three distinct queries sharing stmt_id 99 (unlink middle, head-with-successor, tail, and sole head).
@@ -2281,40 +2281,40 @@ test "StmtCache LRU and id bucket chains handle cap 1, 3-way collisions, overwri
             let c3 = acquire_writer(p3)?
             defer release_writer(p3, move c3, false)
             let qa = "SELECT 10"; let qb = "SELECT 20"; let qc = "SELECT 30"
-            let sa = c3.db.prepare(qa)?; stmt_cache_put(mut c3.cache, mut c3.db, 99u64, qa, move sa)
-            let sb = c3.db.prepare(qb)?; stmt_cache_put(mut c3.cache, mut c3.db, 99u64, qb, move sb)
-            let sc = c3.db.prepare(qc)?; stmt_cache_put(mut c3.cache, mut c3.db, 99u64, qc, move sc)
-            assert c3.cache.len == 3u64 && c3.cache.ids.len() == 3u64
+            let sa = c3.body[0u64].db.prepare(qa)?; stmt_cache_put(mut c3.body[0u64].cache, mut c3.body[0u64].db, 99u64, qa, move sa)
+            let sb = c3.body[0u64].db.prepare(qb)?; stmt_cache_put(mut c3.body[0u64].cache, mut c3.body[0u64].db, 99u64, qb, move sb)
+            let sc = c3.body[0u64].db.prepare(qc)?; stmt_cache_put(mut c3.body[0u64].cache, mut c3.body[0u64].db, 99u64, qc, move sc)
+            assert c3.body[0u64].cache.len == 3u64 && c3.body[0u64].cache.ids.len() == 3u64
             // Chain is qc -> qb -> qa. Take middle (qb), then re-insert to verify free-slot reuse (ids.len stays 3).
-            let mb = stmt_cache_take(mut c3.cache, 99u64, qb)
-            assert c3.cache.len == 2u64 && c3.cache.free.len() == 1u64
-            assert stmt_cache_find(c3.cache, 99u64, qb) == NO_SLOT
-            assert stmt_cache_find(c3.cache, 99u64, qa) != NO_SLOT && stmt_cache_find(c3.cache, 99u64, qc) != NO_SLOT
-            close_opt_stmt(move mb, mut c3.db)
-            let sb2 = c3.db.prepare(qb)?; stmt_cache_put(mut c3.cache, mut c3.db, 99u64, qb, move sb2)
-            assert c3.cache.len == 3u64 && c3.cache.ids.len() == 3u64 && c3.cache.free.len() == 0u64
+            let mb = stmt_cache_take(mut c3.body[0u64].cache, 99u64, qb)
+            assert c3.body[0u64].cache.len == 2u64 && c3.body[0u64].cache.free.len() == 1u64
+            assert stmt_cache_find(c3.body[0u64].cache, 99u64, qb) == NO_SLOT
+            assert stmt_cache_find(c3.body[0u64].cache, 99u64, qa) != NO_SLOT && stmt_cache_find(c3.body[0u64].cache, 99u64, qc) != NO_SLOT
+            close_opt_stmt(move mb, mut c3.body[0u64].db)
+            let sb2 = c3.body[0u64].db.prepare(qb)?; stmt_cache_put(mut c3.body[0u64].cache, mut c3.body[0u64].db, 99u64, qb, move sb2)
+            assert c3.body[0u64].cache.len == 3u64 && c3.body[0u64].cache.ids.len() == 3u64 && c3.body[0u64].cache.free.len() == 0u64
             // Chain is qb -> qc -> qa. Take head-with-successor (qb) and verify qc and qa remain indexed.
-            let mbh = stmt_cache_take(mut c3.cache, 99u64, qb)
-            assert c3.cache.len == 2u64 && c3.cache.id_heads.contains(99u64)
-            assert stmt_cache_find(c3.cache, 99u64, qb) == NO_SLOT
-            assert stmt_cache_find(c3.cache, 99u64, qa) != NO_SLOT && stmt_cache_find(c3.cache, 99u64, qc) != NO_SLOT
-            close_opt_stmt(move mbh, mut c3.db)
-            let sb3 = c3.db.prepare(qb)?; stmt_cache_put(mut c3.cache, mut c3.db, 99u64, qb, move sb3)
+            let mbh = stmt_cache_take(mut c3.body[0u64].cache, 99u64, qb)
+            assert c3.body[0u64].cache.len == 2u64 && c3.body[0u64].cache.id_heads.contains(99u64)
+            assert stmt_cache_find(c3.body[0u64].cache, 99u64, qb) == NO_SLOT
+            assert stmt_cache_find(c3.body[0u64].cache, 99u64, qa) != NO_SLOT && stmt_cache_find(c3.body[0u64].cache, 99u64, qc) != NO_SLOT
+            close_opt_stmt(move mbh, mut c3.body[0u64].db)
+            let sb3 = c3.body[0u64].db.prepare(qb)?; stmt_cache_put(mut c3.body[0u64].cache, mut c3.body[0u64].db, 99u64, qb, move sb3)
             // Touch qa via duplicate overwrite so qc becomes LRU tail; inserting (42, "SELECT 40") evicts qc.
-            let sa2 = c3.db.prepare(qa)?; stmt_cache_put(mut c3.cache, mut c3.db, 99u64, qa, move sa2)
-            let sd = c3.db.prepare("SELECT 40")?; stmt_cache_put(mut c3.cache, mut c3.db, 42u64, "SELECT 40", move sd)
-            assert c3.cache.evictions == 1u64 && stmt_cache_find(c3.cache, 99u64, qc) == NO_SLOT
-            assert stmt_cache_find(c3.cache, 99u64, qa) != NO_SLOT && stmt_cache_find(c3.cache, 99u64, qb) != NO_SLOT
+            let sa2 = c3.body[0u64].db.prepare(qa)?; stmt_cache_put(mut c3.body[0u64].cache, mut c3.body[0u64].db, 99u64, qa, move sa2)
+            let sd = c3.body[0u64].db.prepare("SELECT 40")?; stmt_cache_put(mut c3.body[0u64].cache, mut c3.body[0u64].db, 42u64, "SELECT 40", move sd)
+            assert c3.body[0u64].cache.evictions == 1u64 && stmt_cache_find(c3.body[0u64].cache, 99u64, qc) == NO_SLOT
+            assert stmt_cache_find(c3.body[0u64].cache, 99u64, qa) != NO_SLOT && stmt_cache_find(c3.body[0u64].cache, 99u64, qb) != NO_SLOT
             // Verify forward and reverse LRU link integrity across all 3 live slots (42 -> qa -> qb).
-            let fwd: u64 = 0u64; let cur: u64 = c3.cache.lru_head
-            while cur != NO_SLOT && fwd < 4u64 { cur = c3.cache.lru_next[cur]; fwd += 1u64 }
-            let rev: u64 = 0u64; let rcur: u64 = c3.cache.lru_tail
-            while rcur != NO_SLOT && rev < 4u64 { rcur = c3.cache.lru_prev[rcur]; rev += 1u64 }
+            let fwd: u64 = 0u64; let cur: u64 = c3.body[0u64].cache.lru_head
+            while cur != NO_SLOT && fwd < 4u64 { cur = c3.body[0u64].cache.lru_next[cur]; fwd += 1u64 }
+            let rev: u64 = 0u64; let rcur: u64 = c3.body[0u64].cache.lru_tail
+            while rcur != NO_SLOT && rev < 4u64 { rcur = c3.body[0u64].cache.lru_prev[rcur]; rev += 1u64 }
             assert fwd == 3u64 && cur == NO_SLOT && rev == 3u64 && rcur == NO_SLOT
             // Drain tail (qa) then sole head (qb) and ensure bucket key is removed from id_heads.
-            let ma = stmt_cache_take(mut c3.cache, 99u64, qa); close_opt_stmt(move ma, mut c3.db)
-            let mb2 = stmt_cache_take(mut c3.cache, 99u64, qb); close_opt_stmt(move mb2, mut c3.db)
-            assert !c3.cache.id_heads.contains(99u64) && c3.cache.len == 1u64
+            let ma = stmt_cache_take(mut c3.body[0u64].cache, 99u64, qa); close_opt_stmt(move ma, mut c3.body[0u64].db)
+            let mb2 = stmt_cache_take(mut c3.body[0u64].cache, 99u64, qb); close_opt_stmt(move mb2, mut c3.body[0u64].db)
+            assert !c3.body[0u64].cache.id_heads.contains(99u64) && c3.body[0u64].cache.len == 1u64
         }
     }
 }

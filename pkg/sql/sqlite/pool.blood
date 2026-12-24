@@ -227,9 +227,9 @@ priv fn close_opt_tx(move opt: Option<ActiveTx>) needs { std.sys.Fs } {
     match move opt {
         .Some(tx) => {
             let ActiveTx { conn, poisoned, .. } = move tx
-            if !poisoned && !conn.db.is_poisoned() && conn.db.is_in_transaction() {
+            if !poisoned && !conn.body[0u64].db.is_poisoned() && conn.body[0u64].db.is_in_transaction() {
                 // Best-effort rollback before closing the connection.
-                match (try conn.db.exec("ROLLBACK")) {
+                match (try conn.body[0u64].db.exec("ROLLBACK")) {
                     .Ok(_) => (),
                     .Err(_) => (),
                 }
@@ -534,10 +534,10 @@ priv fn replace_or_poison_writer(pool: Pool) needs { std.sys.Fs } {
 }
 
 priv fn release_writer(pool: Pool, move conn: Conn, poison: bool) needs { std.sys.Fs } {
-    let bad = poison || conn.db.is_poisoned() || is_poisoned(pool)
-    if !bad && conn.db.is_in_transaction() {
-        let rb_failed = (try conn.db.exec("ROLLBACK")) is .Err(_)
-        if rb_failed || conn.db.is_poisoned() || conn.db.is_in_transaction() { bad = true }
+    let bad = poison || conn.body[0u64].db.is_poisoned() || is_poisoned(pool)
+    if !bad && conn.body[0u64].db.is_in_transaction() {
+        let rb_failed = (try conn.body[0u64].db.exec("ROLLBACK")) is .Err(_)
+        if rb_failed || conn.body[0u64].db.is_poisoned() || conn.body[0u64].db.is_in_transaction() { bad = true }
     }
     if bad {
         conn_close(move conn)
@@ -586,10 +586,10 @@ priv fn replace_reader(pool: Pool, reader: Option<u64>) needs { std.sys.Fs } {
 }
 
 priv fn release_reader(pool: Pool, move conn: Conn, poison: bool) needs { std.sys.Fs } {
-    let bad = poison || conn.db.is_poisoned() || is_poisoned(pool)
-    if !bad && conn.db.is_in_transaction() {
-        let rb_failed = (try conn.db.exec("ROLLBACK")) is .Err(_)
-        if rb_failed || conn.db.is_poisoned() || conn.db.is_in_transaction() { bad = true }
+    let bad = poison || conn.body[0u64].db.is_poisoned() || is_poisoned(pool)
+    if !bad && conn.body[0u64].db.is_in_transaction() {
+        let rb_failed = (try conn.body[0u64].db.exec("ROLLBACK")) is .Err(_)
+        if rb_failed || conn.body[0u64].db.is_poisoned() || conn.body[0u64].db.is_in_transaction() { bad = true }
     }
     if bad {
         let reader = conn.reader
@@ -636,7 +636,7 @@ priv fn try_acquire_reader(pool: Pool) -> Option<Conn> fails { sql.Error } {
 }
 
 priv fn finish_conn_non_tx<T>(pool: Pool, move conn: Conn, move res: Result<T, sql.Error>, is_reader: bool) -> T needs { std.sys.Fs } fails { sql.Error } {
-    let dangling = !conn.db.is_poisoned() && conn.db.is_in_transaction()
+    let dangling = !conn.body[0u64].db.is_poisoned() && conn.body[0u64].db.is_in_transaction()
     if is_reader { release_reader(pool, move conn, false) } else { release_writer(pool, move conn, false) }
     finish_non_tx(move res, dangling)?
 }
@@ -652,7 +652,7 @@ priv fn run_stmt_out_on(
     params: [sql.Val],
     stmt_id: u64,
 ) -> sql.BatchOut needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
-    stamp_clock(mut conn.db)
+    stamp_clock(mut conn.body[0u64].db)
     match kind {
         .Exec => .Exec { changes: stmt_exec_cached(mut conn, query, params, stmt_id)? },
         .Query | .Returning => .Rows { rows: stmt_query_cached(mut conn, query, params, stmt_id)? },
@@ -690,15 +690,15 @@ priv fn pool_run(
 
 priv fn pool_exec_script(pool: Pool, script: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let conn = acquire_writer(pool)?
-    stamp_clock(mut conn.db)
-    let res = try run_exec_script(mut conn.db, script)
+    stamp_clock(mut conn.body[0u64].db)
+    let res = try run_exec_script(mut conn.body[0u64].db, script)
     finish_conn_non_tx(pool, move conn, res, false)?
 }
 
 priv fn pool_writer_query(pool: Pool, query: str) -> sql.Rows needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let conn = acquire_writer(pool)?
-    stamp_clock(mut conn.db)
-    let res = try stmt_query_rows(mut conn.db, query, [])
+    stamp_clock(mut conn.body[0u64].db)
+    let res = try stmt_query_rows(mut conn.body[0u64].db, query, [])
     finish_conn_non_tx(pool, move conn, move res, false)?
 }
 
@@ -749,17 +749,17 @@ priv fn read_active_tx_meta(pool: Pool, op: WriterMetaOp) -> Option<i64> needs {
                 put_active(pool.active, .Some(move tx))
                 return .None
             }
-            if is_poisoned(pool) || tx.poisoned || tx.conn.db.is_poisoned() {
+            if is_poisoned(pool) || tx.poisoned || tx.conn.body[0u64].db.is_poisoned() {
                 let ActiveTx { id, conn, .. } = move tx
                 latch_poisoned_tx(pool, id, move conn)
                 fail sql.Error.Transaction
             }
-            if !tx.conn.db.is_in_transaction() {
+            if !tx.conn.body[0u64].db.is_in_transaction() {
                 let ActiveTx { id, conn, poisoned } = move tx
                 finish_tx_step(pool, id, move conn, poisoned)
                 fail sql.Error.Transaction
             }
-            let val = read_writer_meta(tx.conn.db, op)
+            let val = read_writer_meta(tx.conn.body[0u64].db, op)
             put_active(pool.active, .Some(move tx))
             .Some(val)
         }
@@ -772,7 +772,7 @@ priv fn pool_writer_meta(pool: Pool, op: WriterMetaOp) -> i64 needs { std.sys.Fs
         return val
     }
     let conn = acquire_writer(pool)?
-    let val = read_writer_meta(conn.db, op)
+    let val = read_writer_meta(conn.body[0u64].db, op)
     release_writer(pool, move conn, false)
     val
 }
@@ -796,7 +796,7 @@ priv enum BatchTxMode { Any, RequireActive }
 priv fn run_batch_on(mut conn: Conn, ops: [sql.BatchOp], mode: BatchTxMode) -> Vec<sql.BatchOut> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let out: Vec<sql.BatchOut> = Vec.with_capacity<sql.BatchOut>(ops.len())
     for i in 0u64..ops.len() {
-        if mode is .RequireActive && i > 0u64 && (conn.db.is_poisoned() || !conn.db.is_in_transaction()) {
+        if mode is .RequireActive && i > 0u64 && (conn.body[0u64].db.is_poisoned() || !conn.body[0u64].db.is_in_transaction()) {
             fail sql.Error.Transaction
         }
         out.push(run_stmt_out_on(mut conn, ops[i].kind, ops[i].sql, ops[i].params.view_of(), ops[i].stmt_id)?)
@@ -851,10 +851,10 @@ priv fn pool_begin(pool: Pool, mode: sql.TxMode) -> u64 needs { std.sys.Fs } fai
     }
     let conn = tx_connection(pool, mode)?
     conn.read_only = mode is .ReadOnly
-    match (try conn.db.exec(tx_begin_sql(mode))) {
+    match (try conn.body[0u64].db.exec(tx_begin_sql(mode))) {
         .Ok(_) => (),
         .Err(e) => {
-            let err = map_bs_error_for(conn.db, e)
+            let err = map_bs_error_for(conn.body[0u64].db, e)
             release_tx_conn(pool, move conn, false)
             fail err
         }
@@ -896,8 +896,8 @@ priv fn pool_begin(pool: Pool, mode: sql.TxMode) -> u64 needs { std.sys.Fs } fai
 /// A poisoned reader is replaced immediately. A poisoned writer still in a
 /// transaction remains available to the owner's rollback.
 priv fn finish_tx_step(pool: Pool, id: u64, move conn: Conn, prev_poison: bool) needs { std.sys.Fs } {
-    let bad = prev_poison || conn.db.is_poisoned()
-    if !conn.db.is_in_transaction() || (bad && conn.reader is .Some) {
+    let bad = prev_poison || conn.body[0u64].db.is_poisoned()
+    if !conn.body[0u64].db.is_in_transaction() || (bad && conn.reader is .Some) {
         clear_active(pool, conn.reader)
         release_tx_conn(pool, move conn, bad)
     } else if conn.reader is .Some(i) {
@@ -941,20 +941,20 @@ priv fn finish_tx_res<T>(pool: Pool, id: u64, move conn: Conn, poisoned: bool, m
 
 priv fn pool_commit(pool: Pool, tx_id: u64) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let ActiveTx { id, conn, poisoned } = lock_matching_tx(pool, tx_id)?
-    if poisoned || conn.db.is_poisoned() {
+    if poisoned || conn.body[0u64].db.is_poisoned() {
         finish_tx_step(pool, id, move conn, true)
         fail sql.Error.Transaction
     }
-    stamp_clock(mut conn.db)
-    match (try conn.db.exec("COMMIT")) {
+    stamp_clock(mut conn.body[0u64].db)
+    match (try conn.body[0u64].db.exec("COMMIT")) {
         .Ok(_) => {
-            let still_open = conn.db.is_in_transaction()
-            let bad = conn.db.is_poisoned()
+            let still_open = conn.body[0u64].db.is_in_transaction()
+            let bad = conn.body[0u64].db.is_poisoned()
             finish_tx_step(pool, id, move conn, bad)
             if still_open || bad { fail sql.Error.Transaction }
         }
         .Err(e) => {
-            let err = map_bs_error_for(conn.db, e)
+            let err = map_bs_error_for(conn.body[0u64].db, e)
             finish_tx_step(pool, id, move conn, false)
             fail err
         }
@@ -963,13 +963,13 @@ priv fn pool_commit(pool: Pool, tx_id: u64) needs { std.sys.Fs, std.sys.Clock } 
 
 priv fn pool_rollback(pool: Pool, tx_id: u64) needs { std.sys.Fs } fails { sql.Error } {
     let ActiveTx { id, conn, poisoned } = lock_matching_tx(pool, tx_id)?
-    let already_bad = poisoned || conn.db.is_poisoned()
-    let (bad, err): (bool, Option<sql.Error>) = if already_bad || !conn.db.is_in_transaction() {
+    let already_bad = poisoned || conn.body[0u64].db.is_poisoned()
+    let (bad, err): (bool, Option<sql.Error>) = if already_bad || !conn.body[0u64].db.is_in_transaction() {
         (already_bad, .None)
     } else {
-        match (try conn.db.exec("ROLLBACK")) {
-            .Ok(_) => if conn.db.is_poisoned() || conn.db.is_in_transaction() { (true, .Some(sql.Error.Transaction)) } else { (false, .None) },
-            .Err(e) => (true, .Some(map_bs_error_for(conn.db, e))),
+        match (try conn.body[0u64].db.exec("ROLLBACK")) {
+            .Ok(_) => if conn.body[0u64].db.is_poisoned() || conn.body[0u64].db.is_in_transaction() { (true, .Some(sql.Error.Transaction)) } else { (false, .None) },
+            .Err(e) => (true, .Some(map_bs_error_for(conn.body[0u64].db, e))),
         }
     }
     clear_active(pool, conn.reader)
@@ -982,7 +982,7 @@ priv fn pool_rollback(pool: Pool, tx_id: u64) needs { std.sys.Fs } fails { sql.E
 /// rollback, while a poisoned reader is retired and replaced immediately.
 priv fn acquire_active_tx(pool: Pool, tx_id: u64) -> ActiveTx needs { std.sys.Fs } fails { sql.Error } {
     let ActiveTx { id, conn, poisoned } = lock_matching_tx(pool, tx_id)?
-    if poisoned || conn.db.is_poisoned() {
+    if poisoned || conn.body[0u64].db.is_poisoned() {
         latch_poisoned_tx(pool, id, move conn)
         fail sql.Error.Transaction
     }
