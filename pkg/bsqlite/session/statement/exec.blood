@@ -184,6 +184,36 @@ pub fn Statement.bind_owned(mut st: Statement, index: u32, move value: OwnedVal)
     st.retained = bytes
 }
 
+/// Bind NULL directly without constructing an `OwnedVal`.
+@inline
+pub fn Statement.bind_null(mut st: Statement, index: u32) fails { Error } {
+    set_binding(mut st, index, .Null)?
+}
+
+/// Bind a 64-bit signed integer directly without constructing an `OwnedVal`.
+@inline
+pub fn Statement.bind_int(mut st: Statement, index: u32, value: i64) fails { Error } {
+    set_binding(mut st, index, .Int(value))?
+}
+
+/// Bind a 64-bit float directly without constructing an `OwnedVal` (`NaN` binds as `NULL`).
+@inline
+pub fn Statement.bind_real(mut st: Statement, index: u32, value: f64) fails { Error } {
+    set_binding(mut st, index, .Real(value))?
+}
+
+/// Bind UTF-8/text bytes directly, reusing the slot's existing small buffer when possible.
+@inline
+pub fn Statement.bind_text(mut st: Statement, index: u32, value: [u8]) fails { Error } {
+    set_binding(mut st, index, .Text(value))?
+}
+
+/// Bind BLOB bytes directly, reusing the slot's existing small buffer when possible.
+@inline
+pub fn Statement.bind_blob(mut st: Statement, index: u32, value: [u8]) fails { Error } {
+    set_binding(mut st, index, .Blob(value))?
+}
+
 @inline
 priv fn set_binding(mut st: Statement, index: u32, value: Binding) fails { Error } {
     let n = match value { .Text(b) | .Blob(b) => b.len, _ => 0u64 }

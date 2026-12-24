@@ -53,21 +53,37 @@ priv fn tx_begin_sql(mode: sql.TxMode) -> str {
     }
 }
 
-/// Convert an application-level `sql.Val` to a `bsqlite.OwnedVal` for binding.
-/// Rejects `sql.Val.Ext` with `sql.Error.Usage` until SQLite defines extension tags.
-priv fn val_to_owned(v: sql.Val) -> bsqlite.OwnedVal fails { sql.Error } {
-    match v {
-        sql.Val.Null => bsqlite.OwnedVal.Null,
-        sql.Val.Bool(b) => bsqlite.OwnedVal.bool(b),
-        sql.Val.Int(i) => bsqlite.OwnedVal.Int(i),
-        sql.Val.Real(f) => bsqlite.OwnedVal.Real(f),
-        sql.Val.Text(s) => bsqlite.OwnedVal.text(s),
-        sql.Val.Bytes(b) => bsqlite.OwnedVal.blob(b.view_of()),
-        sql.Val.Ext { .. } => fail sql.Error.Usage,
+/// Bind one `sql.Val` directly into `st` without an intermediate `bsqlite.OwnedVal` copy.
+/// Returns true if the bound value exceeds the 4 KiB reusable-slot retention cap.
+@inline
+priv fn bind_sql_val(db: bsqlite.Database, mut st: bsqlite.Statement, index: u32, v: sql.Val) -> bool fails { sql.Error } {
+    let large = false
+    try {
+        match v {
+            sql.Val.Null => st.bind_null(index)?,
+            sql.Val.Bool(b) => st.bind_int(index, if b { 1i64 } else { 0i64 })?,
+            sql.Val.Int(i) => st.bind_int(index, i)?,
+            sql.Val.Real(f) => st.bind_real(index, f)?,
+            sql.Val.Text(s) => {
+                let b: [u8] = s
+                if b.len > 4096u64 { large = true }
+                st.bind_text(index, b)?
+            }
+            sql.Val.Bytes(b) => {
+                let slice = b.view_of()
+                if slice.len > 4096u64 { large = true }
+                st.bind_blob(index, slice)?
+            }
+            sql.Val.Ext { .. } => fail bsqlite.Error.Usage,
+        }
+    } catch {
+        e => fail map_bs_error_for(db, e),
     }
+    large
 }
 
 /// Convert a borrowed `bsqlite.OwnedVal` into an owned `sql.Val`, validating UTF-8 on `Text`.
+@inline
 priv fn owned_to_val(v: bsqlite.OwnedVal) -> sql.Val fails { sql.Error } {
     match v {
         bsqlite.OwnedVal.Null => sql.Val.Null,
@@ -99,6 +115,7 @@ priv fn read_columns(st: bsqlite.Statement, ncols: u32) -> Vec<str> fails { sql.
     cols
 }
 
+@inline
 priv fn read_record(st: bsqlite.Statement, ncols: u32) -> sql.Record fails { sql.Error } {
     let vals: Vec<sql.Val> = Vec.with_capacity(ncols.to_u64())
     for c in 0u32..ncols {
@@ -112,22 +129,25 @@ priv fn read_record(st: bsqlite.Statement, ncols: u32) -> sql.Record fails { sql
 @derive(Copy)
 priv enum StmtMode { Rows, Exec }
 
-/// Bind `params` and drain `st` to `.Done`. Caller owns cancelling on error or resetting/finishing on ok.
-priv fn exec_bound_stmt(
+/// Bind `params` and drain `st` to `.Done`. Sets `had_large_bind` if any bound text/blob
+/// exceeded 4 KiB so idle cached statements can release large buffers via `clear_bindings`.
+priv fn exec_bound_stmt_tracked(
     mut db: bsqlite.Database,
     mut st: bsqlite.Statement,
     params: [sql.Val],
     mode: StmtMode,
     read_only: bool,
+    mut had_large_bind: bool,
 ) -> (sql.Rows, i64) needs { std.sys.Fs } fails { sql.Error } {
     // Check the prepared plan, including writes submitted through Query and
     // cached statements. SAVEPOINT, RELEASE and explicit tx endings stay legal.
     if read_only && !st.is_read_only() { fail sql.Error.Transaction }
     if params.len() != st.parameter_count().to_u64() { fail sql.Error.Usage }
+    let large = false
     for i in 0u64..params.len() {
-        let ov = val_to_owned(params[i])?
-        try { st.bind((i + 1u64).to_u32(), ov)? } catch { e => fail map_bs_error_for(db, e) }
+        if bind_sql_val(db, mut st, (i + 1u64).to_u32(), params[i])? { large = true }
     }
+    had_large_bind = large
     let columns: Vec<str> = []
     let items: Vec<sql.Record> = []
     let described = false
@@ -150,6 +170,18 @@ priv fn exec_bound_stmt(
         .Exec => db.changes(),
     }
     (sql.Rows { columns, items }, changes)
+}
+
+/// Bind `params` and drain `st` to `.Done`. Caller owns cancelling on error or resetting/finishing on ok.
+priv fn exec_bound_stmt(
+    mut db: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    params: [sql.Val],
+    mode: StmtMode,
+    read_only: bool,
+) -> (sql.Rows, i64) needs { std.sys.Fs } fails { sql.Error } {
+    let large = false
+    exec_bound_stmt_tracked(mut db, mut st, params, mode, read_only, mut large)?
 }
 
 /// Prepare, bind, and step a statement, canceling on failure and finishing on success.

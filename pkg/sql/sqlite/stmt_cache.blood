@@ -153,13 +153,19 @@ priv fn stmt_cache_find(cache: StmtCache, stmt_id: u64, query: str) -> u64 {
 priv fn stmt_cache_take(mut cache: StmtCache, stmt_id: u64, query: str) -> Option<bsqlite.Statement> {
     let hit = stmt_cache_find(cache, stmt_id, query)
     if hit == NO_SLOT { return .None }
-    stmt_cache_bucket_remove(mut cache, stmt_id, hit)
-    stmt_cache_lru_unlink(mut cache, hit)
-    cache.ids[hit] = 0u64
-    cache.free.push(hit)
-    cache.len -= 1u64
+    stmt_cache_evict_slot(mut cache, hit)
     cache.hits += 1u64
     std.mem.replace<Option<bsqlite.Statement>>(mut cache.stmts[hit], .None)
+}
+
+/// Evict and free an already-extracted slot (whose statement is `.None`).
+priv fn stmt_cache_evict_slot(mut cache: StmtCache, slot: u64) {
+    let stmt_id = cache.ids[slot]
+    stmt_cache_bucket_remove(mut cache, stmt_id, slot)
+    stmt_cache_lru_unlink(mut cache, slot)
+    cache.ids[slot] = 0u64
+    cache.free.push(slot)
+    cache.len -= 1u64
 }
 
 /// Insert a reset, idle `st` into `cache`, evicting and closing the LRU entry when full.
@@ -173,8 +179,10 @@ priv fn stmt_cache_put(
     if cache.cap == 0u64 { cancel_stmt(move st, mut db); return }
     let hit = stmt_cache_find(cache, stmt_id, query)
     if hit != NO_SLOT {
-        stmt_cache_lru_unlink(mut cache, hit)
-        stmt_cache_lru_push_front(mut cache, hit)
+        if hit != cache.lru_head {
+            stmt_cache_lru_unlink(mut cache, hit)
+            stmt_cache_lru_push_front(mut cache, hit)
+        }
         let prev = std.mem.replace<Option<bsqlite.Statement>>(mut cache.stmts[hit], .Some(move st))
         close_opt_stmt(move prev, mut db)
         return
@@ -214,8 +222,9 @@ priv fn stmt_cache_put(
 }
 
 /// Run a single statement on `conn`, reusing a cached `bsqlite.Statement` keyed by `(stmt_id, query)`
-/// when `stmt_id != 0` and `conn.cache.cap > 0`. Failed statements are cancelled and evicted (never
-/// reinserted), and cached statements are reset and cleared of bindings before reinsertion.
+/// when `stmt_id != 0` and `conn.cache.cap > 0`. Cache hits borrow the slot in-place without
+/// removing/reinserting its map entry. Failed statements are cancelled and evicted (never
+/// reinserted); cached statements are reset (and large >4 KiB bindings cleared) before reuse.
 priv fn run_stmt_cached(
     mut conn: Conn,
     query: str,
@@ -227,21 +236,61 @@ priv fn run_stmt_cached(
     if stmt_id == 0u64 || conn.cache.cap == 0u64 {
         return run_stmt(mut conn.db, query, params, mode, conn.read_only)?
     }
-    let st = match move stmt_cache_take(mut conn.cache, stmt_id, query) {
-        .Some(cached) => move cached,
-        .None => {
-            conn.cache.misses += 1u64
-            try { conn.db.prepare(query)? } catch { e => fail map_bs_error_for(conn.db, e) }
+    let hit = stmt_cache_find(conn.cache, stmt_id, query)
+    let st = if hit != NO_SLOT {
+        let opt = std.mem.replace<Option<bsqlite.Statement>>(mut conn.cache.stmts[hit], .None)
+        match move opt {
+            .Some(cached) => {
+                conn.cache.hits += 1u64
+                move cached
+            }
+            .None => {
+                stmt_cache_evict_slot(mut conn.cache, hit)
+                hit = NO_SLOT
+                conn.cache.misses += 1u64
+                try { conn.db.prepare(query)? } catch { e => fail map_bs_error_for(conn.db, e) }
+            }
         }
+    } else {
+        conn.cache.misses += 1u64
+        try { conn.db.prepare(query)? } catch { e => fail map_bs_error_for(conn.db, e) }
     }
-    let ran: Result<(sql.Rows, i64), sql.Error> = try exec_bound_stmt(mut conn.db, mut st, params, mode, conn.read_only)
+    let had_large = false
+    let ran: Result<(sql.Rows, i64), sql.Error> = try exec_bound_stmt_tracked(
+        mut conn.db, mut st, params, mode, conn.read_only, mut had_large,
+    )
     match move ran {
-        .Err(e) => { cancel_stmt(move st, mut conn.db); fail e }
+        .Err(e) => {
+            if hit != NO_SLOT { stmt_cache_evict_slot(mut conn.cache, hit) }
+            cancel_stmt(move st, mut conn.db)
+            fail e
+        }
         .Ok(out) => {
-            if conn.db.is_poisoned() { cancel_stmt(move st, mut conn.db); return out }
-            if (try st.reset(mut conn.db)) is .Err(re) { fail cancel_stmt_err(move st, mut conn.db, re) }
-            if (try st.clear_bindings()) is .Err(ce) { fail cancel_stmt_err(move st, mut conn.db, ce) }
-            stmt_cache_put(mut conn.cache, mut conn.db, stmt_id, query, move st)
+            if conn.db.is_poisoned() {
+                if hit != NO_SLOT { stmt_cache_evict_slot(mut conn.cache, hit) }
+                cancel_stmt(move st, mut conn.db)
+                return out
+            }
+            if (try st.reset(mut conn.db)) is .Err(re) {
+                if hit != NO_SLOT { stmt_cache_evict_slot(mut conn.cache, hit) }
+                fail cancel_stmt_err(move st, mut conn.db, re)
+            }
+            if had_large {
+                if (try st.clear_bindings()) is .Err(ce) {
+                    if hit != NO_SLOT { stmt_cache_evict_slot(mut conn.cache, hit) }
+                    fail cancel_stmt_err(move st, mut conn.db, ce)
+                }
+            }
+            if hit != NO_SLOT {
+                if hit != conn.cache.lru_head {
+                    stmt_cache_lru_unlink(mut conn.cache, hit)
+                    stmt_cache_lru_push_front(mut conn.cache, hit)
+                }
+                let prev = std.mem.replace<Option<bsqlite.Statement>>(mut conn.cache.stmts[hit], .Some(move st))
+                close_opt_stmt(move prev, mut conn.db)
+            } else {
+                stmt_cache_put(mut conn.cache, mut conn.db, stmt_id, query, move st)
+            }
             out
         }
     }

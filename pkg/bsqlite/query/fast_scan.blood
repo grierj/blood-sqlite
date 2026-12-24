@@ -540,7 +540,7 @@ priv fn emit_range_fields(fast: FastRange, payload: [u8], rowid: i64, cap: u64, 
 
 /// The projected cells of one local record, charged as `freeze_cells` charges them.
 /// Fast path for `point_cells` when `plan.need <= 8` and the record uses a
-/// 1-byte header with 1-byte non-REAL serial types, avoiding zero-initializing
+/// 1-byte header with 1-byte serial types, avoiding zero-initializing
 /// the 648-byte `LocalFields` struct. Returns `false` with `cells` untouched on
 /// any other record shape or error so `point_cells` runs the general path.
 @overflow(wrap)
@@ -569,7 +569,7 @@ priv fn point_cells_fast(plan: FastPoint, payload: [u8], rowid: i64, mut cells: 
     let fcount = 0u64
     while at < hlen && fcount < plan.need {
         let s = payload[at]
-        if s >= 0x80u8 || s == 7u8 || s == 10u8 || s == 11u8 { return false }
+        if s >= 0x80u8 || s == 10u8 || s == 11u8 { return false }
         let w = fast_serial_len(s)
         if w > plen - boff { return false }
         types |= s.to_u64() << (fcount << 3u64)
@@ -594,6 +594,10 @@ priv fn point_cells_fast(plan: FastPoint, payload: [u8], rowid: i64, mut cells: 
                     if st == 0u8 {
                         charge(mut bytes, 32u64)?
                         cells.push(.Null)
+                    } else if st == 7u8 {
+                        let f = std.f64.from_bits(std.bytes.load_u64_be(payload, off))
+                        charge(mut bytes, 32u64)?
+                        cells.push(if std.f64.is_nan(f) { .Null } else { .Real(f) })
                     } else if st >= 12u8 {
                         let w = (st - 12u8).to_u64() >> 1u64
                         if w > MAX_BUFFERED_RECORD - data { fail Error.ResourceLimit }
