@@ -686,7 +686,9 @@ priv fn fast_leaf_header(page: [u8], body: u64, total: u64, need: u64,
 @inline(always) @overflow(wrap)
 priv fn fast_leaf_matches(page: [u8], body: u64, wide: bool, rowid: i64, types: u64, offs: u64,
                           fp: FastAggPreds) -> Option<bool> {
-    for pi in 0..fp.len.to_u64() {
+    let n = fp.len.to_u64()
+    if n > fp.slot.len() { return .None }
+    for pi in 0..n {
         let sl = fp.slot[pi]
         let op = fp.op[pi]
         let v = rowid
@@ -906,6 +908,97 @@ priv fn fast_agg_leaf_sums(page: [u8], first: u64, content: u64, start: u64, end
     i
 }
 
+/// Single-pass filtered leaf scan for unbounded `COUNT`/`SUM`/`TOTAL`/`AVG`
+/// (`op <= 4`) scans with 1..=4 integer predicates. Hoists `sums`/`counts`
+/// into locals like `fast_agg_leaf_sums` and reverts only on cold bail.
+@inline(never) @overflow(wrap)
+priv fn fast_agg_leaf_sums_filtered(page: [u8], first: u64, content: u64, start: u64, end: u64,
+                                    fp: FastAggPreds, ft: FastAggTerms, mut hc: FastAggHdrCache,
+                                    mut has_last: bool, mut last_id: i64, mut regs: [IntAcc; 8]) -> u64 {
+    let u = page.len()
+    let need = ft.need.to_u64()
+    let n_terms = ft.len.to_u64()
+    if start >= end || u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || first > u || content > u ||
+       end > (u - first) >> 1 || n_terms > FAST_AGG_MAX_TERMS || fp.len.to_u64() > fp.slot.len() { return start }
+    let sums = [0i64; 8]
+    let counts = [0u64; 8]
+    for ti in 0..n_terms {
+        sums[ti] = regs[ti].isum
+        counts[ti] = regs[ti].count
+    }
+    let seen_last = has_last
+    let prev_id = last_id
+    let last = LastHdr {}
+    let ptr = first + (start << 1)
+    let i = start
+    while i < end {
+        let off = std.bytes.load_u16_be(page, ptr).to_u64()
+        if off < content { break }
+        let total = 0u64
+        let raw_id = 0u64
+        let body = 0u64
+        if !fast_short_leaf_cell(page, u, off, mut total, mut raw_id, mut body) { break }
+        let rowid = raw_id.to_i64()
+        if seen_last && rowid <= prev_id { break }
+        let .Some((types, offs)) = fast_leaf_header(page, body, total, need, mut hc, mut last) else { break }
+        let wide = body + total <= u - 8
+        let .Some(matched) = fast_leaf_matches(page, body, wide, rowid, types, offs, fp) else { break }
+        if !matched {
+            seen_last = true
+            prev_id = rowid
+            ptr += 2
+            i += 1
+            continue
+        }
+        let bailed = false
+        let ti = 0u64
+        while ti < n_terms {
+            let op = ft.op[ti]
+            if op == 0 {
+                counts[ti] += 1
+                ti += 1
+                continue
+            }
+            let sl = ft.slot[ti]
+            let v = rowid
+            if sl != RANGE_ROWID {
+                let sh = (sl.to_u64() & 7) << 3
+                let st = ((types >> sh) & 0xff).to_u8()
+                if st == 0 { ti += 1; continue }
+                if st == 7 || st > 9 { bailed = true; break }
+                if op == 1 { counts[ti] += 1; ti += 1; continue }
+                let at = body + ((offs >> sh) & 0xff)
+                v = if wide { fast_page_int8(page, at, st) } else { fast_page_int_short(page, u, at, st) }
+            } else if op == 1 {
+                counts[ti] += 1
+                ti += 1
+                continue
+            }
+            let cur = sums[ti]
+            let nxt = cur + v
+            if ((cur ^ nxt) & (v ^ nxt)) < 0 { bailed = true; break }
+            sums[ti] = nxt
+            counts[ti] += 1
+            ti += 1
+        }
+        if bailed {
+            fast_agg_undo_sums(page, u, body, rowid, types, offs, ft, ti, mut sums, mut counts)
+            break
+        }
+        seen_last = true
+        prev_id = rowid
+        ptr += 2
+        i += 1
+    }
+    for ti in 0..n_terms {
+        regs[ti].isum = sums[ti]
+        regs[ti].count = counts[ti]
+    }
+    has_last = seen_last
+    last_id = prev_id
+    i
+}
+
 /// Decode and fold cells `start..` of one table leaf directly, stopping at the
 /// first row the general loop must handle (keeping `has_last`/`last_id` and
 /// `regs` untouched for it) or at the end of the leaf. Caller keeps `ft.need`
@@ -916,13 +1009,15 @@ priv fn fast_agg_leaf_int(page: [u8], first: u64, content: u64, start: u64, end:
                   mut hc: FastAggHdrCache,
                   mut has_last: bool, mut last_id: i64, mut regs: [IntAcc; 8]) -> u64 {
     let n_terms = ft.len.to_u64()
-    if !bounded && fp.len == 0 && n_terms <= FAST_AGG_MAX_TERMS {
-        if !ung_ready { return start }
+    if !bounded && ung_ready && n_terms <= FAST_AGG_MAX_TERMS {
         let only_sums = for ti in 0..n_terms {
             if ft.op[ti] > 4 { break false }
         } else { true }
         if only_sums {
-            return fast_agg_leaf_sums(page, first, content, start, end, ft, mut hc, mut has_last, mut last_id, mut regs)
+            if fp.len == 0 {
+                return fast_agg_leaf_sums(page, first, content, start, end, ft, mut hc, mut has_last, mut last_id, mut regs)
+            }
+            return fast_agg_leaf_sums_filtered(page, first, content, start, end, fp, ft, mut hc, mut has_last, mut last_id, mut regs)
         }
     }
     fast_agg_leaf_general(page, first, content, start, end, bounded, lo, hi, ung_ready, fp, ft,
