@@ -752,7 +752,7 @@ priv fn guard_read_prefix(fd: std.os.Fd, maps: [ShmMap], mut bytes: std.bytes.By
         // No caller reads `bytes` after an error, so a Busy return need not restore it.
         if bytes.len() != GUARD_SHM_PREFIX { bytes.resize(GUARD_SHM_PREFIX, 0) }
         let out = bytes.slice_mut(0, GUARD_SHM_PREFIX)
-        if shm_map_copy_out(maps[0], 0, mut out) != GUARD_SHM_PREFIX { fail .Busy }
+        if shm_copy_prefix(maps[0], mut out) != GUARD_SHM_PREFIX { fail .Busy }
         if !out[0..48].eq(out[48..96]) { fail .Busy }
     } else {
         bytes.clear()

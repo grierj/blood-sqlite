@@ -441,14 +441,20 @@ pub fn ShmMap.load_u32_le(m: ShmMap, at: u64) -> u32 {
     }
 }
 
-/// Copies `dst.len()` bytes at `at` from `m` into `dst` via the owner-side
-/// `copy_out` (ascending acquire loads, no pin), returning `dst.len()` or `0`
-/// when outside the map.
+/// Sample the WAL index in publication order using aligned acquire loads.
+/// Blood 0.0.22 only exposes bulk copies on the read-only owner.
 @inline
-priv fn shm_map_copy_out(m: ShmMap, at: u64, mut dst: [u8]) -> u64 {
+priv fn shm_copy_prefix(m: ShmMap, mut dst: [u8]) -> u64 requires dst.len == GUARD_SHM_PREFIX {
     match m {
-        .ReadOnly { map, .. } => map.copy_out(at, mut dst),
-        .ReadWrite { map, .. } => map.copy_out(at, mut dst),
+        .ReadOnly { map, .. } => map.copy_out(0, mut dst),
+        .ReadWrite { map, .. } => {
+            if map.len() < GUARD_SHM_PREFIX { return 0 }
+            for word in 0..(GUARD_SHM_PREFIX / 4) {
+                let at = word * 4
+                std.bytes.store_u32_le_slice(mut dst, at, map.load_u32_le(at))
+            }
+            GUARD_SHM_PREFIX
+        }
     }
 }
 
