@@ -3355,3 +3355,71 @@ test "fts5: limited exact and prefix scans skip continuation pages after live hi
         }
     }
 }
+
+priv const FTS_RANK_ROWS: str = "VALUES(-5,'a','x'),(2,'x','b'),(4,'x','c'),(7,'d','x'),(9,'x','x'),(12,'x','f')"
+
+test "fts5: ranked limits keep signed rowid ties and materialize the winning content" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        for (t, opts) in [("d", ""), ("cl", ",content=''"), ("cd", ",content='',contentless_delete=1")] {
+            fts_t_exec(mut db, "CREATE VIRTUAL TABLE $t USING fts5(title,body$opts); INSERT INTO $t(rowid,title,body) $FTS_RANK_ROWS")?
+            let base = "SELECT rowid,title,body,rank,bm25($t) FROM $t WHERE $t MATCH 'x'"
+            assert_fts5_ids(mut db, "$base ORDER BY rank LIMIT 0", [], [])?
+            assert_fts5_ids(mut db, "$base ORDER BY rank LIMIT 20", [], [9,-5,2,4,7,12])?
+            assert_fts5_ids(mut db, "$base ORDER BY rank LIMIT 2 OFFSET 1", [], [-5,2])?
+            assert_fts5_ids(mut db, "$base ORDER BY rank DESC LIMIT 2 OFFSET 1", [], [2,4])?
+            assert_fts5_ids(mut db, "$base ORDER BY 5,1 DESC LIMIT 2 OFFSET 1", [], [12,7])?
+            assert_fts5_ids(mut db, "$base ORDER BY rank LIMIT 3 OFFSET 8", [], [])?
+            assert_fts5_ids(mut db, "$base ORDER BY bm25($t,2,1) LIMIT 2 OFFSET 1", [], [2,4])?
+            assert_fts5_ids(mut db, "$base ORDER BY bm25($t,2,1) DESC LIMIT 2 OFFSET 1", [], [7,2])?
+            assert_fts5_ids(mut db, "$base ORDER BY bm25($t,2,1),rowid DESC LIMIT 2 OFFSET 1", [], [12,4])?
+            let sql = "$base ORDER BY rank LIMIT 2 OFFSET 1"
+            assert fts_t_str_at(mut db, sql, 0, 1)? == if t == "d" { "a" } else { "<NULL>" }
+            assert fts_t_str_at(mut db, sql, 1, 2)? == if t == "d" { "b" } else { "<NULL>" }
+        }
+        let full = db.query("SELECT rank,bm25(d) FROM d LIMIT 1")?
+        assert full.cell(0, 0) is .Some(.Null)
+        assert full.cell(0, 1) is .Some(.Real(f)) && f == 0.0
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM d WHERE d MATCH 'x' AND bm25(d)=rank")? == 6
+        let match_sql = "SELECT rowid FROM d WHERE d MATCH 'x'"
+        assert_fts5_ids(mut db, "$match_sql ORDER BY bm25(d,?1,?2) LIMIT 2", [.Real(1.0),.Int(2)], [9,-5])?
+        assert_fts5_ids(mut db, "$match_sql ORDER BY bm25(d,1+?1,1) LIMIT 2", [.Int(1)], [9,2])?
+        assert_fts5_ids(mut db, "$match_sql ORDER BY bm25(d,1e999,1) NULLS LAST LIMIT 3", [], [-5,7,2])?
+        assert_fts5_ids(mut db, "$match_sql ORDER BY bm25(d,1e999,1) DESC NULLS FIRST LIMIT 2", [], [2,4])?
+        assert_fts5_ids(mut db, "$match_sql AND body='f' ORDER BY rank LIMIT 1", [], [12])?
+        assert_fts5_ids(mut db, "$match_sql AND rowid<9 ORDER BY rank,rowid DESC LIMIT 1", [], [7])?
+        assert_fts5_ids(mut db, "$match_sql ORDER BY rank,body DESC LIMIT 1 OFFSET 1", [], [-5])?
+        assert_fts5_ids(mut db, "SELECT rowid,title AS rank FROM d WHERE d MATCH 'x' ORDER BY rank LIMIT 1", [], [-5])?
+        assert_fts5_ids(mut db, "$match_sql ORDER BY rank LIMIT 4096 OFFSET 2", [], [2,4,7,12])?
+        // A row-dependent weight past the inline array uses the spill buffer.
+        fts_t_exec(mut db, "CREATE VIRTUAL TABLE wide USING fts5(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q); INSERT INTO wide(a,q) VALUES('x',''),('','x')")?
+        assert_fts5_ids(mut db, "SELECT rowid FROM wide WHERE wide MATCH 'x' ORDER BY bm25(wide,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,rowid+1) LIMIT 1", [], [2])?
+    }
+}
+
+test "fts5: limited scores, multiple weight sets and NULL ordering agree with stock" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !fts_t_has_stock_fts5() { return }
+        let tmp = std.r#test.TempDir.with_prefix("fts5-top")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/top.db"
+        let _ = b8_stock(path, "CREATE VIRTUAL TABLE d USING fts5(title,body); INSERT INTO d(rowid,title,body) $FTS_RANK_ROWS")?
+        for order in ["rank", "bm25(d) DESC", "bm25(d,2,1),rowid DESC", "w DESC,rowid", "bm25(d,1e999,1) NULLS LAST",
+                      "bm25(d,1e999,1) DESC NULLS FIRST", "bm25(d,-2,1)", "bm25(d,rowid,1)"] {
+            let sql = "SELECT rowid,title,body,bm25(d,2,1) AS w,printf('%.14g',bm25(d,1,2)) FROM d WHERE d MATCH 'x' ORDER BY $order LIMIT 3 OFFSET 1"
+            let want = b8_stock(path, sql)?
+            let got = b8_run(dir, path, sql)?
+            std.test.assert_msg(got == want, "ORDER BY $order: $got vs stock $want")
+        }
+        // Row 12 loses the heap comparison. Its docsize must still be
+        // validated, including a malformed record on overflow pages.
+        for damage in ["UPDATE d_docsize SET sz=zeroblob(8200) WHERE id=12", "DELETE FROM d_docsize WHERE id=12"] {
+            let _ = fts5_stock_raw(path, damage)?
+            let db = Database.open(path)?
+            defer Database.close(move db)
+            assert_fts5_error(mut db, "SELECT title FROM d WHERE d MATCH 'x' ORDER BY rank LIMIT 1", .Corrupt)
+        }
+    }
+}

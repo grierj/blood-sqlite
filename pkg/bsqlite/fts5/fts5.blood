@@ -85,6 +85,9 @@ priv struct FtsSourcePlan {
     need_cols: Vec<bool>,
     need_rank: bool = false,
     bm25: bool = false,
+    /// Shared by all weighted calls when their arguments are identical literals.
+    fixed_weights: Vec<f64> = [],
+    top: Option<FtsTopK> = .None,
     rowid_preds: Vec<FtsRowidPred> = [],
     /// Pushed single-source `(offset, limit, desc)` slice in `rowid` order;
     /// when set, `q.offset` is cleared to `0` so skipped rows are not projected.
@@ -933,11 +936,30 @@ priv fn fts_get_blob(mut p: Pager, spec: TreeSpec, rowid: i64, mut d: Decode) ->
     if place_rowid(mut p, spec, c, pos)? != rowid { return .None }
     let data = payload_at(mut p, spec, c, pos)?
     load_payload(mut p, .Current, data, mut d.bytes)?
-    rec_fill(d.bytes.view_of(), 2, mut d.left)?
-    let v = rec_val(d.bytes.view_of(), d.left, 1)?
-    let buf = Buf { row: d.bytes.view_of(), lits: b"", agg: b"" }
+    .Some(own_bytes(fts_shadow_blob(d.bytes.view_of(), mut d.left)?))
+}
+
+/// The pager memo reuses the last leaf for ascending rowids. Consume the
+/// local record before the next seek, copying only overflowing records.
+priv fn fts_shadow_record(mut p: Pager, root: u32, id: i64, mut bytes: std.bytes.Bytes) -> [u8] needs { std.sys.Fs } fails { Error } {
+    let data = match seek_local_rowid(mut p, root, id)? {
+        .Missing => fail Error.Corrupt,
+        .Local(payload) => return payload,
+        .Overflow(hit) => {
+            let (_, data) = node_payload(page_view(p, hit.ticket)?, hit.ticket.tag.page, p.pool.geometry,
+                                         .Table, hit.cell.payload_off, hit.cell.total)?
+            data
+        }
+    }
+    load_payload(mut p, .Current, data, mut bytes)?
+    bytes.view_of()
+}
+
+priv fn fts_shadow_blob(payload: [u8], mut rec: Rec) -> [u8] from { payload } fails { Error } {
+    rec_fill(payload, 2, mut rec)?
+    let v = rec_val(payload, rec, 1)?
     match v {
-        .Blob | .LitBlob | .Text | .LitText => .Some(own_bytes(val_bytes(v, buf))),
+        .Blob | .LitBlob | .Text | .LitText => val_bytes(v, Buf { row: payload, lits: b"", agg: b"" }),
         _ => fail Error.Corrupt,
     }
 }

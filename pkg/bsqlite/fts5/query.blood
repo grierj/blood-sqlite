@@ -111,57 +111,13 @@ priv fn fts_prepare_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope,
                 !q.distinct && q.group_by.len() == 0 && q.group_ord.len() == 0 &&
                 q.having is .None && q.bad_limit is .None && !q.bad_limit_zero &&
                 q.skip_proj == 0 && (q.limit is .Some || q.offset > 0) {
-                let slice_desc: Option<bool> = if q.order.len() == 0 {
-                    .Some(false)
-                } else {
-                    let ok = q.order[0]
-                    if ok.expr.raw.to_u64() < q.exprs.len() && q.exprs[ok.expr.raw].collate is .None {
-                        let onode = q.exprs[ok.expr.raw]
-                        let ord_expr: Option<ExprId> = if ok.is_ord {
-                            let found: Option<ExprId> = .None
-                            if ok.ord >= 1i64 {
-                                let want = ok.ord.to_u64()
-                                let pos: u64 = 1
-                                for c in q.cols {
-                                    if c.is_star {
-                                        if c.expr.raw.to_u64() >= q.exprs.len() { break }
-                                        if q.exprs[c.expr.raw].qualifier is .Some(qs) &&
-                                            !qualifier_matches(src, span_str(q.lits.view_of(), qs)) { break }
-                                        let w = ft.cols.len()
-                                        if want < pos + w { break }
-                                        pos += w
-                                    } else if pos == want {
-                                        found = .Some(c.expr)
-                                        break
-                                    } else {
-                                        pos += 1
-                                    }
-                                }
-                            }
-                            found
-                        } else if onode.kind is .Name(span) && onode.qualifier is .None &&
-                            (onode.hint & EXPR_HINT_SCALAR_SUB) == 0 && find_sub_by_target(q, ok.expr) is .None {
-                            match find_select_alias(q.cols.view_of(), span_str(q.lits.view_of(), span)) {
-                                .Some(target) => .Some(target),
-                                .None => .Some(ok.expr),
-                            }
-                        } else {
-                            .Some(ok.expr)
-                        }
-                        if ord_expr is .Some(target) && target.raw.to_u64() < q.exprs.len() &&
-                            q.exprs[target.raw].collate is .None &&
-                            fts_is_rowid_ref(q, src_i, ft, target) {
-                            .Some(ok.desc)
-                        } else {
-                            .None
-                        }
-                    } else {
-                        .None
-                    }
-                }
-                if slice_desc is .Some(desc) {
+                let first: Option<ExprId> = if q.order.is_empty() { .None } else { fts_order_target(q, ft, q.order[0]) }
+                if q.order.is_empty() || (first is .Some(e) && fts_is_rowid_ref(q, src_i, ft, e)) {
+                    let desc = !q.order.is_empty() && q.order[0].desc
                     plans[pi].rowid_slice = .Some((q.offset, q.limit, desc))
                     q.offset = 0
+                } else if first is .Some(e) && !(ft.content is .External) && q.subqueries.is_empty() {
+                    plans[pi].top = fts_score_order(q, ft, e)
                 }
             }
         }
@@ -173,6 +129,40 @@ priv fn fts_prepare_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope,
         plans[0].query_retained = plan_retained
     }
     plans
+}
+
+/// Resolve a single-source ORDER BY before binding, including SELECT aliases
+/// and ordinals after expansion of the declared (visible) FTS columns.
+priv fn fts_order_target(q: Query, ft: FtsTable, key: OrderKey) -> Option<ExprId> {
+    if key.expr.raw.to_u64() >= q.exprs.len() { return .None }
+    let node = q.exprs[key.expr.raw]
+    if node.collate is .Some { return .None }
+    let target = key.expr
+    if key.is_ord {
+        if key.ord < 1 { return .None }
+        let want = key.ord.to_u64()
+        let pos = 1u64
+        for col in q.cols {
+            if col.is_star {
+                if col.expr.raw.to_u64() >= q.exprs.len() { return .None }
+                if q.exprs[col.expr.raw].qualifier is .Some(qs) {
+                    if !qualifier_matches(q.sources[0], span_str(q.lits.view_of(), qs)) { return .None }
+                }
+                pos += ft.cols.len()
+                if want < pos { return .None }
+            } else if pos == want {
+                target = col.expr
+                break
+            } else {
+                pos += 1
+            }
+        }
+    } else if node.kind is .Name(span) && node.qualifier is .None &&
+        (node.hint & EXPR_HINT_SCALAR_SUB) == 0 && find_sub_by_target(q, key.expr) is .None {
+        target = find_select_alias(q.cols.view_of(), span_str(q.lits.view_of(), span)) ?? key.expr
+    }
+    if target.raw.to_u64() >= q.exprs.len() || q.exprs[target.raw].collate is .Some { return .None }
+    .Some(target)
 }
 
 /// Before `bind_query`, reject unlowered `MATCH` whose LHS targets an FTS5 table
@@ -732,7 +722,7 @@ priv fn fts_source_relation(mut p: Pager, s: Schema, env: Scope, fi: u64, src_id
     let bm25 = plan_idx is .Some(pi) && env.fts_plans[pi].bm25
     if bm25 { fts_hidden(mut rel, FTS_STATS) }
     if ranking.docs.len() > 0 && plan_idx is .Some(pi) {
-        fts_add_scores(mut p, s, ft, env.fts_plans[pi], ranking, mut rel)?
+        fts_add_scores(mut p, ft, env.fts_plans[pi], ranking, mut rel)?
     } else {
         let extra: u64 = if bm25 { 64 } else { 32 }
         charge(mut rel.retained, extra * rel.rows.len())?
@@ -877,20 +867,16 @@ priv fn fts_base_rows(mut p: Pager, s: Schema, env: Scope, ft: FtsTable, plan_id
         let sh = fts_open_shadows_read(p, s, ft)?
         let .Some(cs) = sh.content else { fail Error.Corrupt }
         let d = decode_new()
-        let decoded: Vec<OwnedVal> = []
-        let path: Vec<Step> = []
         for rid in ids {
+            let payload = fts_shadow_record(mut p, cs.root.raw, rid, mut d.bytes)?
+            rec_fill(payload, ncols + 2, mut d.left)?
+            if d.left.types.len() < ncols + 1 { fail Error.Corrupt }
+            // Own only the requested fields, directly in the output row.
+            let buf = Buf { row: payload, lits: b"", agg: b"" }
             let vals: Vec<OwnedVal> = Vec.with_capacity(width)
             vals.push(.Int(rid))
-            if tr_rowid_path(mut p, cs, rid, mut path)? is .Some(data) {
-                fts_decode_content_payload(mut p, data, ncols, mut d, mut decoded)?
-                let ci: u64 = 0
-                while ci < ncols {
-                    vals.push(if fp.need_cols[ci] { decoded[ci + 1].clone() } else { .Null })
-                    ci += 1
-                }
-            } else {
-                fail Error.Corrupt
+            for ci in 0..ncols {
+                vals.push(if fp.need_cols[ci] { owned_of(rec_val(payload, d.left, ci + 1)?, buf) } else { .Null })
             }
             fts_push_rel_row(mut rel, move vals)?
         }

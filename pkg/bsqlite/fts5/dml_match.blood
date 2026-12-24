@@ -670,11 +670,20 @@ priv fn fts_eval_constraints(
             ranking.instances.truncate(before)
             continue
         }
-        charge(mut retained, 8)?
-        ids.push(id)
+        if fp.top is .None {
+            charge(mut retained, 8)?
+            ids.push(id)
+        }
         if score {
             charge(mut retained, 16 + 8 * (ranking.instances.len() - before))?
             ranking.docs.push((id, ranking.instances.len()))
+        }
+    }
+    if !ranking.docs.is_empty() {
+        charge(mut retained, 8 * ranking.df.len())?
+        fts_rank_stats(mut p, sh, ft, mut ranking, mut d)?
+        if fp.top is .Some(top) {
+            return fts_select_top(mut p, top, ft.cols.len(), mut ranking, mut d, mut retained)?
         }
     }
     if fp.rowid_slice is .Some((off, lim, true)) {

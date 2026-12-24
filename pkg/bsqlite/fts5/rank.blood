@@ -6,10 +6,14 @@ priv struct FtsRanking {
     df: Vec<u64> = [],
     docs: Vec<(i64, u64)> = [],
     instances: Vec<(u32, u32)> = [],
+    idfs: Vec<f64> = [],
+    avg_len: f64 = 0.0,
+    docsize: u32 = 0,
+    winners: Vec<FtsHit> = [],
 }
 
 /// A SQL identifier cannot contain NUL. Only the lowered first argument of
-/// bm25() can read the packed statistics from this source.
+/// weighted bm25() can read the fixed score or packed statistics.
 priv const FTS_STATS: str = "\0fts5"
 
 priv fn fts_bind_scores(mut q: Query, s: Schema, sources: [(u64, u64)], mut plans: Vec<FtsSourcePlan>) fails { Error } {
@@ -36,10 +40,22 @@ priv fn fts_bind_scores(mut q: Query, s: Schema, sources: [(u64, u64)], mut plan
             chosen = .Some(pi)
         }
         let .Some(pi) = chosen else { fail Error.Unsupported }
-        plans[pi].bm25 = true
+        // Keep the function node for its SQL label and the no-MATCH NULL
+        // conversion. Its only input for an unweighted call is hidden rank.
+        if c.count == 1 {
+            plans[pi].need_rank = true
+        } else {
+            let weights = fts_literal_weights(q, c) ?? []
+            if !plans[pi].bm25 {
+                plans[pi].fixed_weights = move weights
+            } else if plans[pi].fixed_weights != weights {
+                plans[pi].fixed_weights.clear()
+            }
+            plans[pi].bm25 = true
+        }
         let src = q.sources[sources[pi].0]
         let label = match src.alias { .Some(a) => a.clone(), .None => src.name.clone() }
-        let name = intern(mut q, FTS_STATS)
+        let name = intern(mut q, if c.count == 1 { "rank" } else { FTS_STATS })
         let qual = intern(mut q, label)
         q.exprs[arg.raw].kind = .Name(name)
         q.exprs[arg.raw].qualifier = .Some(qual)
@@ -55,17 +71,16 @@ priv fn fts_hidden(mut rel: Relation, name: str) {
     rel.in_coll.push(.Binary)
 }
 
-priv fn fts_doc_length(mut p: Pager, sh: FtsShadows, id: i64, ncols: u64, mut d: Decode) -> f64 needs { std.sys.Fs } fails { Error } {
-    let .Some(bytes) = fts_get_blob(mut p, sh.docsize, id, mut d)? else { fail Error.Corrupt }
+priv fn fts_sum_lengths(bytes: [u8], ncols: u64) -> f64 fails { Error } {
     let at: u64 = 0
     let total: u64 = 0
     for _ in 0..ncols {
-        let (n, next) = varint(bytes.view_of(), at)?
+        let (n, next) = varint(bytes, at)?
         if n > std.u64.MAX - total { fail Error.Corrupt }
         total += n
         at = next
     }
-    if at != bytes.len() { fail Error.Corrupt }
+    if at != bytes.len { fail Error.Corrupt }
     total.to_f64()
 }
 
@@ -73,10 +88,9 @@ priv fn fts_term_score(idf: f64, freq: f64, norm: f64) -> f64 {
     idf * ((freq * 2.2) / (freq + norm))
 }
 
-priv fn fts_add_scores(mut p: Pager, s: Schema, ft: FtsTable, fp: FtsSourcePlan, ranking: FtsRanking,
-                       mut rel: Relation) needs { std.sys.Fs } fails { Error } {
-    let sh = fts_open_shadows_read(p, s, ft)?
-    let d = decode_new()
+priv fn fts_rank_stats(mut p: Pager, sh: FtsShadows, ft: FtsTable, mut ranking: FtsRanking,
+                       mut d: Decode) needs { std.sys.Fs } fails { Error } {
+    ranking.docsize = sh.docsize.root.raw
     let avg = fts_read_avg(mut p, sh, ft.cols.len(), mut d)?
     if avg.n_row == 0 { fail Error.Corrupt }
     let total: u64 = 0
@@ -84,42 +98,94 @@ priv fn fts_add_scores(mut p: Pager, s: Schema, ft: FtsTable, fp: FtsSourcePlan,
         if n > std.u64.MAX - total { fail Error.Corrupt }
         total += n
     }
-    let avg_len = total.to_f64() / avg.n_row.to_f64()
-    let idfs: Vec<f64> = []
+    ranking.avg_len = total.to_f64() / avg.n_row.to_f64()
+    ranking.idfs.reserve(ranking.df.len())
     for n in ranking.df {
         if n > avg.n_row { fail Error.Corrupt }
         let idf = std.f64.ln(((avg.n_row - n).to_f64() + 0.5) / (n.to_f64() + 0.5))
-        idfs.push(if idf <= 0.0 { 0.000001 } else { idf })
+        ranking.idfs.push(if idf <= 0.0 { 0.000001 } else { idf })
     }
-    let doc: u64 = 0
-    for row in mut rel.rows {
-        let .Int(id) = row.vals[0] else { fail Error.Corrupt }
-        while doc < ranking.docs.len() && ranking.docs[doc].0 < id { doc += 1 }
-        if doc >= ranking.docs.len() || ranking.docs[doc].0 != id { fail Error.Corrupt }
-        let len = fts_doc_length(mut p, sh, id, ft.cols.len(), mut d)?
-        let norm = 1.2 * (0.25 + 0.75 * len / avg_len)
-        let packed = std.bytes.Bytes.new()
-        if fp.bm25 { packed.push_u64_le(std.f64.to_bits(norm)) }
-        let at = if doc == 0 { 0u64 } else { ranking.docs[doc - 1].1 }
-        let end = ranking.docs[doc].1
-        let score = 0.0
-        while at < end {
-            let phrase = ranking.instances[at].0
-            let start = at
-            while at < end && ranking.instances[at].0 == phrase { at += 1 }
-            let idf = idfs[phrase]
-            if fp.need_rank { score += fts_term_score(idf, (at - start).to_f64(), norm) }
-            if fp.bm25 {
-                packed.push_u64_le(std.f64.to_bits(idf))
-                put_varint(mut packed, at - start)
-                for i in start..at { put_varint(mut packed, ranking.instances[i].1.to_u64()) }
+}
+
+priv fn fts_norm(mut p: Pager, ranking: FtsRanking, doc: u64, ncols: u64, mut d: Decode) -> f64 needs { std.sys.Fs } fails { Error } {
+    let payload = fts_shadow_record(mut p, ranking.docsize, ranking.docs[doc].0, mut d.bytes)?
+    let len = fts_sum_lengths(fts_shadow_blob(payload, mut d.left)?, ncols)?
+    1.2 * (0.25 + 0.75 * len / ranking.avg_len)
+}
+
+priv fn fts_score(ranking: FtsRanking, doc: u64, norm: f64, weights: [f64]) -> f64 {
+    let at = if doc == 0 { 0u64 } else { ranking.docs[doc - 1].1 }
+    let end = ranking.docs[doc].1
+    let score = 0.0
+    while at < end {
+        let phrase = ranking.instances[at].0
+        let start = at
+        while at < end && ranking.instances[at].0 == phrase { at += 1 }
+        let freq = (at - start).to_f64()
+        if weights.len > 0 {
+            freq = 0.0
+            for i in start..at {
+                let col = ranking.instances[i].1.to_u64()
+                freq += if col < weights.len { weights[col] } else { 1.0 }
             }
         }
-        let extra = if fp.bm25 { 64 + packed.len() } else { 32u64 }
+        score += fts_term_score(ranking.idfs[phrase], freq, norm)
+    }
+    -score
+}
+
+priv fn fts_pack_stats(ranking: FtsRanking, doc: u64, norm: f64) -> Vec<u8> {
+    let packed = std.bytes.Bytes.new()
+    packed.push_u64_le(std.f64.to_bits(norm))
+    let at = if doc == 0 { 0u64 } else { ranking.docs[doc - 1].1 }
+    let end = ranking.docs[doc].1
+    while at < end {
+        let phrase = ranking.instances[at].0
+        let start = at
+        while at < end && ranking.instances[at].0 == phrase { at += 1 }
+        packed.push_u64_le(std.f64.to_bits(ranking.idfs[phrase]))
+        put_varint(mut packed, at - start)
+        for i in start..at { put_varint(mut packed, ranking.instances[i].1.to_u64()) }
+    }
+    packed.into_vec()
+}
+
+priv fn fts_add_scores(mut p: Pager, ft: FtsTable, fp: FtsSourcePlan, ranking: FtsRanking,
+                       mut rel: Relation) needs { std.sys.Fs } fails { Error } {
+    let d = decode_new()
+    let doc = 0u64
+    let top_weighted = fp.top is .Some(top) && !top.weights.is_empty()
+    for i in 0..rel.rows.len() {
+        let .Int(id) = rel.rows[i].vals[0] else { fail Error.Corrupt }
+        let hit = if !ranking.winners.is_empty() {
+            ranking.winners[i]
+        } else {
+            while doc < ranking.docs.len() && ranking.docs[doc].0 < id { doc += 1 }
+            if doc >= ranking.docs.len() { fail Error.Corrupt }
+            FtsHit { doc, norm: fts_norm(mut p, ranking, doc, ft.cols.len(), mut d)?, score: 0.0 }
+        }
+        if ranking.docs[hit.doc].0 != id { fail Error.Corrupt }
+        let rank = if !fp.need_rank { 0.0 }
+            else if !ranking.winners.is_empty() && !top_weighted { hit.score }
+            else { fts_score(ranking, hit.doc, hit.norm, []) }
+        rel.rows[i].vals.push(.Real(rank))
+        let extra = 32u64
+        if fp.bm25 {
+            extra += 32
+            if !fp.fixed_weights.is_empty() {
+                let score = if !ranking.winners.is_empty() && top_weighted { hit.score }
+                    else { fts_score(ranking, hit.doc, hit.norm, fp.fixed_weights.view_of()) }
+                // Row conversion maps NaN to NULL, which denotes no MATCH
+                // here. Preserve the bits until bm25 can return SQL NULL.
+                rel.rows[i].vals.push(.Int(score.to_bits().to_i64()))
+            } else {
+                let packed = fts_pack_stats(ranking, hit.doc, hit.norm)
+                extra += packed.len()
+                rel.rows[i].vals.push(.Blob(move packed))
+            }
+        }
         charge(mut rel.retained, extra)?
-        row.bytes += extra
-        row.vals.push(.Real(-score))
-        if fp.bm25 { row.vals.push(.Blob(packed.into_vec())) }
+        rel.rows[i].bytes += extra
     }
 }
 
@@ -127,10 +193,14 @@ priv fn fts_add_scores(mut p: Pager, s: Schema, ft: FtsTable, fp: FtsSourcePlan,
 /// the same conversion rules as other numeric function arguments.
 priv fn fts_bm25(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
     let stats = eval_expr(q, row, args[0], mut tmp)?
-    let weights: Vec<f64> = []
+    if stats is .Real(score) { return math_result(score) }
+    if stats is .Int(bits) { return math_result(std.f64.from_bits(bits.to_u64())) }
+    let local: [f64; 16] = [0.0; 16]
+    let spill: Vec<f64> = []
     for i in 1..args.len {
         let v = eval_expr(q, row, args[i], mut tmp)?
-        weights.push(printf_real(v, row.buf(q, tmp)))
+        let weight = printf_real(v, row.buf(q, tmp))
+        if i <= 16 { local[i - 1] = weight } else { spill.push(weight) }
     }
     if stats is .Null { return .Real(0.0) }
     let b = val_bytes(stats, row.buf(q, tmp))
@@ -147,9 +217,121 @@ priv fn fts_bm25(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Byte
         for _ in 0..count {
             let (col, after) = varint(b, at)?
             at = after
-            freq += if col < weights.len() { weights[col] } else { 1.0 }
+            freq += if col >= args.len - 1 { 1.0 } else if col < 16 { local[col] } else { spill[col - 16] }
         }
         score += fts_term_score(idf, freq, norm)
     }
     math_result(-score)
+}
+
+/// Only immutable numeric inputs may bypass SQL evaluation. A parameter
+/// already bound to a numeric literal is safe for this execution as well.
+priv fn fts_literal_weights(q: Query, c: Call) -> Option<Vec<f64>> {
+    let weights: Vec<f64> = []
+    for i in 1..c.count.to_u64() {
+        let e = q.args[c.first.to_u64() + i]
+        if !(q.exprs[e.raw].kind is .Lit(.Int | .Real) | .Neg) { return .None }
+        let weight = match fts_extract_rowid_key(q, e) {
+            .Some(.Int(n)) => n.to_f64(),
+            .Some(.Real(f)) => f,
+            _ => return .None,
+        }
+        weights.push(weight)
+    }
+    .Some(move weights)
+}
+
+priv struct FtsTopK {
+    cap: u64,
+    desc: bool,
+    nulls: NullPlacement,
+    rowid_desc: bool,
+    weights: Vec<f64>,
+}
+
+priv fn fts_score_order(q: Query, ft: FtsTable, e: ExprId) -> Option<FtsTopK> {
+    let .Some(limit) = q.limit else { return .None }
+    if limit > FAST_TOPK_MAX || q.offset > FAST_TOPK_MAX - limit || q.order.len() > 2 { return .None }
+    if q.order.len() == 2 {
+        let tie = fts_order_target(q, ft, q.order[1])?
+        if !fts_is_rowid_ref(q, 0, ft, tie) { return .None }
+    }
+    let node = q.exprs[e.raw]
+    let weights: Vec<f64> = match node.kind {
+        .Name(span) => {
+            if !name_eq(span_str(q.lits.view_of(), span), "rank") || is_trigger_qual(q, node.qualifier, node.in_main) { return .None }
+            if node.qualifier is .Some(qs) && !qualifier_matches(q.sources[0], span_str(q.lits.view_of(), qs)) { return .None }
+            []
+        }
+        .Call(c) => {
+            if !(c.func is .Core(.FtsBm25)) { return .None }
+            fts_literal_weights(q, c)?
+        }
+        _ => return .None,
+    }
+    .Some(FtsTopK {
+        cap: if limit == 0 { 0 } else { limit + q.offset },
+        desc: q.order[0].desc, nulls: q.order[0].nulls,
+        rowid_desc: q.order.len() == 2 && q.order[1].desc, weights: move weights,
+    })
+}
+
+/// Document indices increase strictly with signed rowid, including for ties.
+@derive(Copy)
+priv struct FtsHit { doc: u64, norm: f64, score: f64 }
+
+priv fn FtsTopK.before(top: FtsTopK, a: FtsHit, b: FtsHit) -> bool {
+    let an = std.f64.is_nan(a.score)
+    let bn = std.f64.is_nan(b.score)
+    if an != bn { return an == (null_rank_of(top.nulls, top.desc) == 0) }
+    if !an && a.score != b.score { return (a.score > b.score) == top.desc }
+    if top.rowid_desc { a.doc > b.doc } else { a.doc < b.doc }
+}
+
+/// The root is the worst retained row. A rejected match needs no SQL row,
+/// content read, or packed statistics.
+priv fn FtsTopK.offer(top: FtsTopK, mut heap: Vec<FtsHit>, hit: FtsHit) {
+    let n = heap.len()
+    let at = 0u64
+    if n < top.cap {
+        heap.push(hit)
+        at = n
+        while at > 0 {
+            let parent = (at - 1) / 2
+            if !top.before(heap[parent], hit) { break }
+            heap[at] = heap[parent]
+            at = parent
+        }
+    } else {
+        if !top.before(hit, heap[0]) { return }
+        while at * 2 + 1 < n {
+            let child = at * 2 + 1
+            if child + 1 < n && top.before(heap[child], heap[child + 1]) { child += 1 }
+            if !top.before(hit, heap[child]) { break }
+            heap[at] = heap[child]
+            at = child
+        }
+    }
+    heap[at] = hit
+}
+
+priv fn fts_select_top(mut p: Pager, top: FtsTopK, ncols: u64, mut ranking: FtsRanking,
+                       mut d: Decode, mut retained: u64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let cap = std.num.min(top.cap, ranking.docs.len())
+    if cap == 0 { return [] }
+    charge(mut retained, cap * (8 + std.mem.size_of<FtsHit>()))?
+    let heap: Vec<FtsHit> = Vec.with_capacity(cap)
+    for doc in 0..ranking.docs.len() {
+        let norm = fts_norm(mut p, ranking, doc, ncols, mut d)?
+        let score = fts_score(ranking, doc, norm, top.weights.view_of())
+        top.offer(mut heap, FtsHit { doc, norm, score })
+    }
+    // Preserve scan order for the normal SQL sorter, including its stable
+    // tie break. It still owns OFFSET, LIMIT and the final projection.
+    let slots = heap.slice_mut(0, cap)
+    slots.sort_unstable_by(|a: FtsHit, b: FtsHit| a.doc.cmp(b.doc))
+    let ids: Vec<i64> = Vec.with_capacity(cap)
+    for hit in heap { ids.push(ranking.docs[hit.doc].0) }
+    ranking.winners = move heap
+    ids
 }
