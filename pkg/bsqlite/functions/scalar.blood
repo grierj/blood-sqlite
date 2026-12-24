@@ -746,6 +746,8 @@ priv fn eval_substr(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.B
     let blob: bool = class_rank(x) == 3
     let rendered: std.bytes.Bytes = std.bytes.Bytes.new()
     let data: [u8] = if blob { val_bytes(x, buf) } else { until_nul(arg_text(x, buf, mut rendered)) }
+    // SQLite returns NULL for an empty BLOB input, but X'' for an empty slice.
+    if blob && data.len == 0 { return .Null }
     let first_non_ascii: u64 = if blob { data.len } else { std.bytes.find_non_ascii(data, 0u64, data.len) }
     let byte_indexed: bool = first_non_ascii == data.len
     let n: i64 = if byte_indexed { data.len.to_i64() } else { (first_non_ascii + utf8_count(data[first_non_ascii..data.len])).to_i64() }

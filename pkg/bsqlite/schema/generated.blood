@@ -39,10 +39,9 @@ priv fn schema_text_arg_ok(q: Query, arg: ExprId, timestring: bool) -> bool {
     let .Lit(v) = q.exprs[arg.raw].kind else { return true }
     if v is .Null || is_num(v) { return true }
     let buf: Buf = Buf { row: b"", lits: q.lits.view_of(), agg: b"" }
-    let s: str = std.text.from_utf8_slice(until_nul(val_bytes(v, buf))) ?? ""
-    let t: str = s.trim()
-    if timestring { return !name_eq(t, "now") }
-    !(name_eq(t, "localtime") || name_eq(t, "utc") || name_eq(t, "subsec"))
+    if timestring { return !dt_is_now_val(v, buf) }
+    let modifier = until_nul(val_bytes(v, buf))
+    !(dt_eq_ci(modifier, "localtime") || dt_eq_ci(modifier, "utc"))
 }
 
 priv fn schema_call_allowed(q: Query, c: Call) -> bool {
@@ -87,10 +86,10 @@ priv fn is_plain_schema_query(q: Query) -> bool {
 
 /// Bind one scalar schema expression (generated column or partial index
 /// predicate), rejecting subqueries, aggregates, non-deterministic functions
-/// (including date/time calls with literal `'now'`, `'localtime'`, `'utc'` or
-/// `'subsec'` arguments; non-literal date/time arguments are not statically
-/// rejected), LIMIT/OFFSET and set-operation tails, and, for generated columns
-/// only, rowid and qualified column references.
+/// (including clock-reading timestrings `'now'`, `'subsec'` and `'subsecond'`
+/// and zone modifiers `'localtime'` and `'utc'`), LIMIT/OFFSET and set-operation
+/// tails, and, for generated columns only, rowid and qualified column references.
+/// Non-literal date/time arguments are checked when evaluated.
 priv fn bind_schema_expr_ref(mut q: Query, t: TableRef, name: str, generated: bool) fails { Error } {
     if !is_plain_schema_query(q) { fail Error.Sql { at: 0 } }
     q.sources.push(Source { name: name.clone(), alias: .None, sql: "", is_main_table: true, join: .First, on: .None, using_cols: [] })

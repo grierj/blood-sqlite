@@ -67,7 +67,9 @@ priv fn reads_as(m: u64, e: i64, x: f64) -> bool {
     parse_f64_opt("${m}e$e") == .Some(x)
 }
 
-priv fn decimal_parts(x: f64) -> (u64, i64) {
+/// Decimal significand, digit count, point position and whether the guard
+/// bit rounded the significand up. Requires a positive finite REAL.
+priv fn decimal_digits(x: f64) -> (u64, u64, i64, bool) {
     let bits: u64 = x.to_bits()
     let biased: u64 = bits >> 52
     let fraction: u64 = bits & 0x000f_ffff_ffff_ffff
@@ -79,13 +81,17 @@ priv fn decimal_parts(x: f64) -> (u64, i64) {
     let guard: u64 = (sig << zeros).mul_hi(high_ten(scale)) >> shift
     let digits: u64 = (guard >> 1) + (guard & 1)
     let width: u64 = std.text.decimal_len(digits)
-    let point: i64 = width.to_i64() - scale
+    (digits, width, width.to_i64() - scale, guard & 1 != 0)
+}
+
+priv fn decimal_parts(x: f64) -> (u64, i64) {
+    let (digits, width, point, _) = decimal_digits(x)
     let head: u64 = digits / ten(width - 16)
     // 3.54 only tries a shorter form after two nines or three zeroes.
     if head % 100 == 99 {
         let rounded: u64 = head / 100 + 1
         if reads_as(rounded, point - 14, x) { return (rounded, point - 14) }
-    } else if scale <= 0 || head % 1000 == 0 {
+    } else if point >= width.to_i64() || head % 1000 == 0 {
         let prefix: u64 = head / 1000
         if reads_as(prefix, point - 13, x) { return (prefix, point - 13) }
     }

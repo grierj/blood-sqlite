@@ -614,6 +614,36 @@ test "dropin audit C13 clock zone defaults and zero arg date funcs" {
     }
 }
 
+test "printf pads alternate base digits before the prefix and uses the last sign flag" {
+    provide { std.sys.MemFs } {
+        assert drop_sql("SELECT printf('%#05x|%#05o|%#-08x|%#05X|%#05p',1,1,15,15,15)")? == "0x00001|000001|0x0000000f|0X0000F|0x0000F\n"
+        assert drop_sql("SELECT format('%#05x|%#05o|%#05.3x|%#05.7o|%#5.3o',0,0,1,1,1)")? == "00000|00000|0x00001|00000001| 0001\n"
+        assert drop_sql("SELECT printf('%+ d|% +d|%+ d|%+ .1f|% +.1f',5,5,-5,5,5)")? == " 5|+5|-5| 5.0|+5.0\n"
+    }
+}
+
+test "printf keeps fractional padding beyond the significant digits and alternate decimal points" {
+    provide { std.sys.MemFs } {
+        assert drop_sql("SELECT printf('%.20f|%.20e|%.20g|%#.20g',1.5,1.5,1.5,1.5)")? ==
+            "1.50000000000000000000|1.50000000000000000000e+00|1.5|1.5000000000000000000\n"
+        assert drop_sql("SELECT format('%.20f|%.20E|%.20G',1.0/3,1.0/3,1.0/3)")? ==
+            "0.33333333333333330000|3.33333333333333300000E-01|0.3333333333333333\n"
+        assert drop_sql("SELECT printf('%#.0f|%#.0e|%#.0g|%#.0E|%#.0G',1,1,1,0,9.99)")? == "1.|1.e+00|1.|0.E+00|1.E+01\n"
+        assert drop_sql("SELECT printf('%#.0f|%#.1f|%#+.1f|%#.0f',-0.01,-0.01,-0.01,-0.5)")? == "0.|0.0|-0.0|-1.\n"
+        assert drop_sql("SELECT length(printf('%.*f',1000,1.5)), length(printf('%.1000e',1.5)), length(printf('%#.1000g',1.5)), printf('%.1000000g',1.5)")? ==
+            "1002\t1006\t1001\t1.5\n"
+    }
+}
+
+test "log requires a numeric base above one and accepts a numeric prefix only for its second argument" {
+    provide { std.sys.MemFs } {
+        assert drop_sql("SELECT quote(log(0.5,8)), quote(log(1,8)), quote(log('2x',8)), quote(log(x'32',8)), quote(log(2,0))")? == "NULL\tNULL\tNULL\tNULL\tNULL\n"
+        assert drop_sql("SELECT log(2,'8x'), log(2,x'38'), log(2,x'3878'), log(2,'0.5x'), log(2,' 8e0x')")? == "3.0\t3.0\t3.0\t-1.0\t3.0\n"
+        assert drop_sql("SELECT quote(log(2,'abc')), quote(log(2,'')), quote(log(2,NULL)), quote(log('8x')), quote(pow(2,'8x')), quote(sqrt(x'38'))")? ==
+            "NULL\tNULL\tNULL\tNULL\tNULL\tNULL\n"
+    }
+}
+
 test "dropin audit D14 printf bounds and specials" {
     provide { std.sys.MemFs } {
         let got = drop_script("SELECT printf('%.0e %.1e %.0f', 1.5, 1.5, 2.5), printf('%*.*f', 8, 2, 3.14159), printf('%f %e %g', 1e999, -1e999, 1e999);")?
@@ -621,6 +651,7 @@ test "dropin audit D14 printf bounds and specials" {
         let db = Database.open_writer("/db", "")?
         defer Database.close(move db)
         assert (try db.exec("SELECT printf('%*d', -9223372036854775808, 1)")) is .Err(.ResourceLimit)
+        assert (try db.exec("SELECT printf('%.*e', 67108864, 1.0)")) is .Err(.ResourceLimit)
         assert (try db.exec("SELECT printf('%.*f', 67108865, 1.0)")) is .Err(.ResourceLimit)
         assert (try db.exec("SELECT printf('%9999999999d', 1)")) is .Err(.ResourceLimit)
     }
@@ -636,6 +667,8 @@ test "dropin audit D15 quote replace concat output bounds" {
 
 test "dropin audit D16 substr extreme bounds" {
     provide { std.sys.MemFs } {
+        assert drop_sql("SELECT quote(substr(x'',1)), quote(substr(x'',1,0)), quote(substr(x'61',2)), quote(substr('',1)), quote(substr(zeroblob(0),1))")? ==
+            "NULL\tNULL\tX''\t''\tNULL\n"
         let got = drop_script("SELECT substr('abcdef',3,-1), substr('abcdef',6,-2), substr('abcdef',-2,-2), substr('abcdef',-1,-3), quote(substr('abcdef',0,-2)), substr('abcdef',2,-9223372036854775808), quote(substr('abcdef',9223372036854775807,-9223372036854775808));")?
         assert got == "b\tde\tcd\tcde\t''\ta\t'abcdef'\n"
     }
@@ -933,6 +966,10 @@ test "dropin json5 line terminators null arg evaluation unicode and soundex pari
         assert (try drop_sql("SELECT json_type(NULL, json('{bad}'))")) is .Err(.Sql { .. })
         assert (try drop_sql("SELECT json_type(NULL, abs(-9223372036854775808))")) is .Err(.IntegerOverflow)
         assert (try drop_sql("SELECT json_array_length(NULL, json('{bad}'))")) is .Err(.Sql { .. })
+        assert drop_sql("SELECT quote(json_remove('[1,2]',NULL)), quote(json_remove('[1,2]','$[0]',NULL)), quote(json_remove('[1,2]',NULL,'badpath'))")? ==
+            "NULL\tNULL\tNULL\n"
+        assert (try drop_sql("SELECT json_remove('[1,2]',NULL,json('{bad}'))")) is .Err(.Sql { .. })
+        assert (try drop_sql("SELECT json_remove('[1,2]','badpath',NULL)")) is .Err(.Sql { .. })
         assert (try drop_sql("SELECT json_remove(NULL, json('{bad}'))")) is .Err(.Sql { .. })
         assert (try drop_sql("SELECT json_remove('{\"a\":1}', '$', json('{bad}'))")) is .Err(.Sql { .. })
         assert (try drop_sql("SELECT json_extract('{\"a\":1}', NULL, json('{bad}'))")) is .Err(.Sql { .. })

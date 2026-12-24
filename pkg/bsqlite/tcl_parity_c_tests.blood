@@ -106,7 +106,7 @@ test "tcl_parity_c: printf %n, %p, and %.0 integer/hex/octal" {
         assert tpc_scalar(mut db, "SELECT printf('%p|%p|%p|%p', -1, 1, 1.5, 'abc')") ==
             "FFFFFFFFFFFFFFFF|1|1|0"
         assert tpc_scalar(mut db, "SELECT printf('%#p|%#X|%#x|%#06p|%#08p|%#08X|%#08x|%#04p|%#p|%p', 15, 15, 15, 15, 255, 255, 255, 255, 0, 0)") ==
-            "0xF|0XF|0xf|0x000F|0x0000FF|0X0000FF|0x0000ff|0xFF|0|0"
+            "0xF|0XF|0xf|0x00000F|0x000000FF|0X000000FF|0x000000ff|0x00FF|0|0"
         assert tpc_scalar(mut db, "SELECT printf('%.0d|%.0i|%.0u|%.0x|%.0X|%.0o|%.0p', 0, 0, 0, 0, 0, 0, 0)") ==
             "0|0|0|0|0|0|0"
     }

@@ -414,17 +414,19 @@ priv fn eval_math(q: Query, row: RowView, f: MathFn, args: [ExprId], mut tmp: st
         let b: Val = arg_at(q, row, args, 1, mut tmp)?
         let buf: Buf = row.buf(q, tmp)
         let .Some(x) = val_real_whole(a, buf) else { return Val.Null }
+        // Only log(B, X) reads X with sqlite3_value_double, accepting a
+        // numeric prefix in text or a BLOB. The base must be fully numeric.
+        if f is .Log {
+            let y = real_of(numeric(b, buf))
+            if x <= 1.0 || y <= 0.0 { return .Null }
+            return math_result(std.f64.ln(y) / std.f64.ln(x))
+        }
         let .Some(y) = val_real_whole(b, buf) else { return Val.Null }
         if std.f64.is_nan(x) || std.f64.is_nan(y) { return Val.Null }
         if f is .Atan2 { return math_result(std.f64.atan2(x, y)) }
         if f is .Pow { return math_result(std.f64.pow(x, y)) }
-        if f is .Mod {
-            if y == 0.0 { return Val.Null }
-            return math_result(x % y)
-        }
-        // log(base, x)
-        if x <= 0.0 || x == 1.0 || y <= 0.0 { return Val.Null }
-        return math_result(std.f64.ln(y) / std.f64.ln(x))
+        if y == 0.0 { return .Null }
+        return math_result(x % y)
     }
     let av: Val = arg_at(q, row, args, 0, mut tmp)?
     let buf: Buf = row.buf(q, tmp)
@@ -502,18 +504,19 @@ priv fn push_u64_digits(mut out: std.bytes.Bytes, v: u64) {
     out.push_u64(v)
 }
 
-priv fn push_u64_base(mut out: std.bytes.Bytes, v: u64, base: u64, upper_hex: bool) {
-    if v == 0u64 { out.push_byte('0'); return }
+priv fn push_u64_base(mut out: std.bytes.Bytes, v: u64, base: u64, upper_hex: bool, min_digits: u64) {
     let tmp: [u8; 67] = [0u8; 67]
     let n: u64 = 0u64
     let x: u64 = v
-    while x > 0u64 {
+    loop {
         let d: u64 = x % base
         x = x / base
         let c: u8 = if d < 10u64 { 48u8 + d.to_u8() } else if upper_hex { 65u8 + (d - 10u64).to_u8() } else { 97u8 + (d - 10u64).to_u8() }
         tmp[n] = c
         n += 1u64
+        if x == 0 { break }
     }
+    if min_digits > n { push_repeat_byte(mut out, '0', min_digits - n) }
     while n > 0u64 {
         n -= 1u64
         out.push_byte(tmp[n])
@@ -573,39 +576,6 @@ priv fn push_grouped_digits(mut out: std.bytes.Bytes, raw: [u8], min_digits: u64
         if comma && k > 0 && (dlen - k) % 3 == 0 { out.push_byte(',') }
         out.push_byte(if k < lead { '0' } else { raw[k - lead] })
     }
-}
-
-/// Applies SQLite's `!` (`flag_altform2`) trimming to a finite formatted float body:
-/// strips trailing fractional zeros while keeping `.0` when no fractional digit remains.
-priv fn apply_float_alt2(body: [u8]) -> Option<std.bytes.Bytes> fails { Error } {
-    let exp_at: u64 = body.len
-    let dot_at: Option<u64> = .None
-    for k in 0..body.len {
-        let ch: u8 = body[k]
-        if ch == 'e' || ch == 'E' { exp_at = k; break }
-        if ch == '.' && dot_at is .None { dot_at = .Some(k) }
-    }
-    let mant_end: u64 = exp_at
-    let add_dot: bool = true
-    let add_zero: bool = true
-    if dot_at is .Some(d) {
-        add_dot = false
-        while mant_end > d + 1 && body[mant_end - 1] == '0' { mant_end -= 1 }
-        add_zero = mant_end == d + 1
-    }
-    if !add_dot && !add_zero && mant_end == exp_at { return .None }
-    let extra: u64 = (if add_dot { 1 } else { 0 }) + (if add_zero { 1 } else { 0 })
-    let exp_len: u64 = body.len - exp_at
-    let kept: u64 = mant_end + exp_len
-    if kept > MAX_BUFFERED_RECORD || extra > MAX_BUFFERED_RECORD - kept {
-        fail Error.ResourceLimit
-    }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(kept + extra)
-    out.push_bytes(body[0..mant_end])
-    if add_dot { out.push_byte('.') }
-    if add_zero { out.push_byte('0') }
-    out.push_bytes(body[exp_at..body.len])
-    .Some(move out)
 }
 
 priv fn group_float_int(body: [u8]) -> Option<std.bytes.Bytes> fails { Error } {
@@ -684,102 +654,75 @@ priv fn push_exp_suffix(mut out: std.bytes.Bytes, exp: i64, upper: bool) {
     out.push_u64(ae.to_u64())
 }
 
-priv fn exp_body(mag: f64, prec: u64, upper: bool, mut out: std.bytes.Bytes) {
-    let p: u64 = if prec > 18 { 18 } else { prec }
-    if mag == 0.0 {
-        out.push_byte('0')
-        if p > 0 {
-            out.push_byte('.')
-            push_repeat_byte(mut out, '0', p)
-        }
-        push_exp_suffix(mut out, 0, upper)
-        return
-    }
-    let scaled: f64 = mag
-    let exp: i64 = 0
-    while scaled >= 10.0 { scaled /= 10.0; exp += 1 }
-    while scaled < 1.0 { scaled *= 10.0; exp -= 1 }
-    let s0: str = std.text.fmt_f64_fixed(scaled, p)
-    let b0: [u8] = s0
-    let s: str = if b0.len >= 2 && b0[0] == '1' && b0[1] == '0' {
-        scaled /= 10.0
-        exp += 1
-        std.text.fmt_f64_fixed(scaled, p)
-    } else { s0 }
-    out.push_bytes(s)
-    push_exp_suffix(mut out, exp, upper)
+@derive(Copy)
+priv struct FloatFormat {
+    priv conv: u8,
+    priv prec: u64,
+    priv alt: bool = false,
+    priv alt2: bool = false,
 }
 
-priv fn sci_digits(mag: f64, sig: u64) -> (std.bytes.Bytes, i64) {
-    let digits: std.bytes.Bytes = std.bytes.Bytes.new()
-    let p: u64 = if sig > 18 { 18 } else if sig == 0 { 1 } else { sig }
-    if mag == 0.0 {
-        push_repeat_byte(mut digits, '0', p)
-        return (digits, 0)
+/// Round once at the requested decimal position, including a carry into the
+/// next decade. Extra places beyond SQLite's significant digits are padding.
+priv fn printf_digits(mag: f64, fmt: FloatFormat) -> (u64, i64) {
+    if mag == 0.0 { return (0, 1) }
+    let (digits, width, point, rounded_up) = decimal_digits(mag)
+    let keep = fmt.prec.to_i64() + match fmt.conv {
+        'f' => point,
+        'e' | 'E' => 1,
+        _ => if fmt.prec == 0 { 1 } else { 0 },
     }
-    let scaled: f64 = mag
-    let exp: i64 = 0
-    while scaled >= 10.0 { scaled /= 10.0; exp += 1 }
-    while scaled < 1.0 { scaled *= 10.0; exp -= 1 }
-    let s0: str = std.text.fmt_f64_fixed(scaled, p - 1)
-    let b0: [u8] = s0
-    let s: str = if b0.len >= 2 && b0[0] == '1' && b0[1] == '0' {
-        scaled /= 10.0
-        exp += 1
-        std.text.fmt_f64_fixed(scaled, p - 1)
-    } else { s0 }
-    let sb: [u8] = s
-    for c in sb {
-        if c != '.' && digits.len() < p { digits.push_byte(c) }
+    if keep < 0 { return (0, 1) }
+    if fmt.alt2 && keep == 17 {
+        let (m, e) = decimal_parts(mag)
+        return (m, std.text.decimal_len(m).to_i64() + e)
     }
-    while digits.len() < p { digits.push_byte('0') }
-    (digits, exp)
+    let n = if !fmt.alt2 && keep > 16 { 16u64 } else { keep.to_u64() }
+    if n >= width { return (digits, point) }
+    let unit = ten(width - n)
+    // For e/g at up to 16 significant digits, a guard bit that raised
+    // the significand to an exact midpoint must not round it up again.
+    let bias = if rounded_up && fmt.conv != 'f' && keep <= 16 { unit / 2 - 1 } else { unit / 2 }
+    let rounded = (digits + bias) / unit
+    if rounded == 0 { return (0, 1) }
+    if rounded == ten(n) { return (1, point + 1) }
+    (rounded, point)
 }
 
-priv fn trim_float_zeros(mut b: std.bytes.Bytes) {
-    let dot: bool = for c in b.view_of() { if c == '.' { break true } } else { false }
-    if !dot { return }
-    while b.len() > 0 && b.byte(b.len() - 1) == '0' { b.truncate(b.len() - 1) }
-    if b.len() > 0 && b.byte(b.len() - 1) == '.' { b.truncate(b.len() - 1) }
-}
-
-@derive(Copy, Eq)
-priv enum NumAlt { Plain, Alt }
-
-priv fn general_body(mag: f64, prec: u64, upper: bool, alt: NumAlt, mut out: std.bytes.Bytes) {
-    let sig: u64 = if prec == 0 { 1 } else if prec > 18 { 18 } else { prec }
-    let (digits, exp) = sci_digits(mag, sig)
-    let sci: bool = exp < -4 || exp >= sig.to_i64()
-    let body: std.bytes.Bytes = std.bytes.Bytes.new()
-    if sci {
-        body.push_byte(digits.byte(0))
-        if sig > 1 || alt is .Alt {
-            body.push_byte('.')
-            for i in 1..sig { body.push_byte(digits.byte(i)) }
-        }
-        if !(alt is .Alt) { trim_float_zeros(mut body) }
-        push_exp_suffix(mut body, exp, upper)
-    } else {
-        if exp >= 0 {
-            let int_digits: u64 = (exp + 1).to_u64()
-            if int_digits >= sig {
-                for i in 0..sig { body.push_byte(digits.byte(i)) }
-                for _ in sig..int_digits { body.push_byte('0') }
-                if alt is .Alt { body.push_byte('.') }
-            } else {
-                for i in 0..int_digits { body.push_byte(digits.byte(i)) }
-                body.push_byte('.')
-                for i in int_digits..sig { body.push_byte(digits.byte(i)) }
-            }
-        } else {
-            body.push_byte('0')
-            body.push_byte('.')
-            push_repeat_byte(mut body, '0', (0 - exp - 1).to_u64())
-            for i in 0..sig { body.push_byte(digits.byte(i)) }
-        }
-        if !(alt is .Alt) { trim_float_zeros(mut body) }
+/// Render finite magnitudes from a short significand. Even a huge precision
+/// costs constant space for trimmed conversions and one fill for trailing zeros.
+/// Returns true when the rendered magnitude rounds to zero.
+priv fn float_body(mag: f64, fmt: FloatFormat, mut out: std.bytes.Bytes) -> bool {
+    let (m, point) = printf_digits(mag, fmt)
+    let general = fmt.conv == 'g' || fmt.conv == 'G'
+    let sig = if fmt.prec == 0 { 1u64 } else { fmt.prec }
+    let sci = fmt.conv == 'e' || fmt.conv == 'E' || (general && (point < -3 || point > sig.to_i64()))
+    let split = if sci { 1i64 } else { point }
+    let trim = if general { !fmt.alt } else { fmt.alt2 }
+    if trim {
+        while m > 0 && m % 10 == 0 { m /= 10 }
     }
-    out.push_bytes(body.view_of())
+    let digits: str = ""
+    digits.push_u64(m)
+    let raw: [u8] = digits
+    let whole = if split > 0 { split.to_u64() } else { 0u64 }
+    let used = std.num.min(whole, raw.len)
+    if whole == 0 { out.push_byte('0') }
+    out.push_bytes(raw[0..used])
+    push_repeat_byte(mut out, '0', whole - used)
+    let fraction = if trim {
+        let needed = raw.len.to_i64() - split
+        if needed > 0 { needed.to_u64() } else if fmt.alt2 { 1u64 } else { 0u64 }
+    } else if general {
+        (sig.to_i64() - split).to_u64()
+    } else { fmt.prec }
+    if fraction > 0 || fmt.alt { out.push_byte('.') }
+    if split < 0 { push_repeat_byte(mut out, '0', (0 - split).to_u64()) }
+    out.push_bytes(raw[used..raw.len])
+    let written = if split < raw.len.to_i64() { (raw.len.to_i64() - split).to_u64() } else { 0u64 }
+    if fraction > written { push_repeat_byte(mut out, '0', fraction - written) }
+    if sci { push_exp_suffix(mut out, point - 1, fmt.conv == 'E' || fmt.conv == 'G') }
+    m == 0
 }
 
 priv fn printf_real(v: Val, buf: Buf) -> f64 {
@@ -810,8 +753,7 @@ priv fn eval_printf(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.B
         }
         i += 1
         let left: bool = false
-        let plus: bool = false
-        let space: bool = false
+        let sign: u8 = 0
         let zero: bool = false
         let alt: bool = false
         let alt2: bool = false
@@ -820,8 +762,7 @@ priv fn eval_printf(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.B
             if i >= fmt.len() { break }
             let fc: u8 = fmt[i]
             if fc == '-' { left = true; i += 1 }
-            else if fc == '+' { plus = true; i += 1 }
-            else if fc == ' ' { space = true; i += 1 }
+            else if fc == '+' || fc == ' ' { sign = fc; i += 1 }
             else if fc == '0' { zero = true; i += 1 }
             else if fc == '#' { alt = true; i += 1 }
             else if fc == '!' { alt2 = true; i += 1 }
@@ -898,7 +839,6 @@ priv fn eval_printf(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.B
         let buf: Buf = row.buf(q, tmp)
         let body: std.bytes.Bytes = std.bytes.Bytes.new()
         let prefix: std.bytes.Bytes = std.bytes.Bytes.new()
-        let mut_zero: bool = zero
         if conv == 'd' || conv == 'i' || conv == 'u' {
             let n: i64 = integer_value(v, buf)
             let neg: bool = (conv == 'd' || conv == 'i') && n < 0
@@ -908,12 +848,11 @@ priv fn eval_printf(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.B
                 if n < 0 { (0 - (n + 1)).to_u64() + 1 } else { n.to_u64() }
             }
             if neg { prefix.push_byte('-') }
-            else if conv != 'u' && plus { prefix.push_byte('+') }
-            else if conv != 'u' && space { prefix.push_byte(' ') }
+            else if conv != 'u' && sign != 0 { prefix.push_byte(sign) }
             let raw: std.bytes.Bytes = std.bytes.Bytes.new()
             push_u64_digits(mut raw, mag)
             let min_digits: u64 = if has_prec { prec } else { 1 }
-            if mut_zero && width > prefix.len() {
+            if zero && width > prefix.len() {
                 let zw: u64 = width - prefix.len()
                 if zw > min_digits { min_digits = zw }
             }
@@ -924,23 +863,14 @@ priv fn eval_printf(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.B
             let mag: u64 = n.to_u64()
             let base: u64 = if conv == 'o' { 8 } else { 16 }
             let upper_hex: bool = conv == 'X' || conv == 'p'
-            if has_prec {
-                let raw: std.bytes.Bytes = std.bytes.Bytes.new()
-                push_u64_base(mut raw, mag, base, upper_hex)
-                if raw.len() < prec {
-                    if prec > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
-                    for _ in raw.len()..prec { body.push_byte('0') }
-                }
-                body.push_bytes(raw.view_of())
-            } else {
-                push_u64_base(mut body, mag, base, upper_hex)
-            }
+            // Zero padding counts digits alone. Space padding counts the prefix too.
+            let digits = if zero && width > prec { width } else { prec }
+            push_u64_base(mut body, mag, base, upper_hex, digits)
             if alt && mag != 0 {
                 prefix.push_byte('0')
                 if conv != 'o' { prefix.push_byte(if conv == 'X' { 'X' } else { 'x' }) }
             }
-            let pad_mode: FieldPad = if mut_zero { .Zero } else if left { .Left } else { .Right }
-            emit_field(mut out, prefix.view_of(), body.view_of(), width, pad_mode)?
+            emit_field(mut out, prefix.view_of(), body.view_of(), width, if left { .Left } else { .Right })?
         } else if conv == 'f' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G' {
             let x: f64 = printf_real(v, buf)
             let neg: bool = x < 0.0
@@ -949,28 +879,24 @@ priv fn eval_printf(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.B
                 body.push_str("NaN")
             } else if std.f64.is_infinite(x) {
                 body.push_str("Inf")
-            } else if conv == 'f' {
-                let dec: u64 = if has_prec { if prec > 18 { 18 } else { prec } } else { 6 }
-                let s: str = std.text.fmt_f64_fixed(mag, dec)
-                body.push_str(s)
-            } else if conv == 'e' || conv == 'E' {
-                let dec: u64 = if has_prec { prec } else { 6 }
-                exp_body(mag, dec, conv == 'E', mut body)
             } else {
-                let gp: u64 = if has_prec { prec } else { 6 }
-                general_body(mag, gp, conv == 'G', if alt { .Alt } else { .Plain }, mut body)
+                let places = if has_prec { prec } else { 6u64 }
+                // Reject impossible fields before allocating precision-sized padding.
+                if conv == 'g' || conv == 'G' {
+                    if alt { check_tmp_fit(out.len(), places + 1)? }
+                } else if !alt2 && places > 0 {
+                    check_tmp_fit(out.len(), places + (if conv == 'f' { 2u64 } else { 6u64 }))?
+                }
+                let rounded_zero = float_body(mag, FloatFormat { conv, prec: places, alt, alt2 }, mut body)
+                if alt && sign == 0 && rounded_zero { neg = false }
             }
             let finite: bool = !std.f64.is_nan(x) && !std.f64.is_infinite(x)
-            if alt2 && finite && (conv == 'f' || conv == 'e' || conv == 'E' || !alt) {
-                if apply_float_alt2(body.view_of())? is .Some(trimmed) { body = move trimmed }
-            }
             if comma && finite && (conv == 'f' || conv == 'g' || conv == 'G') {
                 if group_float_int(body.view_of())? is .Some(grouped) { body = move grouped }
             }
             if neg { prefix.push_byte('-') }
-            else if plus { prefix.push_byte('+') }
-            else if space { prefix.push_byte(' ') }
-            let pad_mode: FieldPad = if left { .Left } else if mut_zero { .Zero } else { .Right }
+            else if sign != 0 { prefix.push_byte(sign) }
+            let pad_mode: FieldPad = if left { .Left } else if zero { .Zero } else { .Right }
             emit_field(mut out, prefix.view_of(), body.view_of(), width, pad_mode)?
         } else if conv == 's' || conv == 'z' {
             let rv: std.bytes.Bytes = std.bytes.Bytes.new()

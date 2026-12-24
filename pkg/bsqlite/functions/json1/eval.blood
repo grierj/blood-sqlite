@@ -553,7 +553,10 @@ priv fn eval_json(q: Query, row: RowView, f: JsonFn, args: [ExprId], mut tmp: st
         let i: u64 = 1
         while i < args.len {
             let pv: Val = arg_at(q, row, args, i, mut tmp)?
-            if pv is .Null { i += 1; continue }
+            if pv is .Null {
+                eval_rest_args(q, row, args, i + 1, mut tmp)?
+                return .Null
+            }
             let pbuf: Buf = row.buf(q, tmp)
             let steps: Vec<JStep> = j_path_arg(pv, pbuf)?
             if steps.len() == 0 {

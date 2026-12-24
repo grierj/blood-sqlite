@@ -450,20 +450,45 @@ test "orm blocker regressions schema expression purity" {
             "CREATE TABLE bad(a TEXT, g AS (date('now')))",
             "CREATE TABLE bad(a TEXT, g AS (date('2020-01-01','localtime')))",
             "CREATE TABLE bad(a TEXT, g AS (date('2020-01-01','utc')))",
-            "CREATE TABLE bad(a TEXT, g AS (date('2020-01-01','subsec')))",
+            "CREATE TABLE bad(a TEXT, g AS (datetime('subsec')))",
+            "CREATE TABLE bad(a TEXT, g AS (unixepoch('SuBSeCoNd')))",
+            "CREATE TABLE bad(a TEXT, g AS (strftime('%s','subsec')))",
+            "CREATE TABLE bad(a TEXT, g AS (timediff(a,'subsecond')))",
         ] {
             assert mt_fails(dir, sql)? is .Sql { .. }
         }
         assert mt_fails(dir, "CREATE TABLE p0(a TEXT); CREATE INDEX i0 ON p0(a) WHERE strftime('%s') > 0")? is .Sql { .. }
         assert mt_fails(dir, "CREATE TABLE p1(a TEXT); CREATE INDEX i1 ON p1(a) WHERE date() > 'x'")? is .Sql { .. }
+        assert mt_fails(dir, "CREATE INDEX isub ON p1(a) WHERE unixepoch('subsecond') > 0")? is .Sql { .. }
         assert ss_t_run(dir, "CREATE TABLE ok(a TEXT, g AS (strftime('now %Y', a)), s AS (strftime('%s','2020-01-01'))); INSERT INTO ok(a) VALUES('2020-01-01'); SELECT g FROM ok")? == "now 2020\n"
         assert ss_t_run(dir, "CREATE TABLE rt(a TEXT, g AS (date(a))); INSERT INTO rt VALUES('2020-01-01'); SELECT g FROM rt")? == "2020-01-01\n"
         assert mt_fails(dir, "INSERT INTO rt VALUES('now')")? is .Sql { .. }
+        assert mt_fails(dir, "INSERT INTO rt VALUES('subsec')")? is .Sql { .. }
         assert ss_t_run(dir, "CREATE TABLE rm(a TEXT, g AS (date('2020-01-01', a))); INSERT INTO rm VALUES('+1 day')")? == ""
         assert mt_fails(dir, "INSERT INTO rm VALUES('localtime')")? is .Sql { .. }
         assert mt_fails(dir, "INSERT INTO rm VALUES('utc')")? is .Sql { .. }
         assert ss_t_run(dir, "CREATE TABLE rp(a TEXT); CREATE INDEX ri ON rp(a) WHERE date(a) > 'x'; INSERT INTO rp VALUES('2020-01-01')")? == ""
         assert mt_fails(dir, "INSERT INTO rp VALUES('now')")? is .Sql { .. }
+        assert mt_fails(dir, "INSERT INTO rp VALUES('subsecond')")? is .Sql { .. }
+        assert ss_t_run(dir, "INSERT INTO rm VALUES('subsec'),('subsecond'); SELECT g FROM rm WHERE a='subsecond'")? == "2020-01-01\n"
+    }
+}
+
+test "subsecond modifiers in generated columns and partial indexes survive reopening SQLite files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("orm-subsec")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let setup = "CREATE TABLE events(picked TEXT, g AS (datetime(picked,'subsec')), h AS (datetime(picked,'subsecond')) STORED, d AS (date('2020-01-01','subsec'))); CREATE INDEX picked_idx ON events(picked) WHERE datetime(picked,'subsecond') IS NOT NULL; INSERT INTO events VALUES('2024-01-01 12:00:00.345')"
+        let query = "SELECT g,h,d FROM events"
+        let expected = "2024-01-01 12:00:00.345\t2024-01-01 12:00:00.345\t2020-01-01\n"
+        assert ss_t_run(dir, setup)? == ""
+        assert ss_t_run(dir, query)? == expected
+        if b8_has_stock() && b8_stock(":memory:", "SELECT time('12:00','subsecond')")? == "12:00:00.000\n" {
+            let path = "$dir/stock"
+            assert b8_stock(path, setup)? == ""
+            assert b8_run(dir, path, query)? == expected
+        }
     }
 }
 

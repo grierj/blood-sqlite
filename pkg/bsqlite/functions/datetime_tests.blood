@@ -66,6 +66,37 @@ test "dt civil helpers round trip a 400 year cycle and i64 extremes" {
     assert dt_civil_is(std.i64.MAX, 25252734927768524, 7, 27)
 }
 
+test "datetime modifiers match whitespace exactly except within the weekday argument" {
+    provide { std.sys.MemFs } {
+        for modifier in ["+1 day", "subsec", "subsecond", "localtime", "utc", "unixepoch", "auto", "julianday", "start of day", "floor", "ceiling"] {
+            assert drop_sql("SELECT datetime(2451545,' $modifier') IS NULL, datetime(2451545,'$modifier ') IS NULL")? == "1\t1\n"
+        }
+        assert drop_sql("SELECT date('2024-01-01',' +1 day') IS NULL, date('2024-01-01',' weekday 0') IS NULL, date('2024-01-01','weekday 0 ')")? ==
+            "1\t1\t2024-01-07\n"
+    }
+}
+
+test "subsec and subsecond use the statement clock as timestrings and preserve milliseconds as modifiers" {
+    provide { std.sys.MemFs } {
+        assert drop_sql("SELECT date('subsec')=date('now'), time('SUBSECOND')=time('now','subsec'), datetime('SubSec','+1 day')=datetime('now','subsecond','+1 day'), julianday('subsecond')=julianday('now')")? ==
+            "1\t1\t1\t1\n"
+        assert drop_sql("SELECT typeof(unixepoch('subsec')), unixepoch('subsecond')=unixepoch('now','subsec'), strftime('%s','subsecond')=strftime('%s','now','subsec'), timediff('subsec','subsecond')")? ==
+            "real\t1\t1\t+0000-00-00 00:00:00.000\n"
+        assert drop_sql("SELECT datetime('2024-01-01 01:02:03.004','SuBSeCoNd'), strftime('%s','1969-12-31 23:59:59.123','subsec'), strftime('%s',0,'unixepoch','subsecond')")? ==
+            "2024-01-01 01:02:03.004\t-0.877\t0.000\n"
+    }
+}
+
+test "decimal date shifts and Julian dates round only once" {
+    provide { std.sys.MemFs } {
+        assert drop_sql("SELECT time('2024-01-01','+0.9705 seconds','subsec'), time('2024-01-01','-0.9705 seconds','subsec'), time('2024-01-01','+9.705e-1 seconds','subsec')")? ==
+            "00:00:00.971\t23:59:59.029\t00:00:00.971\n"
+        assert drop_sql("SELECT julianday('-4713-11-24 12:00:00.001')=1.0/86400000, strftime('%J','-4713-11-24 12:00:00.001')")? ==
+            "1\t1.157407407407407e-08\n"
+        assert drop_sql("SELECT strftime('%J','6784-01-01 00:00:00.727')")? == "4198864.500008414\n"
+    }
+}
+
 test "julianday modifier accepts numbers and numeric text before other modifiers" {
     provide { std.sys.MemFs } {
         assert drop_sql(
