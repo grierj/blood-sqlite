@@ -315,15 +315,6 @@ pub fn c_bs_column_decltype(stmt: u64, column: u32, mut out: [u8], mut needed: u
     abi_column_decltype(stmt, column, mut out, mut needed)
 }
 
-priv fn stmt_is_readonly(plan: PreparedSql) -> bool {
-    if plan.writes { return false }
-    if plan.body is .Command(op) {
-        if op is .Vacuum | .Reindex | .Schema { return false }
-        if op is .Pragma(req) && req.writes() { return false }
-    }
-    true
-}
-
 priv fn abi_stmt_info(stmt: u64, mut readonly: u32, mut busy: u32, mut col_count: u32, mut param_count: u32) -> i32 {
     readonly = 0
     busy = 0
@@ -335,7 +326,7 @@ priv fn abi_stmt_info(stmt: u64, mut readonly: u32, mut busy: u32, mut col_count
         .Claimed(t) => move t,
     }
     let (token, stmts) = std.hot.box_open(move ticket)
-    readonly = if stmt_is_readonly(stmts[0].stmt.plan) { 1u32 } else { 0u32 }
+    readonly = if stmts[0].stmt.is_read_only() { 1u32 } else { 0u32 }
     busy = if stmts[0].stmt.state is .Pull | .SingleRow | .BoundRow { 1u32 } else { 0u32 }
     col_count = stmts[0].stmt.column_count()
     param_count = stmts[0].stmt.parameter_count()

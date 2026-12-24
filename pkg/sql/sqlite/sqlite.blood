@@ -23,21 +23,21 @@ pub struct CheckpointStatus {
 /// SQLite-specific peer capability service backed directly by `pkg/bsqlite` on the pool's writer.
 ///
 /// Provided alongside `sql.Db` by every `sql.sqlite` layer (`Open`, `Memory`, `MemoryWith`).
-/// `last_insert_rowid` and `changes` read from the caller's active transaction when invoked inside
+/// `last_insert_rowid` and `changes` read from the caller's active writer transaction when invoked inside
 /// `sql.tx` or `Db.begin` on the same job (on legacy 256-byte TLS hosts where `std.tasks.job_id()`
 /// is `0`, in-transaction calls fall back to writer checkout and fail `sql.Error.Busy`), and acquire
 /// the sole writer connection otherwise.
 /// `pragma_*` and `wal_checkpoint*` acquire the sole writer connection (respecting `busy_ms`), so
 /// call them outside an open `sql.tx` or `Db.begin` transaction to avoid `sql.Error.Busy`.
-pub service Sqlite {
+pub shareable service Sqlite {
     /// Read a single-row, single-integer `PRAGMA <name>` on the writer connection.
-    /// `name` is validated via `sql.validate_ident` (fails `sql.Error.Usage` if invalid or
-    /// unsupported, `sql.Error.NotFound` on 0 rows, `sql.Error.Decode` on non-integer or !=1 cell).
+    /// Invalid names fail with `sql.Error.Usage` and unknown pragmas with `sql.Error.Unsupported`.
+    /// Fails with `sql.Error.NotFound` on 0 rows and `sql.Error.Decode` on non-integer or !=1 cell.
     fn pragma_i64(name: str) -> i64 fails { sql.Error }
 
     /// Read a single-row, single-text `PRAGMA <name>` on the writer connection.
-    /// `name` is validated via `sql.validate_ident` (fails `sql.Error.Usage` if invalid or
-    /// unsupported, `sql.Error.NotFound` on 0 rows, `sql.Error.Decode` on non-text or !=1 cell).
+    /// Invalid names fail with `sql.Error.Usage` and unknown pragmas with `sql.Error.Unsupported`.
+    /// Fails with `sql.Error.NotFound` on 0 rows and `sql.Error.Decode` on non-text or !=1 cell.
     fn pragma_str(name: str) -> str fails { sql.Error }
 
     /// Execute a single `PRAGMA <pragma>` statement on the writer connection, discarding rows.

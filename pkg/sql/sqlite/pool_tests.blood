@@ -1,0 +1,270 @@
+/// Pool configuration, snapshot isolation and writer handoff regressions.
+namespace sql.sqlite
+
+priv shareable service ItemCount {
+    fn count() -> i64 fails { sql.Error }
+}
+
+priv layer CountItems: ItemCount needs { sql.Db } {
+    fn count() -> i64 fails { sql.Error } {
+        sql.scalar<i64>("SELECT count(*) FROM a", [])?
+    }
+}
+
+test "shareable worker layers can use Db and distinguish unsupported SQL from usage" {
+    provide { std.sys.Clock.Fixed, Memory, CountItems } {
+        sql.exec_script("CREATE TABLE a(k INT); INSERT INTO a VALUES(1)")?
+        assert ItemCount.count()? == 1
+        assert err_of(try db_query("SELECT json_group_array(k) FROM a", [])) == .Some(.Unsupported)
+        assert err_of(try db_query("SELECT k FROM a WHERE k = ?", [])) == .Some(.Usage)
+    }
+}
+
+test "keyed opens preserve options and redact SipKey diagnostics" {
+    let key = std.crypto.SipKey.from_bytes([17u8; 16])
+    let other = std.crypto.SipKey.from_bytes([18u8; 16])
+    let opts = OpenOptions { hash_key: .Some(key), trusted: true, readers: 1 }
+    assert opts == opts.clone()
+    assert opts != OpenOptions { hash_key: .Some(other), trusted: true, readers: 1 }
+    assert std.text.show(opts).contains("<redacted>")
+    let mem = MemoryOptions { hash_key: .Some(key) }
+    assert mem != MemoryOptions {} && mem == mem.clone()
+    assert std.text.show(mem).contains("<redacted>")
+    provide { std.sys.Clock.Fixed, MemoryWith(mem) } {
+        sql.exec_script("CREATE TABLE a(k INT); INSERT INTO a VALUES (1), (1), (2)")?
+        assert sql.scalar<i64>("SELECT count(DISTINCT k) FROM a", [])? == 2
+    }
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let path = "/keyed.db"
+        provide { Open(path, trusted: true, hash_key: .Some(key)) } {
+            sql.exec_script("CREATE TABLE a(k INT); INSERT INTO a VALUES(1)")?
+        }
+        for trusted in [false, true] {
+            let p = pool_open_options(path, OpenOptions {
+                hash_key: .Some(key), trusted, scratch: .Some("/"), readers: 1,
+            })?
+            defer pool_close(move p)
+            assert same_key(p.options.hash_key, .Some(key))
+            let w = acquire_writer(p)?
+            release_writer(p, move w, true)
+            if (move try_acquire_reader(p)?) is .Some(r) { release_reader(p, move r, true) }
+            let rows = pool_rows_at(p, .Auto, .Query, "SELECT count(*) FROM a WHERE k IN (1,2)", [], 0)?
+            assert decode_scalar_i64_rows(rows)? == 1
+            assert pool_changes_at(p, .Auto, .Exec, "UPDATE a SET k = ? WHERE k = ?", [sql.int(1), sql.int(1)], 0)? == 1
+        }
+    }
+}
+
+test "Open sets synchronous on the initial and replacement writer" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let path = "/sync.db"
+        provide { Open(path, .{}) } {
+            assert Sqlite.pragma_i64("synchronous")? == 1
+            assert Sqlite.pragma_str("journal_mode")? == "wal"
+            sql.exec_script("CREATE TABLE a(k INT)")?
+        }
+        for (mode, expected) in [(SyncMode.Off, 0i64), (.Normal, 1), (.Full, 2), (.Extra, 3)] {
+            let p = pool_open_options(path, OpenOptions { synchronous: mode })?
+            defer pool_close(move p)
+            assert pool_pragma_i64(p, "synchronous")? == expected
+            pool_pragma_exec(p, "synchronous = NORMAL")?
+            let w = acquire_writer(p)?
+            release_writer(p, move w, true)
+            assert pool_pragma_i64(p, "synchronous")? == expected
+        }
+    }
+}
+
+test "DELETE preserves a rollback database and never opens WAL readers" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let path = "/rollback.db"
+        seed_rollback_db(path)?
+        let before = std.sys.Fs.read(path)?
+        assert before[18] == 1 && before[19] == 1
+        {
+            let p = pool_open_options(path, OpenOptions { journal_mode: .Delete, readers: 2 })?
+            defer pool_close(move p)
+            assert pool_reader_count(p) == 0
+            assert pool_pragma_str(p, "journal_mode")? == "delete"
+            let w = acquire_writer(p)?
+            release_writer(p, move w, true)
+            assert pool_pragma_str(p, "journal_mode")? == "delete"
+            let rows = pool_rows_at(p, .Auto, .Query, "SELECT n FROM t", [], 0)?
+            assert decode_scalar_i64_rows(rows)? == 10
+        }
+        assert std.sys.Fs.read(path)? == before
+        provide { Open(path, readers: 2, journal_mode: .Delete) } {
+            assert sql.exec("INSERT INTO t VALUES (11)", [])? == 1
+            assert sql.scalar<i64>("SELECT count(*) FROM t", [])? == 2
+        }
+        let after = std.sys.Fs.read(path)?
+        assert after[18] == 1 && after[19] == 1
+    }
+}
+
+priv fn assert_no_writes(id: u64) needs { sql.Db } fails { sql.Error } {
+    assert err_of(try db_tx_exec(id, "INSERT INTO a VALUES(8)", [])) == .Some(.Transaction)
+    assert err_of(try db_tx_returning(id, "DELETE FROM a RETURNING k", [])) == .Some(.Transaction)
+    assert err_of(try db_tx_query(id, "UPDATE a SET k = 9", [])) == .Some(.Transaction)
+    assert err_of(try db_tx_exec(id, "DROP TABLE a", [])) == .Some(.Transaction)
+    assert err_of(try sql.Db.run_batch(.In(id), [
+        sql.BatchOp { kind: .Query, sql: "SELECT 1", params: [] },
+        sql.BatchOp { kind: .Exec, sql: "INSERT INTO a VALUES(1)", params: [], stmt_id: 7 },
+    ])) == .Some(.Transaction)
+    assert decode_scalar_i64_rows(db_tx_query(id, "SELECT count(*) FROM a", [])?)? == 1
+}
+
+test "ReadOnly on the writer enforces read-only plans and releases the writer" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Open("/fallback.db", readers: 0, busy_ms: 0) } {
+        sql.exec_script("CREATE TABLE a(k INT)")?
+        let _ = sql.Db.run(.Auto, .Exec, "INSERT INTO a VALUES(1)", [], 7)?
+        let id = sql.Db.begin(.ReadOnly)?
+        assert_no_writes(id)?
+        assert err_of(try sql.Db.begin(.Immediate)) == .Some(.Busy)
+        sql.Db.commit(id)?
+        assert db_exec("INSERT INTO a VALUES(2)", [])? == 1
+    }
+}
+
+test "two ReadOnly WAL snapshots coexist with autocommit and explicit writes" {
+    if !supports_wal_readers() { return }
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = make_wal_test_dir("snapshots")?
+        defer remove_wal_test_dir(dir)
+        let path = std.path.join(dir, "test.db")
+        provide { Open(path, .{}) } {
+            sql.exec_script("CREATE TABLE a(k INT); INSERT INTO a VALUES(1)")?
+        }
+        provide { Open(path, readers: 2, busy_ms: 0) } {
+            let first = sql.Db.begin(.ReadOnly)?
+            assert_no_writes(first)?
+            let second = sql.Db.begin(.ReadOnly)?
+            let count = "SELECT count(*) FROM a"
+            assert decode_scalar_i64_rows(db_tx_query(second, count, [])?)? == 1
+            assert err_of(try sql.Db.begin(.ReadOnly)) == .Some(.Busy)
+            scope {
+                let insert = fork { db_exec("INSERT INTO a VALUES(2)", [])? }
+                assert std.tasks.Task.join(move insert) == .Ok(1)
+            }
+            let writer = sql.Db.begin(.Immediate)?
+            let _ = db_tx_exec(writer, "INSERT INTO a VALUES(3)", [])?
+            assert decode_scalar_i64_rows(db_tx_query(first, count, [])?)? == 1
+            sql.Db.commit(writer)?
+            assert decode_scalar_i64_rows(db_tx_query(second, count, [])?)? == 1
+            sql.Db.commit(first)?
+            assert sql.scalar<i64>(count, [])? == 3
+            let _ = db_tx_exec(second, "ROLLBACK", [])?
+            assert err_of(try sql.Db.commit(second)) == .Some(.Transaction)
+            let again = sql.Db.begin(.ReadOnly)?
+            assert decode_scalar_i64_rows(db_tx_query(again, count, [])?)? == 3
+            sql.Db.rollback(again)?
+        }
+    }
+}
+
+test "poisoned reader transactions retire and replace their slot" {
+    if !supports_wal_readers() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let path = "/reader-replace.db"
+        provide { Open(path, .{}) } { sql.exec_script("CREATE TABLE a(k INT)")? }
+        let p = pool_open(path, 1, 100)?
+        defer pool_close(move p)
+        assert pool_reader_count(p) == 1
+        for step in 0..3 {
+            let id = pool_begin(p, .ReadOnly)?
+            let tx = lock_matching_tx(p, id)?
+            tx.poisoned = true
+            let slots = p.reader_slots.view_linear()
+            put_active(slots[0].active, .Some(move tx))
+            if step == 0 {
+                assert err_of(try pool_commit(p, id)) == .Some(.Transaction)
+            } else if step == 1 {
+                assert err_of(try pool_run(p, .In(id), .Query, "SELECT 1", [], 0)) == .Some(.Transaction)
+            } else {
+                pool_rollback(p, id)?
+            }
+            assert err_of(try pool_rollback(p, id)) == .Some(.Transaction)
+            assert pool_reader_count(p) == 1 && p.readers.len() == 1
+        }
+        // Leave an active snapshot for pool_close to unwind.
+        let _ = pool_begin(p, .ReadOnly)?
+    }
+}
+
+priv fn queued_writers(pool: Pool) -> u64 {
+    pool.turns.with(|mut q: WriterQueue| -> u64 { q.waiters.len_linear() })
+}
+
+priv fn wait_for_writer(pool: Pool) -> bool {
+    let nap = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move nap)
+    for _ in 0..1_000 {
+        if queued_writers(pool) > 0 { return true }
+        let _ = nap.wait_timeout(NS_PER_MS)
+    }
+    false
+}
+
+test "queued writer gets the very next turn ahead of a tight commit and begin loop" {
+    if std.os.target() is .Wasm { return }
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let pool = pool_open_memory(2_000)?
+        defer pool_close(move pool)
+        check_writer_order(pool)?
+    }
+}
+
+test "writer timeouts cancel their queue entry and poison wakes blocked callers" {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        {
+            let pool = pool_open_memory(10)?
+            defer pool_close(move pool)
+            let held = pool_begin(pool, .Immediate)?
+            assert err_of(try pool_begin(pool, .Deferred)) == .Some(.Busy)
+            assert queued_writers(pool) == 0
+            pool_rollback(pool, held)?
+            let next = pool_begin(pool, .Immediate)?
+            pool_commit(pool, next)?
+        }
+        if std.os.target() is .Wasm { return }
+        let pool = pool_open_memory(2_000)?
+        defer pool_close(move pool)
+        check_writer_poison(pool)?
+    }
+}
+
+priv fn check_writer_order(pool: Pool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { sql.Error } {
+    provide { PoolDb(pool) } {
+        sql.exec_script("CREATE TABLE turns(k INT)")?
+        let held = sql.Db.begin(.Immediate)?
+        scope {
+            let contender = fork { sql.exec("INSERT INTO turns VALUES(1)", [])? }
+            let queued = wait_for_writer(pool)
+            let writes = try {
+                sql.Db.commit(held)?
+                for _ in 0..12 {
+                    let next = sql.Db.begin(.Immediate)?
+                    let _ = db_tx_exec(next, "INSERT INTO turns VALUES(2)", [])?
+                    sql.Db.commit(next)?
+                }
+            }
+            assert std.tasks.Task.join(move contender) == .Ok(1)
+            assert queued && writes.is_ok()
+        }
+        assert sql.scalar<i64>("SELECT k FROM turns ORDER BY rowid LIMIT 1", [])? == 1
+        assert queued_writers(pool) == 0
+    }
+}
+
+priv fn check_writer_poison(pool: Pool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { sql.Error } {
+    provide { PoolDb(pool) } {
+        let held = acquire_writer(pool)?
+        scope {
+            let contender = fork { sql.Db.begin(.Immediate)? }
+            let queued = wait_for_writer(pool)
+            release_writer(pool, move held, true)
+            assert std.tasks.Task.join(move contender) == .Err(sql.Error.Transaction)
+            assert queued && queued_writers(pool) == 0
+        }
+    }
+}

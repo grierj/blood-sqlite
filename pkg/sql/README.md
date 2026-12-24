@@ -42,6 +42,10 @@ pub fn count_items() -> i64 needs { sql.Db } fails { sql.Error } {
 | `sql.pg.Open(config)`, `sql.pg.Pooled(pool)` | A PostgreSQL connection pool |
 | `sql.Recorder(dialect)` | A test double that records every call |
 
+`sql.Db` is shareable. Put one `sql.sqlite.Open` around the task scope so forked tasks and shareable worker layers can use `needs { sql.Db }` directly. Prefer sharing this pool over opening a database per task. Writers take turns in FIFO order on one connection.
+
+SQLite defaults to WAL and `synchronous: .Normal`. Use `sql.sqlite.Open(path, readers: 2, synchronous: .Full)` to add two WAL readers and request FULL syncs. With readers available, `sql.tx_with(.ReadOnly, ...)` holds a reader snapshot while the writer continues. See [SQLite options](sqlite/README.md) for rollback journals, hashing and checkout timeouts.
+
 ## Run queries
 
 A `sql"..."` string builds a query, and these methods run it. The same names exist as functions that take SQL text and a list of values, such as `sql.query_one<Item>("SELECT id, name FROM items WHERE id = ?", [sql.int(1)])`. In plain SQL text, write `?` for each value, or `?1`, `?2` to use one value twice.
@@ -175,7 +179,7 @@ Layers you can stack on any database:
 
 | Layer | Effect |
 |---|---|
-| `sql.ReadOnly` | Allows query calls and `TxMode.ReadOnly` transactions. Fails `exec`, `returning_*`, `exec_script` and other transactions with `Usage`. It doesn't read the SQL, so a write sent through `query_as` still runs |
+| `sql.ReadOnly` | Allows query calls and `TxMode.ReadOnly` transactions. Fails `exec`, `returning_*`, `exec_script` and other transactions with `Usage`. The middleware checks the call kind only. SQLite also checks the statement for writes inside a `TxMode.ReadOnly` transaction |
 | `sql.QueryBudget(max)` | Caps the number of queries in its scope |
 | `sql.SlowLog(threshold_ms)` | Logs queries that take at least `threshold_ms` to `std.Log` under `sql.slow` |
 
@@ -208,7 +212,8 @@ Layers you can stack on any database:
 | `Decode` | A value or row didn't match the target type |
 | `Transaction` | The transaction is closed, unknown or broken |
 | `MigrationMismatch { version }` | An applied migration changed |
-| `Usage` | The call was used wrongly |
+| `Usage` | The caller supplied invalid arguments, such as the wrong number of parameters |
+| `Unsupported` | The database engine does not implement the requested SQL feature |
 | `Internal` | An unexpected failure, such as a corrupt SQLite file or a full disk |
 
 ## More

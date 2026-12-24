@@ -76,6 +76,17 @@ priv fn new_statement(mut db: Database, move plan: PreparedSql, move values: Vec
     Statement { life, gate, owner, serial, retained: 0, state: .Ready, values, cells: [], plan }
 }
 
+/// Whether the prepared statement can run without writing the database.
+/// Includes transaction control and connection-local settings.
+pub fn Statement.is_read_only(st: Statement) -> bool {
+    if st.plan.writes { return false }
+    if st.plan.body is .Command(op) {
+        if op is .Vacuum | .Reindex | .Schema { return false }
+        if op is .Pragma(req) && req.writes() { return false }
+    }
+    true
+}
+
 pub fn Statement.parameter_count(st: Statement) -> u32 { st.plan.arity }
 @inline
 pub fn Statement.column_count(st: Statement) -> u32 {

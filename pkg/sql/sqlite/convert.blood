@@ -16,7 +16,7 @@ priv fn map_bs_error(e: bsqlite.Error) -> sql.Error {
         .IntegerOverflow => .Decode,
         .Transaction => .Transaction,
         .Usage => .Usage,
-        .Unsupported => .Usage,
+        .Unsupported => .Unsupported,
         .Ambiguous => .Usage,
         .Truncated => .Internal,
         .Corrupt => .Internal,
@@ -144,7 +144,11 @@ priv fn exec_bound_stmt(
     mut st: bsqlite.Statement,
     params: [sql.Val],
     mode: StmtMode,
+    read_only: bool,
 ) -> (sql.Rows, i64) needs { std.sys.Fs } fails { sql.Error } {
+    // Check the prepared plan, including writes submitted through Query and
+    // cached statements. SAVEPOINT, RELEASE and explicit tx endings stay legal.
+    if read_only && !st.is_read_only() { fail sql.Error.Transaction }
     if params.len() != st.parameter_count().to_u64() { fail sql.Error.Usage }
     for i in 0u64..params.len() {
         let ov = val_to_owned(params[i])?
@@ -176,10 +180,10 @@ priv fn exec_bound_stmt(
 
 /// Prepare, bind, and step a statement, canceling on failure and finishing on success.
 /// `Rows` returns populated `sql.Rows` and `0`; `Exec` discards rows and returns `db.changes()`.
-priv fn run_stmt(mut db: bsqlite.Database, query: str, params: [sql.Val], mode: StmtMode) -> (sql.Rows, i64) needs { std.sys.Fs } fails { sql.Error } {
+priv fn run_stmt(mut db: bsqlite.Database, query: str, params: [sql.Val], mode: StmtMode, read_only: bool) -> (sql.Rows, i64) needs { std.sys.Fs } fails { sql.Error } {
     if params.len() > MAX_PARAMS { fail sql.Error.Usage }
     let st = try { db.prepare(query)? } catch { e => fail map_bs_error_for(db, e) }
-    let ran: Result<(sql.Rows, i64), sql.Error> = try exec_bound_stmt(mut db, mut st, params, mode)
+    let ran: Result<(sql.Rows, i64), sql.Error> = try exec_bound_stmt(mut db, mut st, params, mode, read_only)
     match move ran {
         .Err(e) => {
             let _ = end_stmt(bsqlite.Statement.cancel(move st, mut db))
@@ -200,13 +204,13 @@ priv fn run_stmt(mut db: bsqlite.Database, query: str, params: [sql.Val], mode: 
 /// On failure (such as a mid-drain UTF-8 `Decode` error on `RETURNING`), cancels the statement so
 /// any pending draining write boundary is rolled back instead of committed.
 priv fn stmt_query_rows(mut db: bsqlite.Database, query: str, params: [sql.Val]) -> sql.Rows needs { std.sys.Fs } fails { sql.Error } {
-    let (rows, _) = run_stmt(mut db, query, params, .Rows)?
+    let (rows, _) = run_stmt(mut db, query, params, .Rows, false)?
     rows
 }
 
 /// Prepare, bind, and drain a single statement, returning `Database.changes()`.
 priv fn stmt_exec(mut db: bsqlite.Database, query: str, params: [sql.Val]) -> i64 needs { std.sys.Fs } fails { sql.Error } {
-    let (_, changes) = run_stmt(mut db, query, params, .Exec)?
+    let (_, changes) = run_stmt(mut db, query, params, .Exec, false)?
     changes
 }
 

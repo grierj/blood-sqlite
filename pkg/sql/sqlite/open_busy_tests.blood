@@ -275,11 +275,9 @@ priv fn probe_writer_until_err(
         let err: Option<sql.Error> = provide { Fs.Probe } {
             let attempt = try open_and_configure_writer_until(
                 path,
-                busy_ms,
+                OpenOptions { busy_ms },
                 deadline,
                 DEFAULT_STMT_CACHE_CAP,
-                false,
-                .None,
             )
             match move attempt {
                 .Ok((c, _)) => {
@@ -541,7 +539,7 @@ test "sql.sqlite.Open enforces zero and expired deadlines without retrying or le
                         let (ch, n) = populate_readers(
                             "/wal_zero.db",
                             2,
-                            5_000,
+                            OpenOptions { busy_ms: 5_000 },
                             dl,
                             DEFAULT_STMT_CACHE_CAP,
                         )
@@ -559,7 +557,7 @@ test "sql.sqlite.Open enforces zero and expired deadlines without retrying or le
                     let (ch, n) = populate_readers(
                         "/wal_zero.db",
                         2,
-                        5_000,
+                        OpenOptions { busy_ms: 5_000 },
                         1,
                         DEFAULT_STMT_CACHE_CAP,
                     )
@@ -642,7 +640,7 @@ test "sql.sqlite.Open retries exact faults, avoids rollback reopen, and applies 
                         let (ch, n) = populate_readers(
                             "/wal_readers.db",
                             2,
-                            2_345,
+                            OpenOptions { busy_ms: 2_345 },
                             open_deadline_ns(5_000),
                             DEFAULT_STMT_CACHE_CAP,
                         )
@@ -785,7 +783,7 @@ test "sql.sqlite.Open real-time timeout smoke checks and shared writer-reader bu
                     let (ch, n) = populate_readers(
                         "/rt_wal.db",
                         2,
-                        40,
+                        OpenOptions { busy_ms: 40 },
                         open_deadline_ns(40),
                         DEFAULT_STMT_CACHE_CAP,
                     )
@@ -845,7 +843,7 @@ test "sql.sqlite.Open does not retry non-Busy errors or caller body failures" {
         assert s_eio.opens > 0 && s_eio.opens == s_eio.closes
 
         let (e_nosys, s_nosys) = probe_open_err("/err.db", 5_000, .LockErrno(std.os.ENOSYS))
-        assert e_nosys == .Some(.Usage) && s_nosys.locks == 1
+        assert e_nosys == .Some(.Unsupported) && s_nosys.locks == 1
         assert s_nosys.opens > 0 && s_nosys.opens == s_nosys.closes
 
         let (e_deny, s_deny) = probe_open_err("/err.db", 5_000, .DenyRwOpen)

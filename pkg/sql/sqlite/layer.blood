@@ -28,11 +28,22 @@ priv fn mem_pool_close(move p: Pool) {
     provide { std.sys.Fs.Empty } { pool_close(move p) }
 }
 
+/// Writer durability setting for `PRAGMA synchronous`.
+@derive(Copy, Eq, Show)
+pub enum SyncMode { Off, Normal, Full, Extra }
+
+/// File journal format selected before opening any readers.
+@derive(Copy, Eq, Show)
+pub enum JournalMode { Wal, Delete }
+
+priv fn show_hash_key(key: Option<std.crypto.SipKey>, mut s: str) {
+    s.push(if key is .Some { "Some(<redacted>)" } else { "None" })
+}
+
 /// Configuration options for `Open`.
 /// Pass fields as trailing labeled arguments (`sql.sqlite.Open(path, readers: 4, busy_ms: 2_000)`,
 /// `trusted: true`, `scratch: .Some(dir)`), omit any field for its default, or pass `.{}` for all
 /// defaults.
-@derive(Eq, Show)
 pub struct OpenOptions {
     /// Read-only WAL reader connections (`0` uses the single writer).
     pub readers: u64 = 0u64,
@@ -59,12 +70,17 @@ pub struct OpenOptions {
     /// empty `""` selects the DB parent; embedded NUL fails `sql.Error.Usage`). Preserved across
     /// poisoned-writer replacement.
     pub scratch: Option<str> = .None,
+    /// Sync policy applied to the writer on every open.
+    pub synchronous: SyncMode = .Normal,
+    /// DELETE mode uses only the writer, even when readers were requested.
+    pub journal_mode: JournalMode = .Wal,
+    /// Key for query hash tables. The default uses an all-zero key.
+    pub hash_key: Option<std.crypto.SipKey> = .None,
 }
 
 /// Configuration options for `MemoryWith`.
 /// Pass fields as trailing labeled arguments (`sql.sqlite.MemoryWith(busy_ms: 100, stmt_cache: .Off)`
 /// or `sql.sqlite.MemoryWith(migrations: migs)`), omit any field for its default, or pass `.{}`.
-@derive(Eq, Show)
 pub struct MemoryOptions {
     /// SQLite `busy_timeout` and pool checkout wait in milliseconds (defaults to `DEFAULT_BUSY_TIMEOUT_MS`).
     pub busy_ms: u64 = DEFAULT_BUSY_TIMEOUT_MS,
@@ -73,17 +89,53 @@ pub struct MemoryOptions {
     pub stmt_cache: sql.StmtCache = .Lru { cap: DEFAULT_STMT_CACHE_CAP },
     /// Optional forward-only migrations applied via `sql.migrate` before entering the scope.
     pub migrations: Vec<sql.Migration> = [],
+    /// Key for query hash tables. The default uses an all-zero key.
+    pub hash_key: Option<std.crypto.SipKey> = .None,
 }
 
-priv fn pool_open_options(path: str, options: OpenOptions) -> Pool needs { std.sys.Fs } fails { sql.Error } {
-    let cap: u64 = options.stmt_cache.cap()?
-    pool_open_with_cache(path, options.readers, options.busy_ms, cap, options.trusted, options.scratch)?
+// SipKey is opaque and implements neither Eq nor Show. Compare two independent
+// probes for option equality and never include key material in diagnostics.
+priv fn same_key(a: Option<std.crypto.SipKey>, b: Option<std.crypto.SipKey>) -> bool {
+    let .Some(x) = a else { return b is .None }
+    let .Some(y) = b else { return false }
+    x.hash24([0]) == y.hash24([0]) && x.hash24([1]) == y.hash24([1])
+}
+
+impl std.Show for OpenOptions {
+    fn show(x: OpenOptions, mut s: str) {
+        s.push("OpenOptions { readers: ${x.readers}, busy_ms: ${x.busy_ms}, stmt_cache: ${x.stmt_cache}, trusted: ${x.trusted}, scratch: ${x.scratch}, synchronous: ${x.synchronous}, journal_mode: ${x.journal_mode}, hash_key: ")
+        show_hash_key(x.hash_key, mut s)
+        s.push(" }")
+    }
+}
+
+impl std.Show for MemoryOptions {
+    fn show(x: MemoryOptions, mut s: str) {
+        s.push("MemoryOptions { busy_ms: ${x.busy_ms}, stmt_cache: ${x.stmt_cache}, migrations: ${x.migrations}, hash_key: ")
+        show_hash_key(x.hash_key, mut s)
+        s.push(" }")
+    }
+}
+
+impl std.Eq for OpenOptions {
+    fn eq(a: OpenOptions, b: OpenOptions) -> bool {
+        a.readers == b.readers && a.busy_ms == b.busy_ms && a.stmt_cache == b.stmt_cache &&
+            a.trusted == b.trusted && a.scratch == b.scratch && a.synchronous == b.synchronous &&
+            a.journal_mode == b.journal_mode && same_key(a.hash_key, b.hash_key)
+    }
+}
+
+impl std.Eq for MemoryOptions {
+    fn eq(a: MemoryOptions, b: MemoryOptions) -> bool {
+        a.busy_ms == b.busy_ms && a.stmt_cache == b.stmt_cache &&
+            a.migrations == b.migrations && same_key(a.hash_key, b.hash_key)
+    }
 }
 
 priv fn mem_pool_open_options(options: MemoryOptions) -> Pool needs { std.sys.Clock } fails { sql.Error } {
     let cap: u64 = options.stmt_cache.cap()?
     provide { std.sys.Fs.Empty } {
-        let pool: Pool = pool_open_memory_with_cache(options.busy_ms, cap)?
+        let pool: Pool = pool_open_memory_with_key(options.busy_ms, cap, options.hash_key)?
         errdefer pool_close(move pool)
         if options.migrations.len() > 0u64 {
             let _ = pool_migrate(pool, options.migrations.view_of())?
@@ -92,11 +144,11 @@ priv fn mem_pool_open_options(options: MemoryOptions) -> Pool needs { std.sys.Cl
     }
 }
 
-/// File-backed SQLite layer configured via `OpenOptions` (WAL, `synchronous = NORMAL`,
+/// File-backed SQLite layer configured via `OpenOptions` (defaults to WAL, `synchronous = NORMAL`,
 /// `foreign_keys = ON`, supporting trailing labeled arguments such as
 /// `sql.sqlite.Open(path, readers: 4, busy_ms: 2_000)` as well as partial overrides and `.{}`).
 /// `readers == 0` uses a single writer; `readers > 0` adds read-only WAL connections (falling back
-/// to the writer outside Linux/macOS, when WAL is unavailable, or when the file is not yet
+/// to the writer in DELETE mode, outside Linux/macOS, when WAL is unavailable, or when the file is not yet
 /// materialized). Provides both `sql.Db` and `Sqlite`, and closes the pool cleanly on `provide`
 /// exit (rolling back any uncommitted transaction best-effort). Requires `std.sys.Clock` and
 /// stamps each connection's UTC wall clock from `std.sys.Clock.wall()` before each `run` statement,
@@ -147,7 +199,7 @@ pub layer Memory: sql.Db, Sqlite needs { std.sys.Clock } fails { sql.Error } {
 }
 
 /// Fresh isolated in-memory SQLite database configured via `MemoryOptions` (custom `busy_ms`,
-/// `stmt_cache`, and optional initial `migrations` applied via `sql.migrate` before entering the
+/// `stmt_cache`, `hash_key`, and optional initial `migrations` applied via `sql.migrate` before entering the
 /// scope). If any migration fails, the database is closed before returning the error. Requires no
 /// `std.sys.Fs` capability; requires `std.sys.Clock` to stamp the UTC wall clock from
 /// `std.sys.Clock.wall()` before each `run` statement, `run_batch` operation, writer pragma query,

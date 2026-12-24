@@ -99,5 +99,6 @@ pub enum Error {
     Transaction,
     MigrationMismatch { version: i64 },
     Usage,
+    Unsupported,
     Internal,
 }

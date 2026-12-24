@@ -174,7 +174,7 @@ priv fn check_error_and_mode_zero_alloc() -> bool {
         && map_bs_error(.IntegerOverflow) == .Decode
         && map_bs_error(.Transaction) == .Transaction
         && map_bs_error(.Usage) == .Usage
-        && map_bs_error(.Unsupported) == .Usage
+        && map_bs_error(.Unsupported) == .Unsupported
         && map_bs_error(.Ambiguous) == .Usage
         && map_bs_error(.Truncated) == .Internal
         && map_bs_error(.Corrupt) == .Internal
@@ -1366,7 +1366,7 @@ test "Sqlite peer service provides begin_immediate, pragmas, rowid, changes, and
 
             assert err_of(try Sqlite.pragma_i64("encoding")) == .Some(sql.Error.Decode)
             assert err_of(try Sqlite.pragma_str("user_version")) == .Some(sql.Error.Decode)
-            assert err_of(try Sqlite.pragma_i64("no_such_pragma")) == .Some(sql.Error.Usage)
+            assert err_of(try Sqlite.pragma_i64("no_such_pragma")) == .Some(sql.Error.Unsupported)
             assert err_of(try Sqlite.pragma_i64("bad; pragma")) == .Some(sql.Error.Usage)
             assert err_of(try Sqlite.pragma_str("bad.name")) == .Some(sql.Error.Usage)
             assert err_of(try Sqlite.pragma_exec("")) == .Some(sql.Error.Usage)
@@ -2406,12 +2406,12 @@ test "Pool preserves trusted admission skip and scratch directory across writer 
         {
             let dp = pool_open("/defaults_pool.db", 0u64, 250u64)?
             defer pool_close(move dp)
-            assert !dp.trusted && dp.scratch is .None
+            assert !dp.options.trusted && dp.options.scratch is .None
         }
         {
             let mp = pool_open_memory(250u64)?
             defer pool_close(move mp)
-            assert !mp.trusted && mp.scratch is .None
+            assert !mp.options.trusted && mp.options.scratch is .None
         }
 
         // Seed a checkpointed WAL DB, then set freelist_pages = 1 with freelist_trunk = 0 so
@@ -2444,13 +2444,13 @@ test "Pool preserves trusted admission skip and scratch directory across writer 
         {
             let tp = pool_open_options("/trusted_fl.db", OpenOptions { trusted: true, scratch: .Some("/scratch_keep"), busy_ms: 250u64 })?
             defer pool_close(move tp)
-            assert tp.trusted && tp.scratch == .Some("/scratch_keep")
+            assert tp.options.trusted && tp.options.scratch == .Some("/scratch_keep")
             let before = pool_rows_at(tp, .Auto, .Query, "SELECT body FROM items WHERE id = 1", [], 0u64)?
             assert before.items.len() == 1u64 && before.items[0u64].vals[0u64] == sql.text("seed")
 
             let dirty = acquire_writer(tp)?
             release_writer(tp, move dirty, true)
-            assert !is_poisoned(tp) && tp.trusted && tp.scratch == .Some("/scratch_keep")
+            assert !is_poisoned(tp) && tp.options.trusted && tp.options.scratch == .Some("/scratch_keep")
 
             let after = pool_rows_at(tp, .Auto, .Query, "SELECT body FROM items WHERE id = 1", [], 0u64)?
             assert after.items.len() == 1u64 && after.items[0u64].vals[0u64] == sql.text("seed")
@@ -2460,7 +2460,7 @@ test "Pool preserves trusted admission skip and scratch directory across writer 
         {
             let sp = pool_open_options("/scratch_spill.db", OpenOptions { trusted: true, scratch: .Some("/scratch_keep"), busy_ms: 250u64 })?
             defer pool_close(move sp)
-            assert sp.trusted && sp.scratch == .Some("/scratch_keep")
+            assert sp.options.trusted && sp.options.scratch == .Some("/scratch_keep")
             pool_exec_script(sp, "CREATE TABLE blobs(id INTEGER PRIMARY KEY, body TEXT)")?
 
             let chunk = std.bytes.Bytes.with_capacity(5120u64)
@@ -2476,7 +2476,7 @@ test "Pool preserves trusted admission skip and scratch directory across writer 
             std.sys.Fs.remove_tree("/scratch_keep")?
             let dirty_s = acquire_writer(sp)?
             release_writer(sp, move dirty_s, true)
-            assert !is_poisoned(sp) && sp.trusted && sp.scratch == .Some("/scratch_keep")
+            assert !is_poisoned(sp) && sp.options.trusted && sp.options.scratch == .Some("/scratch_keep")
 
             assert err_of(try pool_rows_at(sp, .Auto, .Returning, "UPDATE blobs SET id = id WHERE id >= 1 RETURNING id, body", [], 0u64)) == .Some(sql.Error.Connection)
 

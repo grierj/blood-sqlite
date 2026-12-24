@@ -33,6 +33,8 @@ priv linear struct StmtCache {
 priv linear struct Conn {
     priv db: bsqlite.Database,
     priv cache: StmtCache,
+    priv reader: Option<u64> = .None,
+    priv read_only: bool = false,
 }
 
 priv fn stmt_cache_new(cap: u64) -> StmtCache {
@@ -223,7 +225,7 @@ priv fn run_stmt_cached(
 ) -> (sql.Rows, i64) needs { std.sys.Fs } fails { sql.Error } {
     if params.len() > MAX_PARAMS { fail sql.Error.Usage }
     if stmt_id == 0u64 || conn.cache.cap == 0u64 {
-        return run_stmt(mut conn.db, query, params, mode)?
+        return run_stmt(mut conn.db, query, params, mode, conn.read_only)?
     }
     let st = match move stmt_cache_take(mut conn.cache, stmt_id, query) {
         .Some(cached) => move cached,
@@ -232,7 +234,7 @@ priv fn run_stmt_cached(
             try { conn.db.prepare(query)? } catch { e => fail map_bs_error_for(conn.db, e) }
         }
     }
-    let ran: Result<(sql.Rows, i64), sql.Error> = try exec_bound_stmt(mut conn.db, mut st, params, mode)
+    let ran: Result<(sql.Rows, i64), sql.Error> = try exec_bound_stmt(mut conn.db, mut st, params, mode, conn.read_only)
     match move ran {
         .Err(e) => { cancel_stmt(move st, mut conn.db); fail e }
         .Ok(out) => {
