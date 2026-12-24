@@ -205,6 +205,10 @@ priv fn push_proj(mut p: Pager, q: Query, row: RowView, e: ExprId, tail: RowTail
             }
         }
     }
+    push_local_proj(q, row, e, mut tmp, mut out)?
+}
+
+priv fn push_local_proj(q: Query, row: RowView, e: ExprId, mut tmp: std.bytes.Bytes, mut out: Output) needs { std.sys.Fs } fails { Error } {
     let v: Val = eval_expr(q, row, e, mut tmp)?
     let buf: Buf = row.buf(q, tmp)
     if is_text(v) { put_bytes(mut out, until_nul(val_bytes(v, buf)))? }
@@ -272,22 +276,25 @@ priv fn no_tail() -> RowTail {
     RowTail { over: false, first: 0, local: 0, total: 0, avail: 0 }
 }
 
-/// One row, a table cursor and a join all enter the same pipeline here.
-priv fn emit(mut p: Pager, q: Query, row: RowView, tail: RowTail, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
-    acc.tmp.clear()
-    if q.filter is .Some(fe) {
-        let matched: bool = predicate(q, row, fe, mut acc.tmp)? is .True
-        acc.tmp.clear()
-        if !matched { return }
-    }
+/// The filter always reads the table record, including on secondary probes.
+priv fn passes_filter(q: Query, row: RowView, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
+    tmp.clear()
+    let .Some(fe) = q.filter else { return true }
+    let matched = predicate(q, row, fe, mut tmp)? is .True
+    tmp.clear()
+    matched
+}
+
+/// Admit a matching row. Only streaming output still needs the payload.
+priv fn begin_emit(q: Query, row: RowView, mut acc: Acc, mut out: Output) -> bool needs { std.sys.Fs } fails { Error } {
     acc.seen += 1
     if q.has_agg {
         emit_group(q, row, mut acc.tmp, mut acc.buckets)?
-        return
+        return false
     }
     if has_win(q) {
         win_push_row(row, row.buf(q, acc.tmp), acc.seen, mut acc.results.win)?
-        return
+        return false
     }
     if !q.stream {
         if q.order.len() == 0 && !q.distinct && acc.seen <= q.skip_proj {
@@ -299,21 +306,40 @@ priv fn emit(mut p: Pager, q: Query, row: RowView, tail: RowTail, mut acc: Acc, 
             let cap: u64 = if n > std.u64.MAX - q.offset { std.u64.MAX } else { q.offset + n }
             if acc.results.rows.len() + acc.results.skipped >= cap { acc.stopped = true }
         }
-        return
+        return false
     }
-    if acc.seen <= q.offset { return }
+    if acc.seen <= q.offset { return false }
     if acc.visible == 0 && acc.header { put_header(q, mut out)? }
-    if tail.over {
-        acc.overflow.restart(tail)
-        if q.cols.len() > 1 { acc.overflow.head = tail.first }
+    true
+}
+
+priv fn end_stream(q: Query, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    put_byte(mut out, '\n')?
+    acc.visible += 1
+    if q.limit is .Some(limit) && acc.visible == limit { acc.stopped = true }
+}
+
+/// No pager access while the record is borrowed from a pool frame.
+priv fn emit_local_match(q: Query, row: RowView, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    if !begin_emit(q, row, mut acc, mut out)? { return }
+    for k in 0..q.cols.len() {
+        if k > 0 { put_byte(mut out, '\t')? }
+        push_local_proj(q, row, q.cols[k].expr, mut acc.tmp, mut out)?
     }
+    end_stream(q, mut acc, mut out)?
+}
+
+priv fn emit(mut p: Pager, q: Query, row: RowView, tail: RowTail, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    if !passes_filter(q, row, mut acc.tmp)? { return }
+    if !tail.over { return emit_local_match(q, row, mut acc, mut out)? }
+    if !begin_emit(q, row, mut acc, mut out)? { return }
+    acc.overflow.restart(tail)
+    if q.cols.len() > 1 { acc.overflow.head = tail.first }
     for k in 0..q.cols.len() {
         if k > 0 { put_byte(mut out, '\t')? }
         push_proj(mut p, q, row, q.cols[k].expr, tail, mut acc.overflow, mut acc.num, mut acc.tmp, mut out)?
     }
-    put_byte(mut out, '\n')?
-    acc.visible += 1
-    if q.limit is .Some(limit) && acc.visible == limit { acc.stopped = true }
+    end_stream(q, mut acc, mut out)?
 }
 
 struct ScanBuffers {
@@ -741,15 +767,63 @@ pub fn plan_text(p: Plan) -> str {
     }
 }
 
-/// Branch pages stay in the shared pool; only the landing leaf is copied.
+/// A borrowed seek reuses the last proven leaf through the pager memo.
+/// Overflow is the only case where the row must outlive another page fetch.
 priv fn scan_rowids(mut p: Pager, rowids: [i64], q: Query, t: TableRef, index: bool, mut b: ScanBuffers, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
     let u = usable(p)
+    let sql = live_sql(p)
+    let fast: Option<FastAggPlan> = if p.fast_paths && q.has_agg && q.group_by.len() == 0 && !q.needs_sample &&
+        !q.has_per_row_sub && !q.defer_key_err && q.defer_filter is .None {
+        fast_agg_plan(q, t)
+    } else { .None }
+    let fields = LocalFields.empty()
+    let regs = [IntAcc {}; 8]
+    let held = fast is .Some && q.agg_args.len() <= 8 && acc.buckets.groups.is_empty()
+    let hits: Vec<GsEntry> = []
     for target in rowids {
         if acc.stopped { break }
-        if seek_cell(mut p, t.root, target, mut b.page)? is .Some(hit) {
-            emit_record(mut p, q, t, b.page.view_range(0, u), hit.cell, mut b.rec, mut b.bytes, mut acc, mut out)?
-        } else if index { fail Error.Corrupt }
+        match seek_local_rowid(mut p, t.root, target)? {
+            .Missing => if index { fail Error.Corrupt },
+            .Local(payload) => {
+                if fast is .Some(plan) {
+                    if plan.need > 0 { fields.read(payload, plan.need)? }
+                    // Exact rowid conjuncts live in the range, outside test().
+                    let range = plan.filter.base.range
+                    if target < range.lo || target > range.hi { continue }
+                    acc.tmp.clear()
+                    if plan.filter.test(q, fields, payload, target, mut acc.tmp)? is .Some(matched) {
+                        if !matched { continue }
+                        // Ungrouped fast_agg_row cannot bail. Mixed numeric
+                        // states spill into the same buckets as generic rows.
+                        let _ = fast_agg_row(q, t, plan, fields, payload, target, mut held,
+                            mut regs, mut hits, mut b.rec, mut acc.buckets)?
+                        acc.seen += 1
+                        continue
+                    }
+                }
+                if q.need > 0 { rec_fill(payload, q.need, mut b.rec)? }
+                let row = RowView { table: t, payload, rowid: target, types: b.rec.types.view_of(),
+                    offsets: b.rec.offs.view_of(), aggs: [], values: [], sql }
+                if !passes_filter(q, row, mut acc.tmp)? { continue }
+                if held { flush_rowid_regs(regs, mut held, mut acc.buckets) }
+                emit_local_match(q, row, mut acc, mut out)?
+            }
+            .Overflow(hit) => {
+                b.page.clear()
+                b.page.push_bytes(page_view(p, hit.ticket)?)
+                if held { flush_rowid_regs(regs, mut held, mut acc.buckets) }
+                emit_record(mut p, q, t, b.page.view_range(0, u), hit.cell, mut b.rec, mut b.bytes, mut acc, mut out)?
+            }
+        }
     }
+    if held { flush_rowid_regs(regs, mut held, mut acc.buckets) }
+}
+
+priv fn flush_rowid_regs(regs: [IntAcc; 8], mut held: bool, mut buckets: Buckets) {
+    if buckets.groups.len() > 0 {
+        release_terms(regs, buckets.groups[0].aggs.len(), mut buckets.groups[0])
+    }
+    held = false
 }
 
 priv fn scan_point(mut p: Pager, q: Query, t: TableRef, target: i64, mut b: ScanBuffers, mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
@@ -932,12 +1006,12 @@ priv fn scan_physical_probe(mut p: Pager, q: Query, t: TableRef, s: Schema, inde
     match move probed {
         .Empty(range) => .Done(Plan.RowidRange(range)),
         .Point(key) => {
-            let b = scan_buffers(p)
+            let b = ScanBuffers.empty()
             .Done(scan_point(mut p, q, t, key, mut b, mut acc, mut out)?)
         }
         .Rowids { ids, plan, root, trimmed, cap } => {
             acc.plan_index = index_name_for_root(s, root)
-            let b = scan_buffers(p)
+            let b = ScanBuffers.empty()
             scan_rowids(mut p, ids.view_of(), q, t, true, mut b, mut acc, mut out)?
             if trimmed && ids.len() == cap && acc.seen < ids.len() { fail Error.Corrupt }
             .Done(plan)
@@ -994,6 +1068,90 @@ priv fn count_fetch(mut p: Pager, pgno: u32, limit: u64, gen: u64) -> (Ticket, b
     (fetch_miss(mut p, PageId { raw: pgno }, .Current, .Scan, gen)?, true)
 }
 
+/// Map a stored table slot to its field in the index. The validated integer
+/// suffix is already available as RowView.rowid, including for an IPK alias.
+priv fn cover_column(q: Query, t: TableRef, keys: [IndexKey], e: ExprId, mut slots: Vec<(u64, u64)>) -> bool {
+    let ci = match q.exprs[e.raw].kind {
+        .Rowid => return true,
+        .Col(c) => c,
+        _ => return false,
+    }
+    if is_rowid_col(t, ci) { return true }
+    if ci.to_u64() >= t.cols.len || t.cols[ci].generated_virtual || t.cols[ci].slot < 0 { return false }
+    for i in 0..keys.len {
+        if keys[i].column == ci {
+            slots.push((t.cols[ci].slot.to_u64(), i))
+            return true
+        }
+    }
+    false
+}
+
+/// Called only for a top-level, trusted rowid table. Prove coverage before
+/// opening the cursor. Only a fully enforced predicate may bypass emit's
+/// table filter. Keep normal aggregation, projection budgets and delivery.
+priv fn try_covering_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ix: IndexPlan, mode: Run,
+                           hash_key: std.crypto.SipKey, mut rel: Relation, mut out: Output) -> Option<Outcome> needs { std.sys.Fs } fails { Error } {
+    if !(ix.tail is .Rowid) || !ix.all_stripped || has_second_phase(ix) { return .None }
+    if q.sources.len() != 1 || q.sources[0].hint is .Table || q.arms.len() > 0 || q.value_rows.len() > 0 ||
+        q.defer_filter is .Some || q.defer_key_err || q.bad_limit is .Some || q.distinct || has_win_syntax(q) ||
+        q.group_by.len() > 0 || q.having is .Some || q.order.len() > 0 || q.row_order is .Some ||
+        q.needs_sample || has_clock_defaults(q, t) || query_uses_generated(t, q) { return .None }
+    let .Some(keys) = plan_index_keys(s, q, ix) else { return .None }
+    if keys.len != ix.arity { return .None }
+    let slots: Vec<(u64, u64)> = []
+    if q.has_agg {
+        for col in q.cols {
+            if !(q.exprs[col.expr.raw].kind is .Agg) { return .None }
+        }
+        for spec in q.agg_args {
+            if spec.distinct || spec.filter is .Some || spec.separator is .Some || spec.func is .Concat { return .None }
+            if spec.arg is .Some(e) {
+                if !cover_column(q, t, keys, e, mut slots) { return .None }
+            } else if !(spec.func is .Count) { return .None }
+        }
+        if q.agg_args.len() == 1 && q.agg_args[0].arg is .None && q.cols.len() == 1 &&
+            q.limit is .None && q.offset == 0 {
+            let n = count_index_eq(mut p, ix, q.lits.view_of())?
+            let done = emit_count_star(q, mode, n, mut rel, mut out)?
+            if !is_count_star_eq(q, ix) { done.plan = index_plan(ix) }
+            done.plan_index = index_name_for_root(s, ix.root)
+            return .Some(move done)
+        }
+    } else {
+        for col in q.cols {
+            if !cover_column(q, t, keys, col.expr, mut slots) { return .None }
+        }
+    }
+    let acc = accumulator_with_key(q, mode.header, hash_key)
+    acc.plan_index = index_name_for_root(s, ix.root)
+    let need = 0u64
+    let width = 0u64
+    for (dst, src) in slots {
+        need = std.num.max(need, src + 1)
+        width = std.num.max(width, dst + 1)
+    }
+    let types = Vec.filled(width, 0u64)
+    let offsets = Vec.filled(width, 0u64)
+    let rec = Rec { types: [], offs: [], body: 0 }
+    scan_rowid_index(mut p, ix, q.lits.view_of(), |payload, rowid| {
+        if need > 0 {
+            rec_fill(payload, need, mut rec)?
+            if rec.types.len() < need { fail Error.Corrupt }
+            for (dst, src) in slots {
+                types[dst] = rec.types[src]
+                offsets[dst] = rec.offs[src]
+            }
+        }
+        let row = RowView { table: t, payload, rowid, types: types.view_of(), offsets: offsets.view_of(),
+            aggs: [], values: [], sql: q.sql }
+        acc.tmp.clear()
+        emit_local_match(q, row, mut acc, mut out)?
+        !acc.stopped
+    })?
+    .Some(finish(q, t, index_plan(ix), mode, move acc, mut rel, mut out)?)
+}
+
 /// Whether `q` is a bare single-table `SELECT COUNT(*)` whose entire `WHERE`
 /// predicate is enforced by a single-phase, non-NULL equality prefix on `plan`.
 /// Callers must gate use on trusted secondary-index consistency.
@@ -1023,25 +1181,17 @@ priv fn is_count_star_eq(q: Query, plan: IndexPlan) -> bool {
     }
 }
 
-/// Counts index entries matching a single-phase equality prefix without
+/// Counts index entries matching a single-phase equality or range without
 /// fetching table rows. Rejects two-phase plans with `Error.Unsupported`.
 /// Callers must gate use on trusted secondary-index consistency.
 priv fn count_index_eq(mut p: Pager, plan: IndexPlan, lits: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
     if has_second_phase(plan) { fail Error.Unsupported }
-    let eff = plan_for_phase(plan, 0)
-    let c: IndexCursor = IndexCursor.open_borrowed(p, plan.root, .Some(eff))
-    let slots: Vec<u64> = []
-    let target: Vec<OwnedVal> = []
-    let total: u64 = 0
-    let max_total: u64 = 0x7fff_ffff_ffff_ffffu64
-    loop {
-        let .Some(i) = c.next(mut p, lits)? else { break }
-        let (ord, rowid) = c.entry(mut p, i, eff, lits, slots.view_of(), mut target)?
-        if ord is .Greater { break }
-        if ord is .Less || (plan.tail is .Rowid && rowid is .None) { fail Error.Corrupt }
-        if total == max_total { fail Error.IntegerOverflow }
+    let total = 0u64
+    scan_rowid_index(mut p, plan, lits, |_, _| {
+        if total == std.i64.MAX.to_u64() { fail Error.IntegerOverflow }
         total += 1
-    }
+        true
+    })?
     total
 }
 

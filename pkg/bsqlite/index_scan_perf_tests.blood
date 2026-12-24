@@ -2566,3 +2566,135 @@ test "a budgeted probe retries the selective index in either creation order" {
         }
     }
 }
+
+test "borrowed index probes recheck stale keys, reject missing rowids, and restrict coverage to trusted top-level reads" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/probe.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v INT);
+                CREATE INDEX kv ON t(k,v); INSERT INTO t VALUES (1,7,10),(3,8,20),(5,7,31)")?
+        }
+        let root = isp_index_root("/probe.db", "kv")?
+        let agg = "SELECT count(*),sum(v) FROM t WHERE k=7 AND v BETWEEN 10 AND 30"
+        let proj = "SELECT id,v FROM t WHERE k=7 AND v BETWEEN 10 AND 30"
+        for dangling in [false, true] {
+            let img = std.sys.Fs.read("/probe.db")?
+            let rows: Vec<WriteRow> = [
+                WriteRow { id: 1, vals: [.Int(7), .Int(10)] },
+                WriteRow { id: if dangling { 2 } else { 3 }, vals: [.Int(7), .Int(20)] },
+                WriteRow { id: 5, vals: [.Int(7), .Int(30)] },
+            ]
+            pack_tree(mut img, 512, root, .Index, rows, [], [0, 1, -2])?
+            std.sys.Fs.write("/stale.db", img)?
+            {
+                let db = Database.open("/stale.db")?
+                defer Database.close(move db)
+                if dangling {
+                    assert isp_is_corrupt(mut db, agg)
+                    assert isp_is_corrupt(mut db, proj)
+                } else {
+                    assert isp_query_tsv(mut db, agg)?.0 == "1\t10\n"
+                    assert isp_query_tsv(mut db, proj)?.0 == "1\t10\n"
+                }
+            }
+            if !dangling {
+                // Deliberately inconsistent fixture distinguishes a covering
+                // read from a table probe even if both report the same plan.
+                let db = Database.open_writer_trusted("/stale.db", "")?
+                defer Database.close(move db)
+                assert isp_query_tsv(mut db, agg)?.0 == "3\t60\n"
+                assert isp_query_tsv(mut db, proj)?.0 == "1\t10\n3\t20\n5\t30\n"
+                assert isp_query_tsv(mut db, "SELECT sum(v) FROM ($proj)")?.0 == "10\n"
+                assert isp_query_tsv(mut db, "$proj ORDER BY id")?.0 == "1\t10\n"
+                assert isp_query_tsv(mut db, "$agg AND id>1")?.0 == "0\t\n"
+                let _ = db.exec("PRAGMA bsqlite_fast_paths=0")?
+                assert isp_query_tsv(mut db, agg)?.0 == "1\t10\n"
+                assert isp_query_tsv(mut db, proj)?.0 == "1\t10\n"
+            }
+        }
+    }
+}
+
+test "trusted covering scans preserve aggregate states, rowid aliases, typed and TSV output" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer_trusted("/cover.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512;
+            CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, n INT, x REAL, s TEXT, b BLOB);
+            CREATE INDEX cover ON t(k,n DESC,x,s,b);
+            INSERT INTO t VALUES (2,7,10,2,'two',x'4142'),(4,7,20,NULL,'four',x'00ff'),
+                (6,7,30,3.5,'six',NULL),(8,8,20,42,'eight',NULL);
+            CREATE TABLE sums(k INT, seq INT, v);
+            CREATE INDEX sv ON sums(k,seq,v);
+            INSERT INTO sums VALUES(1,1,9223372036854775807),(1,2,1),
+                (2,1,1.0e20),(2,2,1.0),(2,3,-1.0e20)")?
+        let agg = "SELECT count(*),count(x),sum(x),total(x),avg(x),min(x),max(x),sum(n),sum(rowid),max(id) FROM t WHERE k=7"
+        let (got, plan) = isp_query_tsv(mut db, "$agg AND n BETWEEN 10 AND 30")?
+        assert got == "3\t2\t5.5\t5.5\t2.75\t2.0\t3.5\t60\t12\t6\n"
+        assert plan is .IndexRange
+        assert isp_query_tsv(mut db, "$agg AND n>30")?.0 == "0\t0\t\t0.0\t\t\t\t\t\t\n"
+        assert (try db.query("SELECT sum(v) FROM sums WHERE k=1")) is .Err(.IntegerOverflow)
+        assert isp_query_tsv(mut db, "SELECT sum(v),total(v) FROM sums WHERE k=2")?.0 == "1.0\t1.0\n"
+        let sel = "SELECT rowid,id,x,s,b FROM t WHERE k=7 AND n BETWEEN 10 AND 30"
+        let typed = db.query("$sel LIMIT 2 OFFSET 1")?
+        assert typed.outcome.plan_index == .Some("cover") && typed.rows.len() == 2
+        assert typed.rows[0].vals[0] is .Int(4) && typed.rows[0].vals[2] is .Null
+        assert typed.rows[0].vals[4] is .Blob(b) && b.view_of().eq(b"\x00\xff")
+        assert typed.rows[1].vals[1] is .Int(2) && typed.rows[1].vals[2] is .Real(x) && x == 2.0
+        assert typed.rows[1].vals[3] is .Text(s) && s.view_of().eq(b"two")
+        let out = Output.memory()
+        let done = execute_one(mut db.session, "$sel LIMIT 1 OFFSET 2", true, mut out)?
+        assert done.plan_index == .Some("cover") && done.rows == 1
+        assert out.buf.to_str()? == "id\tid\tx\ts\tb\n2\t2\t2.0\ttwo\tAB\n"
+        assert db.query("$sel LIMIT 1 OFFSET 5")?.rows.is_empty()
+    }
+}
+
+test "trusted covering aggregate and projection decode stored NaN as NULL" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/nan.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(k INT, x REAL); CREATE INDEX kx ON t(k,x);
+                INSERT INTO t VALUES (7,1.5),(7,2.25)")?
+        }
+        let img = std.sys.Fs.read("/nan.db")?
+        let pages = [jp_table_root("/nan.db", "t")?, isp_index_root("/nan.db", "kx")?]
+        assert jp_patch_in_pages(mut img, pages, [0x3fu8, 0xf8u8, 0, 0, 0, 0, 0, 0], 0, 0x7fu8) == 2
+        std.sys.Fs.write("/nan.db", img)?
+        let db = Database.open_writer_trusted("/nan.db", "")?
+        defer Database.close(move db)
+        assert isp_query_tsv(mut db, "SELECT x FROM t WHERE k=7")?.0 == "\n2.25\n"
+        assert isp_query_tsv(mut db, "SELECT count(*),count(x),sum(x),min(x),max(x) FROM t WHERE k=7")?.0 ==
+            "2\t1\t2.25\t2.25\t2.25\n"
+    }
+}
+
+test "borrowed probes hand off registers before overflow and resume local rows" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/spill.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512;
+                CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, pad BLOB, v);
+                CREATE INDEX tk ON t(k);
+                INSERT INTO t VALUES (1,7,NULL,10),(2,7,zeroblob(2000),20),(3,7,NULL,30),
+                    (4,7,NULL,1.5),(5,7,NULL,'abc'),(6,7,NULL,40);
+                CREATE INDEX tv ON t(k,id,pad,v)")?
+        }
+        {
+            let db = Database.open("/spill.db")?
+            defer Database.close(move db)
+            let sql = "SELECT count(*),sum(v),max(id) FROM t WHERE k=7 AND v>0"
+            assert isp_assert_fast_eq(mut db, sql)?.0 == "6\t101.5\t6\n"
+            let sql2 = "SELECT count(*),sum(v) FROM t WHERE k=7 AND id BETWEEN 2 AND 4"
+            assert isp_assert_fast_eq(mut db, sql2)?.0 == "3\t51.5\n"
+        }
+        let db = Database.open_writer_trusted("/spill.db", "")?
+        defer Database.close(move db)
+        let got = db.query("SELECT id,pad FROM t INDEXED BY tv WHERE k=7")?
+        assert got.rows.len() == 6 && got.rows[1].vals[1] is .Blob(b) && b.len() == 2000
+        assert isp_query_tsv(mut db, "SELECT sum(v),max(id) FROM t INDEXED BY tv WHERE k=7")?.0 == "101.5\t6\n"
+    }
+}

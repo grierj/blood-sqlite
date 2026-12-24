@@ -278,6 +278,13 @@ priv fn index_entry(payload: [u8], plan: IndexPlan, lits: [u8], mut rec: Rec) ->
                 let w0 = int_w(t0)
                 let w1 = int_w(t1)
                 let w2 = int_w(t2)
+                // A lone equality on the leading term of a two-key index
+                // is packed as Bounded, even though both fields are stored.
+                if 4 + w0 + w1 + w2 == plen && plan.access is .Bounded(key, aff, bounds) &&
+                    bounded_int_eq(aff, bounds) is .Some(eq) {
+                    let ord = apply_desc(read_int_fast(payload, 4, t0).cmp(eq), key.desc)
+                    return (ord, .Some(read_int_fast(payload, 4 + w0 + w1, t2)))
+                }
                 if 4 + w0 + w1 + w2 == plen && plan.access is .Composite(s) && s.like_byte == 0 && s.eq_count >= 1 && !(s.eq_affs[0] is .Real) {
                     if s.eq_vals[0] is .Lit(.Int(eq0)) {
                         let rid = read_int_fast(payload, 4 + w0 + w1, t2)

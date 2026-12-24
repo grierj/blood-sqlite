@@ -11,7 +11,7 @@ blood build bsqlitecli.main -o /tmp/bsqlite
 /tmp/bsqlite [--header] [--plan] [--trusted] path/to/file.db ["SQL script"]
 ```
 
-`--header` prints column names before each nonempty result; `--plan` prints the access path and selected index name on stderr. `--trusted` skips the normal full verification before the first write. Use it only for local databases whose integrity you can vouch for. Stdin scripts and `:memory:` work. **A SQL error leaves stdout empty for the entire script**; an error discards the open transaction, earlier commits survive, and an open transaction at end of input rolls back.
+`--header` prints column names before each nonempty result; `--plan` prints the access path and selected index name on stderr. `--trusted` allows reads to use secondary indexes without checking the table and skips full verification before the first write. Use it only for local databases whose integrity you can vouch for. Stdin scripts and `:memory:` work. **A SQL error leaves stdout empty for the entire script**; an error discards the open transaction, earlier commits survive, and an open transaction at end of input rolls back.
 
 ## Library API
 

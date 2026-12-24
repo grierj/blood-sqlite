@@ -755,7 +755,11 @@ priv fn open_session(path: str, sql: str, scratch: str, access: ScriptAccess, tr
     if path == ":memory:" { return writer_session(acquire_memory([], .Exclusive)?)? }
     if access is .Read {
         let p = acquire(path, .Reader, "")?
-        if !ss_mode_change(sql, journal_mode(header(p))) { return read_session(move p)? }
+        if !ss_mode_change(sql, journal_mode(header(p))) {
+            let s = read_session(move p)?
+            s.trusted = trusted
+            return s
+        }
         Pager.close(move p)
     }
     if trusted { write_session_trusted(path, scratch)? } else { write_session(path, scratch)? }
@@ -841,7 +845,7 @@ pub fn execute_script_stdio(path: str, sql: str, header: bool, scratch: str) -> 
     run_stdio(path, sql, header, scratch, false)?
 }
 
-/// Skip full writer admission only for local databases the caller vouches for.
+/// Trust secondary indexes and skip full writer admission for caller-vouched local files.
 pub fn execute_script_stdio_trusted(path: str, sql: str, header: bool, scratch: str) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error } {
     run_stdio(path, sql, header, scratch, true)?
 }

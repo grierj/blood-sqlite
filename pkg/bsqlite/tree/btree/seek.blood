@@ -596,16 +596,26 @@ priv fn landed_row_slot(p: Pager, slot: u32, pgno: u32, inc: Epoch, found: Optio
     .Local(page[cell.payload_off..(cell.payload_off + cell.total)])
 }
 
+/// Both a fresh descent and a same-leaf memo hit have proved this frame's
+/// incarnation and content epoch. Dense leaves have a direct slot. Sparse
+/// leaves still need an exact binary search, including for gaps in the range.
+@inline(always)
+priv fn seek_leaf_local(p: Pager, slot: u32, pgno: u32, inc: Epoch, sl: SeekLayout, target: i64) -> LocalRow from { p } fails { Error } {
+    let h = sl.header
+    if h.count == 0 || target < sl.low || target > sl.high { return .Missing }
+    let page = slot_bytes(p.pool, FrameId { raw: slot })[0..p.pool.geometry.usable]
+    let span = leaf_dense_span(page, h.first, h.count, h.content, sl.low, sl.high, target)
+    if span != 0 {
+        let body = span >> 32
+        return .Local(page[body..(body + (span & 0xffff_ffffu64))])
+    }
+    leaf_land_slow(p, slot, pgno, inc, sl, target)?
+}
+
 @cold
 priv fn leaf_land_slow(p: Pager, slot: u32, pgno: u32, inc: Epoch, sl: SeekLayout, target: i64) -> LocalRow from { p } fails { Error } {
     let page = p.pool.slabs[slot.to_u64()].view_range(0, p.pool.geometry.usable)
-    let .Some(cell) = leaf_hit(page, sl, target)? else { return .Missing }
-    if cell.local != cell.total {
-        let .Some(t) = memo_ticket(p.pool, slot, pgno, inc) else { fail Error.Corrupt }
-        return .Overflow(BorrowedRow { ticket: t, cell })
-    }
-    if !span_ok(page, cell.payload_off, cell.total) { fail Error.Corrupt }
-    .Local(page[cell.payload_off..(cell.payload_off + cell.total)])
+    landed_row_slot(p, slot, pgno, inc, leaf_hit(page, sl, target)?)?
 }
 
 @inline(always)
@@ -671,15 +681,10 @@ priv fn seek_memo_rowid(mut p: Pager, root: u32, gen: u64, target: i64, mut st: 
             let lslot = lm.slot.to_u64()
             if p.pool.frames[lslot] is .Some(f) && f.incarnation.raw == lm.incarnation.raw && f.tag.page.raw == lm.page &&
                 !(f.tag.version is .Private) && f.layout is .Table(epoch, sl) && epoch.raw == f.content.raw && sl.header.kind == PAGE_LEAF_TABLE {
-                let (first, count, content, low, high) = (sl.header.first, sl.header.count, sl.header.content, sl.low, sl.high)
-                let (lslot_u32, lpage, linc, heat) = (lm.slot, lm.page, lm.incarnation, f.heat)
+                let (layout, heat) = (sl, f.heat)
                 count_request(mut p)?
-                if frame_needs_touch(heat, .Seek) { touch_frame_slow(mut p.pool, FrameId { raw: lslot_u32 }, .Seek) }
-                if count == 0u64 || target < low || target > high { return .Some(.Missing) }
-                let page = slot_bytes(p.pool, FrameId { raw: lslot_u32 })[0..u]
-                let span = leaf_dense_span(page, first, count, content, low, high, target)
-                if span != 0u64 { let b = span >> 32u64; return .Some(.Local(page[b..(b + (span & 0xffff_ffffu64))])) }
-                return .Some(leaf_land_slow(p, lslot_u32, lpage, linc, SeekLayout { header: PageLayout { kind: PAGE_LEAF_TABLE, first, count, content }, low, high }, target)?)
+                if frame_needs_touch(heat, .Seek) { touch_frame_slow(mut p.pool, FrameId { raw: lm.slot }, .Seek) }
+                return .Some(seek_leaf_local(p, lm.slot, lm.page, lm.incarnation, layout, target)?)
             }
         }
     }
@@ -697,11 +702,7 @@ priv fn seek_memo_rowid(mut p: Pager, root: u32, gen: u64, target: i64, mut st: 
                 if frame_needs_touch(heat, .Seek) { touch_frame_slow(mut p.pool, FrameId { raw: mslot }, .Seek) }
                 let lsl = SeekLayout { header: PageLayout { kind, first, count, content }, low, high }
                 p.memo.leaf = LeafMemo { gen, root, page: pgno, slot: mslot, incarnation: minc, low: st.bounds.lo, high: st.bounds.hi }
-                if count == 0u64 || target < low || target > high { return .Some(.Missing) }
-                let page = slot_bytes(p.pool, FrameId { raw: mslot })[0..u]
-                let span = leaf_dense_span(page, first, count, content, low, high, target)
-                if span != 0u64 { let b = span >> 32u64; return .Some(.Local(page[b..(b + (span & 0xffff_ffffu64))])) }
-                return .Some(leaf_land_slow(p, mslot, pgno, minc, lsl, target)?)
+                return .Some(seek_leaf_local(p, mslot, pgno, minc, lsl, target)?)
             }
             if frame_needs_touch(heat, .Branch) { touch_frame_slow(mut p.pool, FrameId { raw: mslot }, .Branch) }
             st.pgno = step_child_fast(p, mslot, u, first, count, content, low, high, target, mut st.bounds)?

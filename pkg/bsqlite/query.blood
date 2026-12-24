@@ -51,7 +51,7 @@ priv struct Run {
     /// expansion, projection aliases, and `ORDER BY` ordinals validate against the
     /// original projection width first.
     priv key_proj: KeyProj = .None,
-    /// Caller-vouched secondary-index consistency (only from trusted writer sessions).
+    /// Caller-vouched secondary-index consistency.
     priv trusted_indexes: bool = false,
 }
 
@@ -449,14 +449,6 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
         q.stream = false
         q.need_cmp = q.need
     }
-    if p.fast_paths && mode.trusted_indexes && mode.depth == 0 && t.root >= 2 && !t.without_rowid && !q.has_per_row_sub {
-        if index is .Some(ix) && is_count_star_eq(q, ix) {
-            let n: u64 = count_index_eq(mut p, ix, q.lits.view_of())?
-            let done = emit_count_star(q, mode, n, mut rel, mut out)?
-            done.plan_index = index_name_for_root(s, ix.root)
-            return done
-        }
-    }
     if p.fast_paths && t.root != 0 && (!t.without_rowid || t.root >= 2) && index is .None && !q.has_per_row_sub && is_count_star(q) {
         let ix_root: u32 = if mode.trusted_indexes && mode.depth == 0 && t.root >= 2 &&
             q.defer_filter is .None && !q.defer_key_err && !(q.sources[0].hint is .Table) {
@@ -503,6 +495,12 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
     }
     if q.value_rows.len() > 1 && !(mode.destination is .Typed) {
         q.skip_proj = 0
+    }
+    if p.fast_paths && mode.trusted_indexes && mode.depth == 0 && t.root >= 2 &&
+        !t.without_rowid && !q.has_per_row_sub && index is .Some(ix) {
+        if try_covering_index(mut p, q, t, s, ix, mode, env.hash_key, mut rel, mut out)? is .Some(done) {
+            return done
+        }
     }
     if q.has_per_row_sub {
         return run_correlated_rows(mut p, mut q, t, s, mut env, run_ids, index, mode, mut rel, mut out)?

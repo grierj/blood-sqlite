@@ -770,25 +770,71 @@ priv fn index_rowids_rev(mut p: Pager, plan: IndexPlan, lits: [u8], cap: u64, mu
     }
 }
 
-priv fn index_rowids(mut p: Pager, plan: IndexPlan, lits: [u8], cap: u64, mut rowids: Vec<i64>) needs { std.sys.Fs } fails { Error } {
+/// Lend matching records to a consumer that cannot mutate the pager. The
+/// cursor positions the first entry and visits each interior divider. Drain
+/// consecutive local leaf cells under one ticket, respecting seek shortcuts.
+@inline
+priv fn scan_rowid_index(mut p: Pager, plan: IndexPlan, lits: [u8],
+                         consume: |[u8], i64| -> bool fails E) needs { std.sys.Fs } fails { Error, E } {
     let eff = plan_for_phase(plan, 0)
-    let c: IndexCursor = IndexCursor.open_borrowed(p, plan.root, .Some(eff))
-    let slots: Vec<u64> = []
-    let target: Vec<OwnedVal> = []
-    while rowids.len() < cap {
-        let .Some(i) = c.next(mut p, lits)? else { break }
-        let (ord, rowid) = c.entry(mut p, i, eff, lits, slots.view_of(), mut target)?
-        if ord is .Greater {
-            if c.advance_phase(p, plan) {
-                eff = plan_for_phase_like(plan, 1)
-                continue
+    let c = IndexCursor.open_borrowed(p, plan.root, .Some(eff))
+    let u = usable(p)
+    while c.next(mut p, lits)? is .Some(first) {
+        let top = c.frames.len() - 1
+        let h = c.frames[top].layout
+        let end = if h.kind == PAGE_LEAF_INDEX && !c.exhausted { h.count } else { first + 1 }
+        let at = first
+        let past = false
+        let borrowed: Option<Ticket> = if c.frames[top].bytes.len() == 0 {
+            let hint: ReadHint = if eff.access is .All { .Scan } else { .Seek }
+            let t = ensure_ticket(mut p, mut c.frames[top], hint)?
+            if p.phase is .Opening || p.phase is .Poisoned { fail Error.Corrupt }
+            .Some(t)
+        } else { .None }
+        while at < end {
+            let payload = if borrowed is .Some(t) {
+                let page = slot_bytes(p.pool, t.slot)[0..u]
+                let cell = index_cell(page, h, at)?
+                if cell.local != cell.total {
+                    // Overflow I/O can evict this page. Retry the same cell
+                    // under an owned frame for the rest of this leaf.
+                    c.frames[top].bytes = take_page(p, t, mut c.spare)?
+                    borrowed = .None
+                    continue
+                }
+                page[cell.payload_off..(cell.payload_off + cell.total)]
+            } else {
+                let page = c.frames[top].bytes.view_range(0, u)
+                let cell = index_cell(page, h, at)?
+                if cell.local == cell.total {
+                    page[cell.payload_off..(cell.payload_off + cell.total)]
+                } else {
+                    assemble_upto(mut p, page, cell.payload_off, cell.total, cell.local, cell.total, mut c.scratch)?
+                    c.scratch.view_of()
+                }
             }
-            break
+            let (ord, id) = index_entry(payload, eff, lits, mut c.rec)?
+            if ord is .Greater { past = true; break }
+            if ord is .Less { fail Error.Corrupt }
+            let .Some(key) = id else { fail Error.Corrupt }
+            if !consume(payload, key)? { return }
+            at += 1
         }
-        if ord is .Less { fail Error.Corrupt }
-        let .Some(id) = rowid else { fail Error.Corrupt }
-        rowids.push(id)
+        if past {
+            if !c.advance_phase(p, plan) { break }
+            eff = plan_for_phase_like(plan, 1)
+        } else {
+            c.frames[top].at = at
+        }
     }
+}
+
+priv fn index_rowids(mut p: Pager, plan: IndexPlan, lits: [u8], cap: u64, mut rowids: Vec<i64>) needs { std.sys.Fs } fails { Error } {
+    if rowids.len() >= cap { return }
+    scan_rowid_index(mut p, plan, lits, |_, key| {
+        rowids.push(key)
+        rowids.len() < cap
+    })?
 }
 
 /// A WITHOUT ROWID table is an index b-tree whose payload is the record

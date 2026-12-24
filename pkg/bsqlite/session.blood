@@ -126,7 +126,7 @@ priv struct Session {
     /// are unsupported; if any non-INNOCUOUS or DIRECTONLY item is added later,
     /// enforce this flag on schema objects and invalidate cached plans on flip.
     priv trusted_schema: bool = true,
-    /// Caller-vouched integrity mode (set only by `Database.open_writer_trusted`).
+    /// Caller-vouched integrity mode for trusted database handles and scripts.
     /// Independent of `PRAGMA trusted_schema`: skips full-database admission
     /// walks and trusts secondary indexes to stay consistent with their tables.
     priv trusted: bool = false,

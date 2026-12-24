@@ -10,7 +10,7 @@ priv struct Cli {
     // occurrence is refused here with the same `Duplicate` block a single-value option renders.
     @cli.Command(count: true, help: "print column names as the first row") priv header: u8,
     @cli.Command(count: true, help: "print the query plan on stderr") priv plan: u8,
-    @cli.Command(count: true, help: "skip full verification on first write (normally checks the entire database). Only for local files you vouch for") priv trusted: u8,
+    @cli.Command(count: true, help: "trust secondary indexes on reads and skip full verification on first write. Only for local files you vouch for") priv trusted: u8,
     @cli.Command(positional: true, value_name: "DB", help: "SQLite database file or :memory: for a private database") priv db: str,
     @cli.Command(positional: true, value_name: "SQL", help: "SQL script (default: standard input)") priv sql: Option<str>,
 }

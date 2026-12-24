@@ -104,8 +104,8 @@ pub fn Database.open_writer_trusted_with_key(path: str, scratch: str, key: std.c
 /// `largest_root != 0`, `incremental != 0`, and `write_version != read_version`),
 /// file lease, non-snapshot/wrong-lease/live-edit guards, and catalog/schema.
 /// Skips the full-database B-tree and freelist walk and treats secondary
-/// indexes as consistent with their tables (enabling index-only `COUNT(*)` and
-/// DML/FK secondary-index seeks). Strictly for caller-vouched local databases;
+/// indexes as consistent with their tables (enabling covering index reads
+/// and DML/FK secondary-index seeks). Strictly for caller-vouched local databases;
 /// never use on untrusted or attacker-controlled files.
 /// `PRAGMA integrity_check` checks live B-trees and secondary index contents,
 /// not full freelist or page ownership (`prove_free`); use standard
