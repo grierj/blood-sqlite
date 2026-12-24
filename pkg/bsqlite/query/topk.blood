@@ -628,6 +628,50 @@ priv fn own_order_cell(f: LocalFields, payload: [u8], rowid: i64, col: LocalCol,
     }
 }
 
+/// Consume only strict first-key losers. Validate the entire required prefix
+/// even though no other keys or projections need decoding. Ties (including
+/// signed zero), NULLs, NaNs and mixed numeric classes use the ordinary walk.
+@inline(never) @overflow(wrap)
+priv fn fast_topk_leaf_num(page: [u8], layout: PageLayout, start: u64, need: u64, term: FastTerm,
+                           root: FastKey, mut hc: FastAggHdrCache, mut previous: Option<i64>) -> u64 {
+    let u = page.len()
+    let end = layout.count
+    if u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || layout.first > u || end > (u - layout.first) >> 1 { return start }
+    let .Some(slot) = fast_agg_slot(term.col) else { return start }
+    let shift = (slot.to_u64() & 7) << 3
+    let (seen_last, prev_id) = match previous { .Some(id) => (true, id), .None => (false, 0i64) }
+    let last = LastHdr {}
+    let i = start
+    while i < end {
+        let off = std.bytes.load_u16_be(page, layout.first + (i << 1)).to_u64()
+        let (total, raw_id, body) = (0u64, 0u64, 0u64)
+        if off < layout.content || !fast_short_leaf_cell(page, u, off, mut total, mut raw_id, mut body) { break }
+        let rowid = raw_id.to_i64()
+        if seen_last && rowid <= prev_id { break }
+        let .Some((types, offs)) = fast_leaf_header(page, body, total, need, mut hc, mut last) else { break }
+        let st = if slot == RANGE_ROWID { 6u8 } else { ((types >> shift) & 0xff).to_u8() }
+        if st == 0 || st > 9 { break }
+        let at = body + ((offs >> shift) & 0xff)
+        if st == 7 || term.real {
+            if root.tag != KEY_REAL { break }
+            let v = if st == 7 { std.f64.from_bits(std.bytes.load_u64_be(page, at)) }
+                    else { fast_page_int_short(page, u, at, st).to_f64() }
+            let r = std.f64.from_bits(root.word)
+            if !(if term.desc { v < r } else { v > r }) { break }
+        } else {
+            if root.tag != KEY_INT { break }
+            let v = if slot == RANGE_ROWID { rowid } else { fast_page_int_short(page, u, at, st) }
+            let r = root.word.to_i64()
+            if !(if term.desc { v < r } else { v > r }) { break }
+        }
+        prev_id = rowid
+        seen_last = true
+        i += 1
+    }
+    if i > start { previous = .Some(prev_id) }
+    i
+}
+
 @overflow(wrap)
 priv fn walk_fast_rows(mut p: Pager, q: Query, t: TableRef, plan: TopkPlan, mut h: FastHeap, mut all: OrderRows) -> bool needs { std.sys.Fs } fails { Error } {
     let is_limit = q.limit is .Some
@@ -645,6 +689,9 @@ priv fn walk_fast_rows(mut p: Pager, q: Query, t: TableRef, plan: TopkPlan, mut 
     let f = LocalFields.empty()
     let c = TableCursor.open(p, t.root, false)
     c.range = plan.filter.range
+    let inline_limit = is_limit && plan.need <= 8 && plan.filter.preds.len() == 0 && plan.filter.sets.len() == 0 &&
+        c.range.lo == std.i64.MIN && c.range.hi == std.i64.MAX
+    let hc = FastAggHdrCache {}
     let seen = 0u64
     while next_leaf(mut c, mut p)? is .Some(leaf) {
         let page = leaf.view(p)?
@@ -652,8 +699,17 @@ priv fn walk_fast_rows(mut p: Pager, q: Query, t: TableRef, plan: TopkPlan, mut 
             all.slots.reserve(leaf.layout.count)
             all.vals.reserve(leaf.layout.count * cols.len)
         }
-        for i in 0..leaf.layout.count {
-            let (rowid, payload) = match c.local_cell(page, leaf.layout, i)? {
+        let i = 0u64
+        while i < leaf.layout.count {
+            if inline_limit && h.len == h.cap && (h.keys[0].tag == KEY_INT || h.keys[0].tag == KEY_REAL) {
+                let next = fast_topk_leaf_num(page, leaf.layout, i, plan.need, terms[0], h.keys[0], mut hc, mut c.last)
+                seen += next - i
+                i = next
+                if i == leaf.layout.count { break }
+            }
+            let row_idx = i
+            i += 1
+            let (rowid, payload) = match c.local_cell(page, leaf.layout, row_idx)? {
                 .Row(rowid, payload) => (rowid, payload),
                 .Skip => continue,
                 .Spilled => return false,
@@ -681,6 +737,10 @@ priv fn walk_fast_rows(mut p: Pager, q: Query, t: TableRef, plan: TopkPlan, mut 
                         if (if t0.desc { k0.word < root0.word } else { k0.word > root0.word }) { continue }
                     } else if k0.tag == KEY_INT && root0.tag == KEY_INT && k0.word != root0.word {
                         if (if t0.desc { k0.word.to_i64() < root0.word.to_i64() } else { k0.word.to_i64() > root0.word.to_i64() }) { continue }
+                    } else if k0.tag == KEY_REAL && root0.tag == KEY_REAL {
+                        let v = std.f64.from_bits(k0.word)
+                        let r = std.f64.from_bits(root0.word)
+                        if (if t0.desc { v < r } else { v > r }) { continue }
                     }
                 }
                 h.keys[h.cap * h.k] = k0

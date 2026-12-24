@@ -781,3 +781,21 @@ test "fast topk validates q.need on filtered rows and falls back past LOCAL_FIEL
         }
     }
 }
+
+test "numeric leaf rejection resumes at equal keys, new winners and NULLs" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory([], .Exclusive)?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE t(id INTEGER PRIMARY KEY, r REAL, v INTEGER); INSERT INTO t VALUES
+            (1,2.5,2),(2,1,1),(3,0,0),(4,-1,-1),(5,2.5,2),(6,NULL,NULL),
+            (7,3,3),(8,3,3),(9,1,1),(10,4.25,4),(11,-2,-2),(12,-2,-2);
+            """)?
+        for col in ["r", "v"] {
+            for order in ["ASC NULLS FIRST", "ASC NULLS LAST", "DESC NULLS FIRST", "DESC NULLS LAST"] {
+                tk_assert_parity(mut db, "SELECT id,r,v FROM t ORDER BY $col $order,id DESC LIMIT 2 OFFSET 1")?
+                tk_assert_parity(mut db, "SELECT id,r,v FROM t WHERE v >= -2 ORDER BY $col $order,id DESC LIMIT 2")?
+            }
+        }
+    }
+}

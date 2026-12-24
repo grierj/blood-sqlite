@@ -5,8 +5,8 @@ namespace bsqlite;
 // leaf page via `next_leaf`, decodes leading fields into `LocalFields`, folds
 // AND-joined `CmpCol` predicates against the stored serials, looks up each
 // group (using a 512-entry register cache for single numeric/rowid/arithmetic
-// keys, or `buckets.key` + `group_for_key_grouped` directly for TEXT/BLOB/NULL
-// and composite keys), and steps the existing aggregate states. Output is
+// keys or short text, and the canonical group index on misses), and steps
+// the existing aggregate states. Output is
 // handed to `finish_groups`/`finish` unchanged, so grouping, samples, HAVING,
 // ORDER BY, LIMIT and rendering keep one implementation.
 //
@@ -231,11 +231,16 @@ priv fn gs_key(v: Val) -> Option<Gk> {
     }
 }
 
+@inline(always) @overflow(wrap)
+priv fn gs_slot(k: Gk) -> u64 {
+    let seed = k.bits ^ (k.bits >> 32) ^ k.tag.to_u64()
+    (seed * 0x9E37_79B9_7F4A_7C15u64) >> (64 - GS_CACHE_BITS)
+}
+
 @inline
 @overflow(wrap)
 priv fn gs_group(q: Query, k: Gk, value: Val, buf: Buf, mut hits: Vec<GsEntry>, mut buckets: Buckets) -> u64 fails { Error } {
-    let seed = k.bits ^ (k.bits >> 32) ^ k.tag.to_u64()
-    let pos = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15u64) >> (64 - GS_CACHE_BITS)
+    let pos = gs_slot(k)
     if hits[pos] is .Hit(key, id) && key == k { return id }
     let id: u64 = if value is .Int(i) {
         let k9: [u8; 9] = [0; 9]
@@ -252,6 +257,63 @@ priv fn gs_group(q: Query, k: Gk, value: Val, buf: Buf, mut hits: Vec<GsEntry>, 
     }
     hits[pos] = .Hit(k, id)
     id
+}
+
+/// A scan-local hint only. A collision does one ordinary SipHash lookup,
+/// never a chain of probes. Exact bytes are sufficient even for NOCASE:
+/// different spellings still meet in the canonical group index on a miss.
+@derive(Copy)
+priv struct GsTextEntry {
+    priv raw: [u8; 32] = [0; 32],
+    priv len: u64 = 33,
+    priv gi: u64 = 0,
+}
+
+@inline(always) @overflow(wrap)
+priv fn gs_text_slot(raw: [u8], seed: u64) -> u64 {
+    let n = raw.len
+    let word = if n >= 4 {
+        (std.bytes.load_u32_le(raw, 0).to_u64() << 32) | std.bytes.load_u32_le(raw, n - 4).to_u64()
+    } else { bytes_prefix_be(raw, n) }
+    ((word ^ seed ^ (n << 24)) * SHORT_CACHE_MUL) >> (64 - GS_CACHE_BITS)
+}
+
+@inline(always)
+priv fn gs_text_hit(raw: [u8], cache: [GsTextEntry], pos: u64) -> Option<u64> {
+    if cache[pos].len == raw.len && group_key_eq(raw, cache[pos].raw[0..raw.len]) { return .Some(cache[pos].gi) }
+    .None
+}
+
+@inline
+priv fn gs_text_group(q: Query, raw: [u8], coll: Collation, seed: u64,
+                      mut cache: Vec<GsTextEntry>, mut buckets: Buckets) -> u64 fails { Error } {
+    let pos = gs_text_slot(raw, seed)
+    if gs_text_hit(raw, cache.view_of(), pos) is .Some(gi) { return gi }
+    buckets.key.clear()
+    push_key_bytes(KEY_TEXT, raw, mut buckets.key)
+    if coll is .NoCase { fold_key_case(raw.len, mut buckets.key) }
+    let gi = group_for_key_grouped(q, mut buckets)?
+    if coll is .NoCase && std.bytes.find_byte(raw, 0, raw.len, 0) < raw.len { return gi }
+    cache[pos].gi = gi
+    cache[pos].len = raw.len
+    copy_small_key(mut cache[pos].raw, 0, raw)
+    gi
+}
+
+/// Pack only COUNT and numeric steps. DISTINCT and other general steps
+/// require the group scan's ordinary per-row evaluation and retention.
+priv fn gs_text_terms(plan: GsPlan) -> Option<FastAggTerms> {
+    let n = plan.arguments.len()
+    if plan.filter is .Some || plan.need > 8 || n == 0 || n > FAST_AGG_MAX_TERMS { return .None }
+    let ft = FastAggTerms { group_slot: plan.groups[0].slot, len: n.to_u8(), need: plan.need.to_u8() }
+    for i in 0..n {
+        let .Field(arg) = plan.arguments[i] else { continue }
+        if arg.step is .General { return .None }
+        ft.op[i] = if arg.step is .Count { 1 } else { 2 }
+        ft.slot[i] = if arg.is_rowid { RANGE_ROWID } else { arg.slot }
+        ft.real[i] = arg.is_real_aff
+    }
+    .Some(ft)
 }
 
 /// Fast stack-buffer encoder for exact `rowid` / `NULL` / `INT` / `BINARY TEXT`
@@ -394,11 +456,24 @@ priv fn group_collect_with_key(mut p: Pager, q: Query, t: TableRef, plan: GsPlan
     let n_aggs: u64 = args_v.len
     let lits: [u8] = q.lits.view_of()
     let kbuf: [u8; 256] = [0; 256]
+    let text_cache = ng == 1 && !use_hits && plan.arithmetic is .None && (groups[0].coll is .Binary | .NoCase)
+    let text_hits: Vec<GsTextEntry> = if text_cache { Vec.filled(1u64 << GS_CACHE_BITS, GsTextEntry {}) } else { [] }
+    let seed = if text_cache { hash_key.hash13(b"group text cache") } else { 0u64 }
+    let ts = groups[0].slot.to_u64()
+    let packed: Option<FastAggTerms> = if text_cache { gs_text_terms(plan) } else { .None }
+    let hc = FastAggHdrCache {}
     while next_leaf(mut c, mut p)? is .Some(leaf) {
         let view: [u8] = leaf.view(p)?
         let count: u64 = leaf.layout.count
-        for i in 0..count {
+        let i = 0u64
+        while i < count {
+            if packed is .Some(ft) {
+                i = fast_agg_leaf_numbers(view, leaf.layout, i, count, c.range, FastAggPreds {}, ft,
+                    .Text(text_hits.view_of(), seed), mut hc, mut c.last, mut buckets.aggs)
+                if i == count { break }
+            }
             let cell: TableCell = c.cell(view, leaf.layout, i)?
+            i += 1
             // The generic loader reads an overflow chain before the filter runs; this
             // scan cannot prove the same reads, so a single overflowing row hands the
             // whole query back rather than serve a different failure or answer.
@@ -432,6 +507,12 @@ priv fn group_collect_with_key(mut p: Pager, q: Query, t: TableRef, plan: GsPlan
                     append_key(value, buf, g0.coll, mut buckets.key)
                     gi = group_for_key_grouped(q, mut buckets)?
                 }
+            } else if text_cache && ts < f.count && f.types[ts] >= 13 && f.types[ts] <= 77 && (f.types[ts] & 1) == 1 {
+                let n = (f.types[ts] - 13) >> 1
+                let off = f.offs[ts]
+                gi = gs_text_group(q, head[off..(off + n)], groups[0].coll, seed, mut text_hits, mut buckets)?
+                single_exact = is_single_key
+                all_exact = true
             } else {
                 let klen: i64 = gs_build_key_fast(head, cell.rowid, f, groups, ng, mut kbuf)
                 if klen >= 0 {

@@ -287,6 +287,16 @@ priv fn exact_term(mut a: AggState, i: i64) -> bool {
     true
 }
 
+/// Seed the compensated sum exactly once, including large integer prefixes.
+@inline
+priv fn promote_sum(mut a: AggState) {
+    if !a.real {
+        let seed: i64 = a.isum
+        a.real = true
+        accumulate_int(mut a, seed)
+    }
+}
+
 priv fn add_number(mut a: AggState, v: Val, buf: Buf) {
     let num: Val = if is_text(v) {
         parse_numeric(val_bytes(v, buf), true) ?? Val.Real(real_of(numeric(v, buf)))
@@ -295,11 +305,7 @@ priv fn add_number(mut a: AggState, v: Val, buf: Buf) {
         if exact_term(mut a, i) { return }
         a.overflow = true
     }
-    if !a.real {
-        let seed: i64 = a.isum
-        a.real = true
-        accumulate_int(mut a, seed)
-    }
+    promote_sum(mut a)
     if num is .Int(i) { accumulate_int(mut a, i) }
     else {
         a.overflow = false

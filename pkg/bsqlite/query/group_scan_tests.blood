@@ -1717,8 +1717,7 @@ test "fast_agg: inline integer leaf scan matches fast_paths 1/0" {
         let _ = db.exec("CREATE TABLE te(id INTEGER PRIMARY KEY, kind INT, val INT);")?
         let _ = gsx_check_parity_inline(mut db, "SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM te WHERE kind = 1")?
         let _ = db.exec("CREATE TABLE tr(id INTEGER PRIMARY KEY, r REAL); INSERT INTO tr VALUES(1, 1), (2, 2.5), (3, NULL), (4, '3.5'), (5, 4);")?
-        assert !gsx_inline_packed(mut db, "SELECT SUM(r) FROM tr")?
-        let tr_sum: RowSet = gsx_check_parity_done(mut db, "SELECT SUM(r) FROM tr")?
+        let tr_sum: RowSet = gsx_check_parity_inline(mut db, "SELECT SUM(r) FROM tr")?
         assert tr_sum.rows.len() == 1 && tr_sum.rows[0].vals[0] is .Real
         assert gsx_inline_packed(mut db, "SELECT COUNT(*), COUNT(val), SUM(val), MIN(val), MAX(val) FROM t_main WHERE id = 300")?
         let _ = gsx_check_parity_done(mut db, "SELECT COUNT(*), COUNT(val), SUM(val), MIN(val), MAX(val) FROM t_main WHERE id = 300")?
@@ -1915,7 +1914,7 @@ test "fast_agg_leaf_int: cross-leaf header cache hit, page-end tail load, NULL C
     regs[3].isum = std.i64.MAX - 17
     assert fast_agg_leaf_int(l1.view_of(), 8, 128, 0, 2, false, std.i64.MIN, std.i64.MAX, true, fp, ft, mut hc, mut hl, mut li, mut regs) == 2
     let k1 = hdr_cache_key(std.bytes.load_u64_le(l1.view_of(), 130))
-    let s1 = hdr_cache_slot(k1)
+    let s1 = fast_agg_hdr_slot(k1)
     assert k1 != 0 && hc.keys[s1] == k1 && hc.total[s1] == 5
     assert hl && li == 2
     assert gsx_int_acc(regs[0], 2, 0, 0, false)
@@ -1939,7 +1938,7 @@ test "fast_agg_hdr_miss: hdr_tail_matches gates aggregate header cache insertion
     let ok_key = hdr_cache_key(std.bytes.load_u64_le(ok.view_of(), 0))
     assert ok_key != 0
     let .Some((types, offs)) = fast_agg_hdr_miss(ok.view_of(), 0, 7, 2, mut hc) else { assert false; return }
-    let ok_slot = hdr_cache_slot(ok_key)
+    let ok_slot = fast_agg_hdr_slot(ok_key)
     assert hc.keys[ok_slot] == ok_key && hc.total[ok_slot] == 7
     assert hc.types[ok_slot] == types && hc.offs[ok_slot] == offs && types == 0x0101 && offs == 0x0605
     // Canonical 2-byte serial type 141 (0x81 0x0d = 64-byte TEXT) and 140 (0x81 0x0c = 64-byte BLOB) cache.
@@ -1949,7 +1948,7 @@ test "fast_agg_hdr_miss: hdr_tail_matches gates aggregate header cache insertion
         let k = hdr_cache_key(std.bytes.load_u64_le(buf.view_of(), 0))
         let ch = FastAggHdrCache {}
         let .Some((t, o)) = fast_agg_hdr_miss(buf.view_of(), 0, 71, 2, mut ch) else { assert false; return }
-        let slot = hdr_cache_slot(k)
+        let slot = fast_agg_hdr_slot(k)
         assert k != 0 && ch.keys[slot] == k && ch.total[slot] == 71 && t == 0x0101 && o == 0x0605
     }
     // Tail mismatch, reserved serial 10, overlong 0x80, 3+ byte 0x81 0x80,
@@ -1968,7 +1967,7 @@ test "fast_agg_hdr_miss: hdr_tail_matches gates aggregate header cache insertion
         let bh = FastAggHdrCache {}
         let .Some((t, o)) = fast_agg_hdr_miss(buf.view_of(), 0, tot, 2, mut bh) else { assert false; return }
         assert t == 0x0101 && o == 0x0605
-        for s in 0u64..8 { assert bh.keys[s] == 0 && bh.total[s] == 0 }
+        for s in 0u64..bh.keys.len() { assert bh.keys[s] == 0 && bh.total[s] == 0 }
     }
 }
 
@@ -2059,4 +2058,55 @@ test "fast_agg_leaf_sums: single-pass rollback on overflow, underflow, REAL, TEX
         assert gsx_int_acc(regs_b[5], 1, 6, 0, false)
         assert gsx_int_acc(regs_b[6], 1, 6, 0, false)
     }
+}
+
+test "inline REAL aggregates preserve cancellation and hand off whole rows on late overflow" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw_with_key(std.crypto.SipKey.from_bytes([37u8; 16]))?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE a(g INTEGER, v REAL, n NUMERIC); INSERT INTO a VALUES
+            (1,1e16,9223372036854775807),(1,1,1),(1,-1e16,0.5),(1,NULL,-3),
+            (2,NULL,0),(2,1e16,2),(2,1,3),(2,-1e16,4),(2,0.25,NULL),(2,'abc',5);
+            """)?
+        let r = gsx_check_parity_inline(mut db, "SELECT g,count(*),count(v),sum(v),avg(v),total(v),sum(n) FROM a GROUP BY g ORDER BY g")?
+        assert r.rows.len() == 2 && r.rows[0].vals[3] is .Real(x) && x == 1.0
+        assert r.rows[1].vals[3] is .Real(y) && y == 1.25
+        let _ = gsx_check_parity_inline(mut db, "SELECT count(v),sum(v),total(v),avg(v),sum(n) FROM a WHERE g >= 1")?
+        let _ = gsx_check_parity_inline(mut db, "SELECT g,sum(v),total(n),avg(n) FROM a WHERE rowid >= 2 GROUP BY g ORDER BY g")?
+    }
+}
+
+test "short text group cache verifies colliding bytes and retains the first spelling" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw_with_key(std.crypto.SipKey.from_bytes([63u8; 16]))?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE c(k TEXT, nc TEXT COLLATE NOCASE, v REAL);
+            INSERT INTO c VALUES ('abcdXefgh','Alpha',1),('abcdYefgh','alpha',2.5),
+            ('abcdXefgh','ALPHA',3),('abcdYefgh','alpha',4),('',NULL,5),
+            ('','a'||char(0)||'x',6),(NULL,'A'||char(0)||'y',7);
+            INSERT INTO c SELECT * FROM c;
+            """)?
+        let r = gsx_check_parity(mut db, "SELECT k,count(*),sum(v) FROM c GROUP BY k ORDER BY k")?
+        assert r.rows.len() == 4
+        let _ = gsx_check_parity(mut db, "SELECT nc,count(*),sum(v),avg(v) FROM c GROUP BY nc ORDER BY nc")?
+        let _ = gsx_check_parity(mut db, "SELECT k,count(DISTINCT v) FROM c GROUP BY k ORDER BY k")?
+    }
+}
+
+test "inline stored NaN contributes neither a count nor a REAL promotion" {
+    let ft = FastAggTerms { len: 3, need: 1, has_real: true }
+    ft.op[1] = 1
+    ft.op[2] = 2
+    ft.real[1] = true
+    ft.real[2] = true
+    let states: Vec<AggState> = [AggState {}, AggState {}, AggState {}]
+    let nan: [u8; 8] = [0x7f, 0xf8, 0, 0, 0, 0, 0, 1]
+    assert fast_leaf_numbers(nan, 0, false, 1, 7, 0, ft, 0, mut states)
+    assert states[0].count == 1 && states[1].count == 0
+    assert states[2].count == 0 && !states[2].real
+    assert fast_leaf_numbers(nan, 0, false, 2, 9, 0, ft, 0, mut states)
+    assert states[0].count == 2 && states[1].count == 1
+    assert states[2].count == 1 && states[2].real && states[2].sum == 1.0
 }
