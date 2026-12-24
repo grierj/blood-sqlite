@@ -455,14 +455,18 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
             return emit_count_star(q, mode, n, mut rel, mut out)?
         }
     }
-    if p.fast_paths && t.root != 0 && !t.without_rowid && index is .None && !q.has_per_row_sub && is_count_star(q) {
+    if p.fast_paths && t.root != 0 && (!t.without_rowid || t.root >= 2) && index is .None && !q.has_per_row_sub && is_count_star(q) {
         let ix_root: u32 = if mode.trusted_indexes && mode.depth == 0 && t.root >= 2 &&
             q.defer_filter is .None && !q.defer_key_err && !(q.sources[0].hint is .Table) {
             pick_count_index(s, q, t)
         } else {
             0
         }
-        let n: u64 = if ix_root >= 2 { count_index_cells(mut p, ix_root)? } else { count_cells(mut p, t.root)? }
+        // A WITHOUT ROWID primary tree stores rows in interior cells too.
+        // Only substituting a secondary tree requires trusted indexes.
+        let n = if ix_root >= 2 { count_index_cells(mut p, ix_root)? }
+            else if t.without_rowid { count_index_cells(mut p, t.root)? }
+            else { count_cells(mut p, t.root)? }
         return emit_count_star(q, mode, n, mut rel, mut out)?
     }
     q.resident = resident_slots(q, t)

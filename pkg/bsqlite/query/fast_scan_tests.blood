@@ -98,10 +98,12 @@ test "typed COUNT(*) counts borrowed leaves on empty, one-leaf and multi-level t
         let _ = db.exec("BEGIN; DELETE FROM t WHERE id > 1500")?
         assert fs_prepared(mut db, "SELECT COUNT(*) FROM t", [])? == "1500\n"
         let _ = db.exec("ROLLBACK")?
+        let wr = db.query("SELECT COUNT(*) FROM w")?
+        assert wr.outcome.plan is .CountStar && integer_cell(wr.rows[0].vals[0])? == 2
         // Each excluded shape still counts exactly, through the general executor.
         for (sql, want) in [("SELECT COUNT(*) FROM t WHERE id > 1990", "10\n"), ("SELECT COUNT(*) FROM t HAVING COUNT(*) > 5000", ""),
                             ("SELECT COUNT(*) + 1 FROM t", "2001\n"), ("SELECT COUNT(*) FROM t LIMIT 1 OFFSET 1", ""),
-                            ("SELECT COUNT(*) FILTER (WHERE id < 3) FROM t", "2\n"), ("SELECT COUNT(*) FROM w", "2\n")] {
+                            ("SELECT COUNT(*) FILTER (WHERE id < 3) FROM t", "2\n")] {
             assert fs_prepared(mut db, sql, [])? == want
             assert !(db.query(sql)?.outcome.plan is .CountStar)
         }
@@ -1843,5 +1845,25 @@ test "fast_topk singleton rowid range matches scan_point on corrupt interior sib
                 assert (try fs_query_mode(mut db, fast, q)) is .Err(.Corrupt)
             }
         }
+    }
+}
+
+test "standalone SQLite counts interior and leaf entries of a WITHOUT ROWID primary tree" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/counts", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE w(a INT, b INT, v TEXT, PRIMARY KEY(a,b)) WITHOUT ROWID")?
+        let empty = db.query("SELECT count(*) FROM w")?
+        assert empty.outcome.plan is .CountStar && integer_cell(empty.rows[0].vals[0])? == 0
+        let _ = db.exec("BEGIN")?
+        for i in 0i64..500 {
+            let _ = db.exec_params("INSERT INTO w VALUES(1, ?, 'payload')", [.Int(i)])?
+        }
+        let _ = db.exec("COMMIT; CREATE INDEX partial_w ON w(b) WHERE b<5")?
+        let full = db.query("SELECT count(*) FROM w")?
+        assert full.outcome.plan is .CountStar && integer_cell(full.rows[0].vals[0])? == 500
+        let _ = db.exec("CREATE INDEX all_w ON w(b)")?
+        assert fs_prepared(mut db, "SELECT count(*) FROM w", [])? == "500\n"
+        assert fs_prepared(mut db, "SELECT count(*) FROM w WHERE b<5", [])? == "5\n"
     }
 }
