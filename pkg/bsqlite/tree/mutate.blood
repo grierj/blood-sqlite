@@ -444,7 +444,7 @@ priv fn change_cell_landed(mut p: Pager, spec: TreeSpec, change: Change, key: Ke
                 .RowidCell { has_overflow, begin, end } => if !has_overflow { .Some((lt, ln, .Some((begin, end)))) } else { .None },
                 _ => .Some((lt, ln, .None)),
             }
-            tr_remove_hit(mut p, spec, pinned, mut tmp)?
+            let _ = tr_remove_hit(mut p, spec, pinned, mut tmp)?
         }
         .Replace(_, payload) => {
             if !hit { fail Error.Corrupt }
@@ -501,7 +501,8 @@ priv fn tr_or_abort<T>(mut p: Pager, move staged: Option<Chain>, move res: Resul
 }
 
 /// Remove the present cell tr_find left at the end of tmp.path.
-priv fn tr_remove_hit(mut p: Pager, spec: TreeSpec, pinned: Option<(Ticket, Node, Option<(u32, u32)>)>, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+/// Return a refreshed ticket only for a proven single-leaf removal.
+priv fn tr_remove_hit(mut p: Pager, spec: TreeSpec, pinned: Option<(Ticket, Node, Option<(u32, u32)>)>, mut tmp: TreeWork) -> Option<Ticket> needs { std.sys.Fs } fails { Error } {
     // A failure after the first page, chain or freelist edit is close-only.
     let editing = false
     errdefer { if editing { p.phase = .Poisoned } }
@@ -549,8 +550,7 @@ priv fn tr_remove_hit(mut p: Pager, spec: TreeSpec, pinned: Option<(Ticket, Node
         }
         if fast_plan is .Ok(.Some(fp)) {
             editing = true
-            let _ = tr_remove_slab_next(mut p, at, lt, ln, slot, fp)?
-            return
+            return .Some(tr_remove_slab_next(mut p, at, lt, ln, slot, fp)?)
         }
     }
     // Only delete needs exact free space. Count freeblocks and
@@ -560,7 +560,7 @@ priv fn tr_remove_hit(mut p: Pager, spec: TreeSpec, pinned: Option<(Ticket, Node
     editing = true
     if !tr_leaf(n.kind) {
         tr_remove_branch(mut p, spec, depth, mut tmp)?
-        return
+        return .None
     }
     let (cell_len, has_ovf): (u64, bool) = match cached_cell {
         .Some((lt, len, ovf)) if t.slot == lt.slot && t.tag == lt.tag && t.incarnation == lt.incarnation && t.content == lt.content => (len.to_u64(), ovf),
@@ -576,10 +576,11 @@ priv fn tr_remove_hit(mut p: Pager, spec: TreeSpec, pinned: Option<(Ticket, Node
         tmp.cell.clear()
         let ok = if has_ovf { tr_local(mut p, spec, at, .Remove(slot), mut tmp)? }
             else { tr_local_node(mut p, spec, at, t, n, .Remove(slot), mut tmp)? }
-        if ok { return }
+        if ok { return .None }
     }
     tr_drop_group(mut p, spec, at, slot, mut tmp)?
     balance(mut p, spec, depth.to_u32(), .None, mut tmp)?
+    .None
 }
 
 /// SQLite balances a leaf after a delete only when it ends more than two
@@ -591,7 +592,7 @@ priv fn tr_delete_quiet(spec: TreeSpec, at: PageId, free: u64, stored: u64, usab
 }
 
 @inline
-priv fn tr_remove_exact_in(mut p: Pager, tbl: Option<view Table>, spec: TreeSpec, bytes: [u8], mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+priv fn tr_remove_exact_in(mut p: Pager, tbl: Option<view Table>, spec: TreeSpec, bytes: [u8], mut tmp: TreeWork) -> Option<Ticket> needs { std.sys.Fs } fails { Error } {
     require_edit(p)?
     tmp.pending_replace = .None
     let terms = spec.order.len().to_u32()
@@ -631,12 +632,12 @@ priv fn tr_remove_exact_in(mut p: Pager, tbl: Option<view Table>, spec: TreeSpec
 /// `load_payload` only when the matching cell overflows; a missing entry or
 /// collation-equal stranger is Corrupt, never removed.
 priv fn remove_exact(mut p: Pager, spec: TreeSpec, bytes: [u8], mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
-    tr_remove_exact_in(mut p, .None, spec, bytes, mut tmp)?
+    let _ = tr_remove_exact_in(mut p, .None, spec, bytes, mut tmp)?
 }
 
 /// Remove a secondary-index entry matching `bytes` byte-for-byte, falling back
 /// to `mu_certify_entry_eq` for canonical compact integral-`REAL` encodings.
-priv fn remove_certified(mut p: Pager, tbl: Table, spec: TreeSpec, bytes: [u8], mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+priv fn remove_certified(mut p: Pager, tbl: Table, spec: TreeSpec, bytes: [u8], mut tmp: TreeWork) -> Option<Ticket> needs { std.sys.Fs } fails { Error } {
     tr_remove_exact_in(mut p, .Some(tbl), spec, bytes, mut tmp)?
 }
 

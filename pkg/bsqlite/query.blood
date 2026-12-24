@@ -167,14 +167,15 @@ priv fn finish(q: Query, t: TableRef, plan: Plan, mode: Run, move acc: Acc, mut 
     if q.has_agg { finish_groups(q, t, mut acc.buckets, mut acc.results)? }
     if has_win(q) { finish_windows(q, t, mut acc.tmp, mut acc.results)? }
     let peak: u64 = acc.buckets.groups.len() + acc.results.peak
-    if q.order.len() > 0 {
+    let keyed = q.order.len() > 0 && !acc.presorted
+    if keyed {
         sort_results(q, mut acc.results.rows)
     }
     let retained = acc.results.retained
     let skipped = acc.results.skipped
     let row_errs = move acc.results.row_errs
     let poison_errs = move acc.results.poison_errs
-    let shown = deliver(q, mode, move acc.results.rows, retained, skipped, q.order.len() > 0, mut rel, mut out)?
+    let shown = deliver(q, mode, move acc.results.rows, retained, skipped, keyed, mut rel, mut out)?
     if mode.destination is .Typed && q.defer_key_err {
         rel.row_errs = move row_errs
         rel.poison_errs = move poison_errs
@@ -402,7 +403,22 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
     // deduplicated rowids to the pull cursor (falling back to a lazy table pull
     // if an unforced probe hits `probe_budget`), avoiding eager `MAX_RETAINED` buffering.
     let want_pull = mode.pull && mode.depth == 0 && q.stream && ids.len == 0 && !q.has_per_row_sub
-    let can_pull = want_pull && !(q.row_order is .Some && index is .Some)
+    // During prepare, pass the source to select_plan even when the
+    // parameterized index that could satisfy ORDER BY is not bound yet.
+    let ordered_candidate = p.fast_paths && mode.pull && mode.depth == 0 && env.pass is .Describe &&
+        ids.len == 0 && !q.has_per_row_sub && t.root > 1 && !t.without_rowid &&
+        q.order.len() > 0 && q.limit is .Some && !q.operands.is_empty()
+    // A bound LIMIT or predicate can make the ordering provable only at
+    // execution. Use the same proof as the eager, truncated index probe.
+    let index_order: Option<Direction> = .None
+    if p.fast_paths && mode.pull && mode.depth == 0 && env.pass is .Execute &&
+        ids.len == 0 && !q.has_per_row_sub && q.order.len() > 0 &&
+        index is .Some(ix) && ix.tail is .Rowid && !query_uses_generated(t, q) {
+        if trim_index_order(s, q, t, ix, MAX_INDEX_IDS) is .Some((_, reverse)) {
+            index_order = .Some(if reverse { .Desc } else { .Asc })
+        }
+    }
+    let can_pull = ordered_candidate || index_order is .Some || (want_pull && !(q.row_order is .Some && index is .Some))
     // A prepared read binds its cursor source once. Nested results still
     // need the execution scope, so they describe only.
     if env.pass is .Describe && (!can_pull || q.subqueries.len() > 0 || q.ctes.len() > 0 || q.arms.len() > 0) {
@@ -423,7 +439,7 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
     let run_ids: [u64] = if empty_ids.len() > 0 { empty_ids.view_of() } else { ids }
     if can_pull {
         let table: Option<u64> = if t.root > 1 { s.table_index(q.sources[0].name) } else { .None }
-        rel.pull = .Some(ScanSpec { root: t.root, table, index })
+        rel.pull = .Some(ScanSpec { root: t.root, table, index, index_order })
         q.stream = false
         q.need_cmp = q.need
         q.resident = resident_slots(q, t)

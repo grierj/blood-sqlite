@@ -330,6 +330,13 @@ priv fn small_row(id: i64, page: [u8], base: u64, len: u64, required: u64, alias
         }
     }
     r.last_row = .Some(id)
+    if sink.proof.active {
+        let plan = sink.plans[sink.proof.plan]
+        let ty = page[base + 1 + plan.slot]
+        if serial_is_int(ty.to_u64()) {
+            admit_key_row(mut sink.proof, id, page_int(page, base + plan.body_offset, ty), ty)
+        } else { sink.proof.active = false }
+    }
     for plan in mut sink.plans {
         if !plan.active { continue }
         let slot = plan.slot
@@ -351,7 +358,11 @@ priv fn proof_small(rowid: Option<i64>, page: [u8], base: u64, len: u64, mut r: 
     mut sink: AdmitSink) -> bool fails { Error } {
     match sink.small {
         .None => false
-        .Key(n, desc, unique) => small_key(page, base, len, n, desc, unique, mut r)?
+        .Key(n, desc, unique) => {
+            let ok = small_key(page, base, len, n, desc, unique, mut r)?
+            if ok && sink.proof.active { admit_key_entry(mut sink.proof, r, page[base..(base + len)]) }
+            ok
+        }
         .Row(required, alias) => {
             let .Some(id) = rowid else { return false }
             small_row(id, page, base, len, required, alias, mut r, mut sink)
@@ -383,8 +394,10 @@ priv fn proof_record(spec: TreeSpec, rowid: Option<i64>, bytes: [u8], total: u64
     if spec.kind is .Secondary {
         if fields != spec.slots.len() { fail Error.Corrupt }
         proof_values(sink, bytes, r.rec)?
+        if sink.proof.active { admit_key_entry(mut sink.proof, r, bytes) }
         return
     }
+    sink.proof.active = false
     if sink.alias is .Some(slot) && (slot >= fields || r.rec.types[slot] != 0) { fail Error.Corrupt }
     proof_values(sink, bytes, r.rec)?
     for i in fields..sink.defaults.len() {
@@ -543,7 +556,7 @@ priv fn packed_rows_multi(page: [u8], content: u64, u: u64, first: u64, total_co
     start_next: u64, end0: u64, rem0: u64, last0: i64,
     active0: bool, slot0: u64, mut c0: [u16],
     active1: bool, slot1: u64, mut c1: [u16],
-    r: RecordProof) -> PackedRun {
+    r: RecordProof, mut proof: AdmitKeys) -> PackedRun {
     let idx = start_next
     let end = end0
     let rem = rem0
@@ -564,9 +577,9 @@ priv fn packed_rows_multi(page: [u8], content: u64, u: u64, first: u64, total_co
         let off = std.bytes.load_u16_be(page, ptr).to_u64()
         if off < content || off >= end { break }
         let stride = end - off
-        if stride < 10 || stride > rem { break }
+        if stride < 4 || stride > rem { break }
         let tb = page[off]
-        if tb < 8 || tb > 127 { break }
+        if tb == 0 || tb > 127 { break }
         let size = tb.to_u64()
         if size + 2 > stride || size + 4 < stride { break }
         let prefix = stride - size
@@ -590,7 +603,7 @@ priv fn packed_rows_multi(page: [u8], content: u64, u: u64, first: u64, total_co
         if body > u - 8 { break }
         let word = std.bytes.load_u64_le(page, body)
         let n = word & 255u64
-        if n < min_n || n > 6 { break }
+        if n < min_n || n > 6 || n > size { break }
         let shape = (word & (std.u64.MAX >> (64 - (n << 3)))) | ((size - 1) << 48)
         let hs = short_shape_slot(shape)
         if r.short_keys[hs] != shape { break }
@@ -631,6 +644,13 @@ priv fn packed_rows_multi(page: [u8], content: u64, u: u64, first: u64, total_co
                 next1 = old1 + 1u16
             }
         }
+        if proof.active {
+            let ty = ((word >> (if proof.plan == 0 { sh0 } else { sh1 })) & 0xffu64).to_u8()
+            let offset = if proof.plan == 0 { o0 } else { o1 }
+            if serial_is_int(ty.to_u64()) {
+                admit_key_row(mut proof, id, page_int(page, body + offset, ty), ty)
+            } else { proof.active = false }
+        }
         if bump0 { c0[at0] = next0 }
         if bump1 { c1[at1] = next1 }
         end = off
@@ -664,13 +684,13 @@ priv fn packed_rows(page: [u8], leaf: LocalLeaf, mut pass: LayoutPass, mut r: Re
         let empty0: [u16; 0] = []
         let empty1: [u16; 0] = []
         run = packed_rows_multi(page, content, u, first, total_count, start, end, rem, last0,
-            false, 0, mut empty0, false, 0, mut empty1, r)
+            false, 0, mut empty0, false, 0, mut empty1, r, mut sink.proof)
     } else if nplans == 1 {
         let empty: [u16; 0] = []
         let active0 = sink.plans[0].active
         let slot0 = sink.plans[0].slot
         run = packed_rows_multi(page, content, u, first, total_count, start, end, rem, last0,
-            active0, slot0, mut sink.plans[0].counts.view_of_mut(), false, 0, mut empty, r)
+            active0, slot0, mut sink.plans[0].counts.view_of_mut(), false, 0, mut empty, r, mut sink.proof)
     } else {
         let active0 = sink.plans[0].active
         let slot0 = sink.plans[0].slot
@@ -679,7 +699,7 @@ priv fn packed_rows(page: [u8], leaf: LocalLeaf, mut pass: LayoutPass, mut r: Re
         let keep0 = std.mem.replace(mut sink.plans[0].counts, [])
         let keep1 = std.mem.replace(mut sink.plans[1].counts, [])
         run = packed_rows_multi(page, content, u, first, total_count, start, end, rem, last0,
-            active0, slot0, mut keep0.view_of_mut(), active1, slot1, mut keep1.view_of_mut(), r)
+            active0, slot0, mut keep0.view_of_mut(), active1, slot1, mut keep1.view_of_mut(), r, mut sink.proof)
         let _ = std.mem.replace(mut sink.plans[0].counts, move keep0)
         let _ = std.mem.replace(mut sink.plans[1].counts, move keep1)
     }
@@ -712,6 +732,24 @@ priv fn proof_walk_live(
         Error.Corrupt => .None
         e => fail e
     }
+}
+
+/// Reuse the verification window for subsequent seeks. Keep roots, branches
+/// and very small trees only, leaving half the first pool allocation free
+/// for private copies. Never evict a resident page or do additional I/O.
+priv fn admit_keep_page(mut p: Pager, hit: ProofHit, root: bool, branch: bool) fails { Error } {
+    let .Proof(.Window(tag, stamp, span)) = hit else { return }
+    let budget = std.num.min(p.pool.ceiling.to_u64(), FIRST_FRAME_BYTES / p.pool.geometry.size) / 2
+    if !root && !branch && page_count(p) > budget { return }
+    if p.pool.frames.len() - p.pool.free >= budget { return }
+    let .Some(run) = p.io.proof_run else { return }
+    if run.stamp != stamp || window_span(p, run, tag) != .Some(span) { return }
+    let .Some(slot) = spare_slot(mut p.pool)? else { return }
+    let clock = tick(mut p.clock)?
+    let ticket = load_bytes(mut p.pool, slot, tag, clock, p.io.read.view_span(span))?
+    if branch { touch_frame(mut p.pool, slot, .Branch) }
+    let gen = memo_gen(mut p)
+    memo_note(mut p, gen, ticket)
 }
 
 priv fn proof_walk_in(
@@ -775,6 +813,7 @@ priv fn proof_walk_in(
                 let .Some(left) = cells[0].left else { fail Error.Corrupt }
                 left
             }
+            if sink.proof.active { admit_keep_page(mut p, hit, path.is_empty(), true)? }
             path.push(ProofBranch { page: id, cells: move cells, local, base, right, next: 0 })
             cells = []
             edge = .Child(spec.id, id)
@@ -790,6 +829,10 @@ priv fn proof_walk_in(
                 proof_detached(mut p, mut a, spec, mut sink, mut r, c, spare.view_range(at, at + data.local.to_u64()), live)?
             }
         }
+        if cells.is_empty() && sink.proof.active { admit_keep_page(mut p, hit, path.is_empty(), false)? }
+        // Lookups can replace the proof window. Flush only between leaves,
+        // leaving room for a full page and its promoted entry.
+        if sink.proof.pending.len() >= CERT_BATCH_ROWS / 2 { admit_pending(mut p, mut sink.proof)? }
         // Ascend past exhausted rightmost children. Consume exactly the
         // divider whose left subtree just finished, then visit its right.
         loop {
@@ -834,7 +877,57 @@ priv struct AdmitPlan {
     priv active: bool, priv counts: Vec<u16>, priv value: Sample,
 }
 
+/// Temporary projection of a single UNIQUE integer column, retained only
+/// between the table walk and its index walk. Check references beyond
+/// the buffered prefix in batches so crossing the limit never restarts a walk.
+priv const ADMIT_KEY_LIMIT: u64 = 524_288
+
+priv struct AdmitKeys {
+    priv active: bool = false, priv plan: u64 = 0,
+    priv first: i64 = 0, priv keys: Vec<i64> = [], priv count: u64 = 0, priv matched: u64 = 0,
+    priv root: u32 = 0, priv field: u64 = 0, priv pending: Vec<CertEntry> = [],
+}
+
+@inline
+priv fn admit_key_row(mut proof: AdmitKeys, id: i64, key: i64, serial: u8) {
+    let n = proof.count
+    if n == 0 { proof.first = id }
+    if id.to_u64().wrapping_sub(proof.first.to_u64()) != n ||
+        serial_int(key) != serial.to_u64() {
+        proof.active = false
+        return
+    }
+    if n < ADMIT_KEY_LIMIT { proof.keys.push(key) }
+    proof.count += 1
+}
+
+/// The admission walk already proves strictly increasing UNIQUE keys.
+/// Each canonical (key, rowid) must match the table, so no two can name
+/// the same row. Equal final counts then prove the reverse direction too.
+@inline
+priv fn admit_key_entry(mut proof: AdmitKeys, r: RecordProof, bytes: [u8]) {
+    let key = r.ints[0]
+    let id = r.ints[1]
+    let at = id.to_u64().wrapping_sub(proof.first.to_u64())
+    if !r.int_key || bytes.len < 3 || bytes[0] != 3 ||
+        bytes[1].to_u64() != serial_int(key) || bytes[2].to_u64() != serial_int(id) ||
+        at >= proof.count || (at < proof.keys.len() && proof.keys[at] != key) {
+        proof.active = false
+        return
+    }
+    if at >= proof.keys.len() { proof.pending.push(CertEntry { rowid: id, key }) }
+    proof.matched += 1
+}
+
+priv fn admit_pending(mut p: Pager, mut proof: AdmitKeys) needs { std.sys.Fs } fails { Error } {
+    if !proof.active || proof.pending.is_empty() { return }
+    let rec = Rec { types: [], offs: [], body: 0 }
+    proof.active = match_integer_entries(mut p, proof.root, proof.field, mut proof.pending.view_of_mut(), mut rec)?
+    proof.pending.clear()
+}
+
 priv struct AdmitSink {
+    priv proof: AdmitKeys = AdmitKeys {},
     priv catalog: Vec<Vec<OwnedVal>>, priv catalog_bytes: u64, priv rowids: Vec<i64> = [],
     priv alias: Option<u64>, priv defaults: Vec<MissingValue>, priv plans: Vec<AdmitPlan>,
     /// Slots that may never read as NULL, each with its streamed REAL sample.
@@ -1132,17 +1225,6 @@ priv fn class_counts_apply_delta(mut state: ClassCounts, entry: u32) {
     }
 }
 
-priv fn apply_class_delta_one(mut state: ClassCounts, ci: u64, d: ClassDelta) {
-    if ci >= 65536u64 || d.len == 0u8 { return }
-    let ci32 = ci.to_u32()
-    let n = class_delta_len(d)
-    for k in 0u64..n {
-        let entry = d.entries[k]
-        if (entry >> 16u32) != ci32 { continue }
-        class_counts_apply_delta(mut state, entry)
-    }
-}
-
 priv fn apply_class_deltas(mut committed: Vec<Classes>, d: ClassDelta) {
     let n = class_delta_len(d)
     for k in 0u64..n {
@@ -1197,53 +1279,6 @@ priv fn materialize_class_deltas(base: [Classes], d: ClassDelta) -> Vec<Classes>
     out
 }
 
-priv fn same_dflt(a: Dflt, b: Dflt) -> bool {
-    if a is .None { return b is .None }
-    if a is .Null { return b is .Null }
-    if a is .CurrentDate { return b is .CurrentDate }
-    if a is .CurrentTime { return b is .CurrentTime }
-    if a is .CurrentTimestamp { return b is .CurrentTimestamp }
-    if a is .Unsupported { return b is .Unsupported }
-    if a is .Int(x) { return b is .Int(y) && x == y }
-    if a is .Real(x) { return b is .Real(y) && x == y }
-    if a is .Text(x) { return b is .Text(y) && x == y }
-    if a is .Blob(x) { return b is .Blob(y) && x == y }
-    if a is .Expr(x) { return b is .Expr(y) && x == y }
-    false
-}
-
-priv fn same_strict(a: StrictClass, b: StrictClass) -> bool {
-    if a is .Int { return b is .Int }
-    if a is .Real { return b is .Real }
-    if a is .Text { return b is .Text }
-    if a is .Blob { return b is .Blob }
-    b is .Any
-}
-
-priv fn same_col(a: ColSpec, b: ColSpec) -> bool {
-    if !name_eq(a.name, b.name) || a.slot != b.slot || !(a.affinity == b.affinity) ||
-        !same_dflt(a.dflt, b.dflt) || a.generated != b.generated ||
-        a.generated_virtual != b.generated_virtual || a.generated_expr != b.generated_expr ||
-        a.pk != b.pk || a.integer_pk != b.integer_pk || a.not_null != b.not_null { return false }
-    true
-}
-
-priv fn same_table(before: Catalog, old: TableId, after: Catalog, next: TableId) -> bool {
-    let a = before.schema.tables[old.raw]
-    let b = after.schema.tables[next.raw]
-    if !name_eq(a.name, b.name) || a.root != b.root || a.without_rowid != b.without_rowid ||
-        !(a.rowid_alias == b.rowid_alias) || a.cols.len() != b.cols.len() ||
-        a.generated.len() != b.generated.len() { return false }
-    let ar = before.tables[old.raw]
-    let br = after.tables[next.raw]
-    if ar.strict.len() != br.strict.len() { return false }
-    for i in 0..a.cols.len() {
-        if !same_col(a.cols[i], b.cols[i]) { return false }
-        if ar.strict.len() != 0 && !same_strict(ar.strict[i], br.strict[i]) { return false }
-    }
-    true
-}
-
 /// Reader catalogs leave `Rules.required` and `Rules.strict` empty; class
 /// collection needs a writer catalog whose rule vectors cover every column.
 priv fn check_writer_rules(cat: Catalog, ti: u64) fails { Error } {
@@ -1260,11 +1295,6 @@ priv fn check_writer_rules(cat: Catalog, ti: u64) fails { Error } {
     for slot in cat.trees[rules.primary.raw].slots {
         if slot is .Column(col) && col.raw.to_u64() >= cols { fail Error.Usage }
     }
-}
-
-priv fn check_writer_catalog(cat: Catalog) fails { Error } {
-    if cat.tables.len() != cat.schema.tables.len() { fail Error.Usage }
-    for ti in 0..cat.schema.tables.len() { check_writer_rules(cat, ti)? }
 }
 
 /// Rebuild a table's class histograms from the live rows. New tables are
@@ -1291,57 +1321,23 @@ priv fn record_classes(mut p: Pager, cat: Catalog, table: TableId, mut out: Vec<
     finish_classes(table, move sink, mut out)
 }
 
-/// Carry class histograms through a pure metadata edit (CREATE TABLE/INDEX),
-/// keying lookup maps with `hash_key`. Unchanged tables keep their tracked
-/// columns; a new table or changed tree is counted from Current. Unavailable
-/// evidence stays Unavailable.
-priv fn preserve_classes_with_key(mut p: Pager, before: Catalog, after: Catalog, facts: Evidence, hash_key: std.crypto.SipKey) -> ClassWork needs { std.sys.Fs } fails { Error } {
-    check_writer_catalog(before)?
-    check_writer_catalog(after)?
-    let delta: ClassDelta = if facts.current is .Delta(d) { d } else { ClassDelta {} }
-    let base: [Classes] = match facts.current {
-        .Same => facts.committed.view_of(),
-        .Delta(_) => facts.committed.view_of(),
-        .Active(classes) => classes.view_of(),
-        .Unavailable => return .Unavailable,
+/// CREATE appends schema rows. Table ordinals and the contents of every
+/// old table stay fixed, even if adding an index renumbers the tree specs.
+/// Only new tables (including sqlite_sequence) need class counts. Fork
+/// committed counts once per transaction so rollback still has its base.
+priv fn extend_classes(mut p: Pager, mut facts: Evidence, start: u64, next: Catalog) needs { std.sys.Fs } fails { Error } {
+    if start > next.tables.len() || next.tables.len() != next.schema.tables.len() { fail Error.Usage }
+    let current = std.mem.replace(mut facts.current, .Unavailable)
+    let classes = match move current {
+        .Unavailable => return,
+        .Active(held) => move held,
+        .Same => facts.committed.clone(),
+        .Delta(delta) => materialize_class_deltas(facts.committed.view_of(), delta),
     }
-    let before_idx = admit_build_table_index(before.schema.tables.view_of(), hash_key)
-    let base_idx = admit_build_class_index(base, hash_key)
-    let matched: Vec<u64> = []
-    let out: Vec<Classes> = []
-    for ti in 0..after.schema.tables.len() {
-        let table = TableId { raw: ti.to_u32() }
-        let t = after.schema.tables[ti]
-        let found: Option<TableId> = match admit_find_table(before.schema, before_idx, t.name) {
-            .Some(oi) => .Some(TableId { raw: oi.to_u32() }),
-            .None => .None,
-        }
-        if found is .Some(old) && same_table(before, old, after, table) {
-            let rules = after.tables[table.raw]
-            let req = primary_sink(after.trees[rules.primary.raw], t, rules)?
-            matched.clear()
-            for plan in req.plans {
-                let .Some(ci) = admit_find_class(base, base_idx, old, plan.column) else { matched.clear(); break }
-                matched.push(ci)
-            }
-            if matched.len() == req.plans.len() {
-                for ci in matched {
-                    let state = copy_class_state(base[ci].state)
-                    apply_class_delta_one(mut state, ci, delta)
-                    out.push(Classes { table, column: base[ci].column, state })
-                }
-                continue
-            }
-        }
-        record_classes(mut p, after, table, mut out)?
+    for i in start..next.tables.len() {
+        record_classes(mut p, next, TableId { raw: i.to_u32() }, mut classes)?
     }
-    .Active(move out)
-}
-
-/// Carry class histograms through a pure metadata edit (CREATE TABLE/INDEX).
-/// Delegates to `preserve_classes_with_key` with the all-zero `SipKey`.
-priv fn preserve_classes(mut p: Pager, before: Catalog, after: Catalog, facts: Evidence) -> ClassWork needs { std.sys.Fs } fails { Error } {
-    preserve_classes_with_key(mut p, before, after, facts, default_hash_key())?
+    facts.current = .Active(move classes)
 }
 
 priv fn schema_tree() -> TreeSpec {

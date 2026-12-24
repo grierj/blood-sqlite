@@ -22,6 +22,7 @@ priv struct Acc {
     priv seen: u64 = 0,
     priv visible: u64 = 0,
     priv stopped: bool = false,
+    priv presorted: bool = false,
     priv tvf_retained: u64 = 0,
     priv tvf_cache: Vec<Option<Relation>> = [],
     priv header: bool,

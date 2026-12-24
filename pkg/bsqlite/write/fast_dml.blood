@@ -126,10 +126,35 @@ priv enum FastRhs { Value(FastValue), Arith(u32, u8, FastValue) }
 @derive(Copy)
 priv struct FastSet { col: u32, field: u32, rhs: FastRhs }
 
-priv struct FastUpdate { table: TableId, key: FastValue, sets: Vec<FastSet> }
+/// The schema stamp protects the SET list and the trigger definitions.
+/// Foreign key enforcement can change between executions of the same plan.
+@derive(Copy)
+priv enum UpdateEvents { None, ForeignKey, Trigger }
+
+priv fn update_events(cat: Catalog, table: TableId, m: Mutation) -> UpdateEvents {
+    let .Some(objects) = cat.objects else { return .Trigger }
+    if !objects.triggers.is_empty() {
+        let .Ok(id) = try table_object(cat, table) else { return .Trigger }
+        for rule in objects.triggers {
+            if fires_for(rule, id, .Update, m.mentioned.view_of()) { return .Trigger }
+        }
+    }
+    let t = cat.schema.tables[table.raw]
+    for rule in objects.references {
+        if rule.owner == table && assigned_reference(t, m.targets.view_of(), rule) { return .ForeignKey }
+        if name_eq(rule.parent_name, t.name) && assigned_parent(t, m.targets.view_of(), rule) { return .ForeignKey }
+    }
+    .None
+}
+
+priv fn update_requires_events(events: UpdateEvents, state: RuleState) -> bool {
+    events is .Trigger || (events is .ForeignKey && state.foreign_keys)
+}
+
+priv struct FastUpdate { table: TableId, key: FastValue, sets: Vec<FastSet>, events: UpdateEvents }
 
 /// The SETs of every row in the walk's range that filter keeps.
-priv struct FastUpdateScan { table: TableId, sets: Vec<FastSet>, filter: LocalFilter }
+priv struct FastUpdateScan { table: TableId, sets: Vec<FastSet>, filter: LocalFilter, events: UpdateEvents }
 
 @derive(Copy)
 priv struct FastDelete { table: TableId, key: FastValue }
@@ -294,7 +319,8 @@ priv fn fast_update_plan(cat: Catalog, m: Mutation) -> Option<FastDml> {
         let .Some(rhs) = fd_rhs(q, t, primary, q.cols[i].expr) else { return .None }
         sets.push(FastSet { col: col.raw, field, rhs })
     }
-    if fd_key(q, t) is .Some(key) { return .Some(.Update(FastUpdate { table, key, sets })) }
+    let events = update_events(cat, table, m)
+    if fd_key(q, t) is .Some(key) { return .Some(.Update(FastUpdate { table, key, sets, events })) }
     if m.policy == .Some(.Ignore) || q.order.len() != 0 || q.limit is .Some || q.offset != 0 || q.bounds.len() != 0 { return .None }
     let tref = writable_ref(t)
     if q.filter is .Some(fe) && cat.tables[table.raw].secondaries.len() != 0 {
@@ -310,7 +336,7 @@ priv fn fast_update_plan(cat: Catalog, m: Mutation) -> Option<FastDml> {
         let .Field(i) = pr.col() else { continue }
         for set in sets { if t.cols[set.col].slot.to_u64() == i { return .None } }
     }
-    .Some(.UpdateScan(FastUpdateScan { table, sets, filter }))
+    .Some(.UpdateScan(FastUpdateScan { table, sets, filter, events }))
 }
 
 /// `DELETE FROM t WHERE rowid = k` on a table with no secondary tree.
@@ -413,10 +439,16 @@ priv fn fd_ready_session(s: Session) -> bool {
 }
 
 @inline(always)
-priv fn fd_ready_kind(s: Session, table: TableId, shape: TableShape) -> bool {
+priv fn fd_ready_table(s: Session, table: TableId, shape: TableShape) -> bool {
     if !fd_ready_session(s) { return false }
     let .Some(cat) = s.catalog else { return false }
-    if cat.epoch != s.pager.schema_epoch || !fd_table_kind(cat, table, shape) { return false }
+    cat.epoch == s.pager.schema_epoch && fd_table_kind(cat, table, shape)
+}
+
+@inline(always)
+priv fn fd_ready_kind(s: Session, table: TableId, shape: TableShape) -> bool {
+    if !fd_ready_table(s, table, shape) { return false }
+    let .Some(cat) = s.catalog else { return false }
     !needs_events(cat, s.rules, table)
 }
 
@@ -782,7 +814,7 @@ priv fn fd_diff(old: [u8], next: [u8]) -> Option<(u64, u64)> {
 
 /// Fast UPDATE of one rowid.
 priv fn fast_update(mut s: Session, fast: FastUpdate, lits: [u8], values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
-    if !fd_ready(s, fast.table) { return false }
+    if update_requires_events(fast.events, s.rules) || !fd_ready_table(s, fast.table, .Rowid) { return false }
     s.rules.schema_used = true
     let .Some(cat) = s.catalog else { return false }
     let epoch = cat.epoch
@@ -1254,7 +1286,7 @@ priv fn fd_account(mut facts: Evidence, table: TableId, sets: [FastSet], cells: 
 /// patches each leaf once and rewrites a resized row through fd_update_row,
 /// resuming past it. changes counts every matched row, rewritten or not.
 priv fn fast_update_scan(mut s: Session, fast: FastUpdateScan, q: Query, values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
-    if !fd_ready(s, fast.table) { return false }
+    if update_requires_events(fast.events, s.rules) || !fd_ready_table(s, fast.table, .Rowid) { return false }
     let .Some(cat) = s.catalog else { return false }
     let before = s.pager.mutation
     let .Some(n) = run_update_scan(mut s, cat, fast, q, values, before, true)? else { return false }

@@ -641,6 +641,15 @@ priv fn prepare_sql_checked(mut s: Session, text: str, form: ReadForm) -> Prepar
         let q = empty_query()
         if has_tokens { read_syntax_into(sql, move tokens, [], .Some(slots), .Direct, mut q)? }
         else { read_syntax_into(sql, tokenize(sql)?, [], .Some(slots), .Direct, mut q)? }
+        // A literal LIMIT has no work left for the execution-time binder.
+        // Resolve it before choosing a cursor so bound ranges can stream.
+        if q.sources.len() == 1 && q.bounds.len() == 1 && q.bounds[0].second is .None {
+            let term = q.bounds[0].first
+            if term.sites.is_empty() && term.exprs[term.root.raw].kind is .Lit(.Int(n)) && n > 0 {
+                set_limit(mut q, n, 0, false)
+                q.bounds.clear()
+            }
+        }
         let uses_clock = query_uses_clock(q)
         let range_sum = FastRangeSum {}
         let body: PreparedBody = if !may_pull_plan(q) {

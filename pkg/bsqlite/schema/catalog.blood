@@ -130,7 +130,7 @@ priv fn edit_catalog_rows(mut p: Pager, edits: [LineEdit], mut tmp: TreeWork) ne
 
 /// The layout stamp belongs to this connection, not the transient pager
 /// epoch, which can change on a data-only commit. Edits, the new cookie and
-/// a full bind of the edited schema are one statement or nothing.
+/// the corresponding catalog update are one statement or nothing.
 priv fn execute_delta(mut s: Session, move delta: SchemaDelta) needs { std.sys.Fs } fails { Error } {
     if delta.stamp != s.layout { fail Error.Corrupt }
     let projected: Option<Catalog> = if delta.alter is .Some(rule) {
@@ -159,7 +159,19 @@ priv fn execute_delta(mut s: Session, move delta: SchemaDelta) needs { std.sys.F
             }
         } else if !(delta.rewrite is .Metadata) { fail Error.Corrupt }
         edit_catalog_rows(mut s.pager, delta.edits.view_of(), mut s.tree)?
-        let next = ss_writer_catalog_with_key(mut s.pager, s.hash_key)?
+        // ALTER already bound the exact replacement rows and checked their
+        // roots before rewriting any data. Only the epoch changes below.
+        let next = match move projected {
+            .Some(after) => {
+                let .Some(objects) = after.objects else { fail Error.Corrupt }
+                let ids: Vec<i64> = []
+                let rows: Vec<Vec<OwnedVal>> = []
+                collect_schema_tail(mut s.pager, 1, true, objects.order.view_of(), mut ids, mut rows)?
+                if !rows.is_empty() { fail Error.Corrupt }
+                move after
+            }
+            .None => rebind_programs(mut s)?,
+        }
         ss_bump_cookie(mut s.pager)?
         next.epoch = s.pager.schema_epoch
         advance_layout(mut s)?
@@ -169,4 +181,134 @@ priv fn execute_delta(mut s: Session, move delta: SchemaDelta) needs { std.sys.F
     reset_work_to(mut s.pager.work, mut s.work, floor)
     if changed is .Err(e) { cancel_statement(mut s, boundary)?; fail e }
     accept_statement(mut s, boundary)?
+}
+
+/// CREATE appends rows to sqlite_schema. Keep the known prefix and compile
+/// only the new objects. A failed edit discards this private catalog, so
+/// rollback reloads the authoritative pages before another statement.
+priv fn append_catalog(mut s: Session) -> Catalog needs { std.sys.Fs } fails { Error } {
+    let .Some(cat) = move std.mem.replace(mut s.catalog, .None) else { fail Error.Corrupt }
+    let .Some(objects) = move std.mem.replace(mut cat.objects, .None) else { fail Error.Corrupt }
+    let rows: Vec<Vec<OwnedVal>> = []
+    let ids: Vec<i64> = []
+    collect_schema_tail(mut s.pager, 1, true, objects.order.view_of(), mut ids, mut rows)?
+    if rows.is_empty() { fail Error.Corrupt }
+    let counts = [cat.tables.len(), cat.schema.indexes.len(), cat.schema.views.len(), objects.triggers.len(), 0u64]
+    for i in 0..ids.len() {
+        let n = objects.order.len()
+        if rows[i].len() != 5 || (n != 0 && ids[i] <= objects.order[n - 1].id.rowid) { fail Error.Corrupt }
+        let slot = catalog_slot(mut counts, text_field(rows[i], 0)?, false)?
+        objects.order.push(CatalogEntry { id: ObjectRef { rowid: ids[i] }, slot })
+    }
+    if counts[0] > cat.tables.len() {
+        let extra = writer_catalog_with_key(s.pager, rows.view_of(), s.hash_key)?
+        append_tables(mut cat, mut objects, move extra)?
+    } else {
+        if rows.len() != 1 { fail Error.Corrupt }
+        append_index(s.pager, mut cat, rows[0])?
+    }
+    validate_objects(cat, counts)?
+    refresh_references(mut cat, move objects)?
+    cat.epoch = s.pager.schema_epoch
+    cat
+}
+
+/// The suffix may include sqlite_sequence and several implicit indexes.
+/// Translate its local identities to the existing table, index and tree spaces.
+priv fn append_tables(mut cat: Catalog, mut objects: SqlObjects, move extra: Catalog) fails { Error } {
+    let offset = cat.tables.len().to_u32()
+    let base = cat.schema.indexes.len().to_u32()
+    let trees = cat.trees.len().to_u32() - 1
+    for t in move extra.schema.tables { cat.schema.tables.push(move t) }
+    for ix in move extra.schema.indexes {
+        if ss_index_of(cat, ix.name) is .Some { fail Error.Corrupt }
+        cat.schema.indexes.push(move ix)
+    }
+    for spec in move extra.trees {
+        if spec.kind is .Schema { continue }
+        spec.id.raw += trees
+        spec.kind = match spec.kind {
+            .Rowids(id) => .Rowids(TableId { raw: offset + id.raw }),
+            .Clustered(id) => .Clustered(TableId { raw: offset + id.raw }),
+            .Secondary(id) => .Secondary(IndexId { raw: base + id.raw }),
+            .Schema => fail Error.Corrupt,
+        }
+        cat.trees.push(move spec)
+    }
+    for r in move extra.tables {
+        r.primary.raw += trees
+        for id in mut r.secondaries { id.raw += trees }
+        cat.tables.push(move r)
+    }
+    check_expression_budget(cat)?
+    let refs: Vec<ReferenceRule> = []
+    let i = cat.tables.len()
+    while i > offset.to_u64() {
+        i -= 1
+        if !cat.tables[i].has_references { continue }
+        let table = TableId { raw: i.to_u32() }
+        for r in move reference_rules(cat, table, cat.schema.tables[i].sql)? { refs.push(move r) }
+    }
+    let prior = std.mem.replace(mut objects.references, [])
+    for r in move prior { refs.push(move r) }
+    objects.references = move refs
+}
+
+/// Indexes follow schema order, while their tree specs are grouped by
+/// owner. Insert just after the owner's existing secondaries.
+priv fn append_index(p: Pager, mut cat: Catalog, row: [OwnedVal]) fails { Error } {
+    let .Some(ti) = cat.schema.table_index(text_field(row, 2)?) else { fail Error.Corrupt }
+    let t = cat.schema.tables[ti]
+    let ii = IndexId { raw: cat.schema.indexes.len().to_u32() }
+    let root = catalog_root(p, int_field(row, 3))?
+    let bound = write_index(text_field(row, 4)?, t)?
+    if !name_eq(bound.name, text_field(row, 1)?) { fail Error.Corrupt }
+    bound.root = root.raw
+    let primary: [IndexKey] = if t.cluster is .Some(key) { key.terms.view_of() } else { [] }
+    let at = cat.tables[ti].primary.raw + 1 + cat.tables[ti].secondaries.len().to_u32()
+    let id = TreeId { raw: at }
+    let tree = writer_index_spec(t, primary, mut bound, ii, id, root)?
+    cat.schema.indexes.push(move bound)
+    try { cat.trees.insert(at.to_u64(), move tree)? } catch { _ => fail Error.Corrupt }
+    cat.tables[ti].secondaries.push(id)
+    for i in (at.to_u64() + 1)..cat.trees.len() { cat.trees[i].id.raw += 1 }
+    for i in (ti + 1)..cat.tables.len() {
+        cat.tables[i].primary.raw += 1
+        for tree in mut cat.tables[i].secondaries { tree.raw += 1 }
+    }
+}
+
+priv fn check_expression_budget(cat: Catalog) fails { Error } {
+    let retained = 0u64
+    for r in cat.tables {
+        for q in r.checks { ss_charge_default_expr(q, mut retained)? }
+        for d in r.defaults {
+            if d.state is .Ready(q) { ss_charge_default_expr(q.view(), mut retained)? }
+            else { charge(mut retained, 64)? }
+        }
+    }
+}
+
+priv fn refresh_references(mut cat: Catalog, move objects: SqlObjects) fails { Error } {
+    let retained = 0u64
+    for r in mut objects.references {
+        charge_reference(r, mut retained)?
+        r.resolved = resolve_parent(cat, r)
+    }
+    objects.state = .Deferred
+    objects.names.clear()
+    objects.joins.clear()
+    cat.objects = .Some(move objects)
+}
+
+/// A view or trigger edit leaves physical trees and foreign keys untouched.
+priv fn rebind_programs(mut s: Session) -> Catalog needs { std.sys.Fs } fails { Error } {
+    let .Some(cat) = move std.mem.replace(mut s.catalog, .None) else { fail Error.Corrupt }
+    let .Some(objects) = move std.mem.replace(mut cat.objects, .None) else { fail Error.Corrupt }
+    let rows: Vec<Vec<OwnedVal>> = []
+    let ids: Vec<i64> = []
+    collect_physical(mut s.pager, 1, true, mut ids, mut rows)?
+    cat.schema.views.clear()
+    bind_views(mut cat.schema, rows.view_of())?
+    bind_objects(move cat, rows.view_of(), ids.view_of(), move objects.references)?
 }

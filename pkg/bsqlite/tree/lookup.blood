@@ -88,14 +88,21 @@ priv fn tr_lc_sync(p: Pager, mut tmp: TreeWork) {
     tr_lc_sync_slow(p, mut tmp)
 }
 
+/// A first write uses the ordinary page cache. Wait for evidence of repeated
+/// writes before allocating the leaf cache and decoding every root separator.
+/// The change counter controls only cache construction, never validation.
+@inline
+priv fn tr_cache_writes(p: Pager) -> bool {
+    p.fast_paths && p.sql.total_changes != 0
+}
+
 /// Cold path on a `LeafCache` miss: fetches `id` and records its slot/version stamps.
 priv fn tr_lc_miss(mut p: Pager, id: PageId, idx: u64, mut tmp: TreeWork) -> u32 needs { std.sys.Fs } fails { Error } {
     let t = fetch(mut p, id, .Current, .Seek)?
-    if !p.fast_paths { return t.slot.raw }
+    if !tr_cache_writes(p) { return t.slot.raw }
     if tmp.lc_entries.len() == 0 {
         let blank = LeafCache { page: 0, gen: 0, slot: 0, free_bytes: LC_NO_FREE, incarnation: 0, content: 0 }
-        tmp.lc_entries.reserve(LC_SLOTS)
-        for _ in 0..LC_SLOTS { tmp.lc_entries.push(blank) }
+        tmp.lc_entries = Vec.filled(LC_SLOTS, blank)
     }
     tmp.lc_entries[idx] = LeafCache {
         page: id.raw, gen: tmp.lc_gen, slot: t.slot.raw,
@@ -610,7 +617,7 @@ priv fn tr_rt_step(mut p: Pager, id: PageId, target: i64, probe: Probe, mut tmp:
 /// Fill `tmp`'s root-branch cache when a root-level table branch is small enough.
 @inline
 priv fn tr_rt_maybe_fill(p: Pager, id: PageId, slot: u32, g: Geometry, n: Node, depth: u32, probe: Probe, mut tmp: TreeWork) {
-    if p.fast_paths && depth == 0 && (probe is .Key) && (n.kind is .TableBranch) && n.count <= RT_MAX_KEYS {
+    if tr_cache_writes(p) && depth == 0 && (probe is .Key) && (n.kind is .TableBranch) && n.count <= RT_MAX_KEYS {
         tr_rt_fill(p, id, slot, g, n, tmp.lc_gen, mut tmp)
     }
 }

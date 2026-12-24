@@ -820,6 +820,14 @@ priv fn collect_rows(mut p: Pager, pgno: u32, mut rows: Vec<Vec<OwnedVal>>) need
 }
 
 priv fn collect_physical(mut p: Pager, pgno: u32, with_ids: bool, mut ids: Vec<i64>, mut rows: Vec<Vec<OwnedVal>>) needs { std.sys.Fs } fails { Error } {
+    collect_schema_tail(mut p, pgno, with_ids, [], mut ids, mut rows)?
+}
+
+/// During a local edit the writer owns the schema. Verify the admitted
+/// prefix by rowid and count its full physical size against the same limit
+/// as a fresh open, but decode only appended definitions.
+priv fn collect_schema_tail(mut p: Pager, pgno: u32, with_ids: bool, prefix: [CatalogEntry], mut ids: Vec<i64>, mut rows: Vec<Vec<OwnedVal>>) needs { std.sys.Fs } fails { Error } {
+    let seen = 0u64
     let c: TableCursor = TableCursor.open(p, pgno, false)
     let pagebuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(page_size(p))
     let rowbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(page_size(p))
@@ -828,9 +836,14 @@ priv fn collect_physical(mut p: Pager, pgno: u32, with_ids: bool, mut ids: Vec<i
         let page: [u8] = pagebuf.view_range(0, usable(p))
         for i in 0..h.count {
             let cell: TableCell = c.cell(page, h, i)?
-            if with_ids { ids.push(cell.rowid) }
             size += cell.total + 128
             if size > MAX_BUFFERED_RECORD { fail Error.Unsupported }
+            if seen < prefix.len {
+                if cell.rowid != prefix[seen].id.rowid { fail Error.Corrupt }
+                seen += 1
+                continue
+            }
+            if with_ids { ids.push(cell.rowid) }
             let row: Vec<OwnedVal> = []
             if cell.local == cell.total {
                 decode_owned(page[cell.payload_off..(cell.payload_off + cell.total)], 8, mut row)?
@@ -841,6 +854,7 @@ priv fn collect_physical(mut p: Pager, pgno: u32, with_ids: bool, mut ids: Vec<i
             rows.push(row)
         }
     }
+    if seen != prefix.len { fail Error.Corrupt }
 }
 
 priv fn text_field(row: [OwnedVal], i: u64) -> str fails { Error } {

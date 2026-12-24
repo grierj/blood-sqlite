@@ -44,8 +44,10 @@ priv fn index_frames_current(mut p: Pager, frames: [IndexFrame]) -> bool needs {
 }
 
 @inline
-priv fn phase_seek(index: Option<IndexPlan>, phase: u8) -> Option<IndexPlan> {
-    match index {
+priv fn phase_seek(src: ScanSpec, phase: u8) -> Option<IndexPlan> {
+    // prev positions itself at the upper bound on its first descent.
+    if src.index_order is .Some(.Desc) { return .None }
+    match src.index {
         .Some(plan) => .Some(plan_for_phase(plan, phase)),
         .None => .None,
     }
@@ -53,6 +55,15 @@ priv fn phase_seek(index: Option<IndexPlan>, phase: u8) -> Option<IndexPlan> {
 
 priv fn cursor_next_lits(mut ic: IndexCursor, mut p: Pager, use_bound: bool, bound: std.bytes.Bytes, q_lits: [u8]) -> Option<u64> needs { std.sys.Fs } fails { Error } {
     if use_bound { ic.next(mut p, bound.view_of())? } else { ic.next(mut p, q_lits)? }
+}
+
+priv fn step_index_entry(mut c: ReadCursor, mut p: Pager, q_lits: [u8]) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    if c.source.index_order is .Some(.Desc) {
+        let .Some(plan) = c.source.index else { fail Error.Corrupt }
+        let lits = if c.use_bound_lits { c.bound_lits.view_of() } else { q_lits }
+        return prev_index_entry(mut c.ordered[0], mut p, plan, lits)?
+    }
+    cursor_next_lits(mut c.ordered[0], mut p, c.use_bound_lits, c.bound_lits, q_lits)?
 }
 
 priv fn read_cursor_entry(mut ic: IndexCursor, mut p: Pager, u: u64, i: u64, eff: IndexPlan,
@@ -92,10 +103,12 @@ priv fn read_cursor_entry(mut ic: IndexCursor, mut p: Pager, u: u64, i: u64, eff
 /// modified tree re-opens and scans strictly past the last visited entry.
 priv fn ensure_index_current(mut p: Pager, schema: Schema, root: u32, q_lits: [u8], mut c: ReadCursor) needs { std.sys.Fs } fails { Error } {
     if c.mutation == .Some(p.mutation) || c.ordered.len() == 0 { return }
+    if !c.seen_ids.is_empty() { c.seen_ids[0].clear() }
+    let reverse = c.source.index_order is .Some(.Desc)
     let ph = c.ordered[0].phase
     let was_borrowed = c.ordered[0].borrowed
     if c.ordered[0].frames.len() == 0 {
-        c.ordered[0].reopen(p, root, phase_seek(c.source.index, ph), was_borrowed, ph)
+        c.ordered[0].reopen(p, root, phase_seek(c.source, ph), was_borrowed, ph)
         c.mutation = .Some(p.mutation)
         return
     }
@@ -106,8 +119,8 @@ priv fn ensure_index_current(mut p: Pager, schema: Schema, root: u32, q_lits: [u
     }
     let top = c.ordered[0].frames.len() - 1
     let last_at = c.ordered[0].frames[top].at
-    if last_at == 0 {
-        c.ordered[0].reopen(p, root, phase_seek(c.source.index, ph), was_borrowed, ph)
+    if !reverse && last_at == 0 {
+        c.ordered[0].reopen(p, root, phase_seek(c.source, ph), was_borrowed, ph)
         c.mutation = .Some(p.mutation)
         return
     }
@@ -116,7 +129,9 @@ priv fn ensure_index_current(mut p: Pager, schema: Schema, root: u32, q_lits: [u
     let prev_vals: Vec<OwnedVal> = []
     if c.ordered[0].frames[top].bytes.len() > 0 {
         let page = c.ordered[0].frames[top].bytes.view_range(0, u)
-        let cell = index_cell(page, c.ordered[0].frames[top].layout, last_at - 1)?
+        // next leaves at one past the entry, prev leaves it on the entry.
+        let last = if reverse { last_at } else { last_at - 1 }
+        let cell = index_cell(page, c.ordered[0].frames[top].layout, last)?
         let is_clustered: bool = c.source.index is .Some(ip) && ip.tail is .Clustered
         if cell.local == cell.total {
             decode_owned(page[cell.payload_off..(cell.payload_off + cell.local)], keys.len(), mut prev_vals)?
@@ -134,12 +149,12 @@ priv fn ensure_index_current(mut p: Pager, schema: Schema, root: u32, q_lits: [u
     }
     if c.idx_key.len() != 0 { c.idx_key.clear() }
     if prev_vals.len() < keys.len() { fail Error.Corrupt }
-    c.ordered[0].reopen(p, root, phase_seek(c.source.index, ph), was_borrowed, ph)
+    c.ordered[0].reopen(p, root, phase_seek(c.source, ph), was_borrowed, ph)
     c.ordered[0].no_shortcut = true
     defer { c.ordered[0].no_shortcut = false }
     let rec = Rec { types: [], offs: [], body: 0 }
     loop {
-        let .Some(i) = cursor_next_lits(mut c.ordered[0], mut p, c.use_bound_lits, c.bound_lits, q_lits)? else {
+        let .Some(i) = step_index_entry(mut c, mut p, q_lits)? else {
             if c.source.index is .Some(plan) && c.ordered[0].advance_phase(p, plan) { continue }
             c.resume = .End
             break
@@ -153,8 +168,8 @@ priv fn ensure_index_current(mut p: Pager, schema: Schema, root: u32, q_lits: [u
                 let cell = index_cell(page, h, i)?
                 if cell.local == cell.total {
                     let ord = index_record_cmp(page[cell.payload_off..(cell.payload_off + cell.local)], keys.view_of(), prev_vals.view_of(), mut rec)?
-                    if ord is .Greater {
-                        c.ordered[0].frames[d].at = i
+                    if (if reverse { flip_ord(ord) } else { ord }) is .Greater {
+                        c.ordered[0].frames[d].at = if reverse { i + 1 } else { i }
                         c.ordered[0].frames[d].child_next = false
                         break
                     }
@@ -196,8 +211,8 @@ priv fn ensure_index_current(mut p: Pager, schema: Schema, root: u32, q_lits: [u
                 index_record_cmp(c.tmp.view_of(), keys.view_of(), prev_vals.view_of(), mut rec)?
             }
         }
-        if ord is .Greater {
-            c.ordered[0].frames[d].at = i
+        if (if reverse { flip_ord(ord) } else { ord }) is .Greater {
+            c.ordered[0].frames[d].at = if reverse { i + 1 } else { i }
             c.ordered[0].frames[d].child_next = false
             break
         }
@@ -214,7 +229,7 @@ priv fn pull_index(mut p: Pager, schema: Schema, q: Query, args: RowArgs, t: Tab
     let idx_root = if c.source.index is .Some(plan) { plan.root } else { t.root }
     ensure_index_current(mut p, schema, idx_root, q_lits, mut c)?
     if c.resume is .End { return false }
-    let .Some(i) = cursor_next_lits(mut c.ordered[0], mut p, c.use_bound_lits, c.bound_lits, q_lits)? else {
+    let .Some(i) = step_index_entry(mut c, mut p, q_lits)? else {
         if c.source.index is .Some(plan) {
             if c.ordered[0].advance_phase(p, plan) {
                 c.idx_key.clear()
@@ -342,6 +357,7 @@ priv fn pull_index(mut p: Pager, schema: Schema, q: Query, args: RowArgs, t: Tab
         mut c.ordered[0], mut p, u, i, eff, c.use_bound_lits, c.bound_lits, q_lits,
         save_key, mut c.idx_key, mut c.buf.rec, slots_view, mut c.target,
     )?
+    if c.source.index_order is .Some(.Desc) { ord = flip_ord(ord) }
     if ord is .Greater {
         if c.ordered[0].advance_phase(p, plan) { c.idx_key.clear() }
         else { c.resume = .End }
@@ -349,10 +365,15 @@ priv fn pull_index(mut p: Pager, schema: Schema, q: Query, args: RowArgs, t: Tab
     }
     if ord is .Less { fail Error.Corrupt }
     if id is .Some(key) {
+        if !c.seen_ids.is_empty() {
+            let n = c.seen_ids[0].len()
+            if c.seen_ids[0].put(key, true) != n { fail Error.Corrupt }
+        }
         // A plan may have dropped a rowid bound from its filter; its range enforces it.
         if key < c.walk.range.lo || key > c.walk.range.hi { return false }
         let allow_fast = p.fast_paths
-        return match seek_local_rowid(mut p, t.root, key)? {
+        let skip = c.skip
+        let emitted = match seek_local_rowid(mut p, t.root, key)? {
             .Missing => fail Error.Corrupt,
             .Local(payload) => {
                 if allow_fast && c.fast.count != 0 && c.skip == 0 {
@@ -369,6 +390,8 @@ priv fn pull_index(mut p: Pager, schema: Schema, q: Query, args: RowArgs, t: Tab
                             mut c.buf.rec, mut c.buf.bytes, mut c.skip, mut c.tmp, mut cells, sql)?
             }
         }
+        if !emitted && c.skip == skip && c.source.index_order is .Some { fail Error.Corrupt }
+        return emitted
     }
     let record = primary_hit(mut p, t, c.primary, c.target, mut c.buf)?
     pull_record(mut p, q, args, t, c.buf.page.view_range(0, u), record, mut c.buf.rec, mut c.buf.bytes, mut c.skip, mut c.tmp, mut cells, sql)?

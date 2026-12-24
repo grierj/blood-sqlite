@@ -1,14 +1,66 @@
 /// `bsqlite` mutation lockstep index certification, `apply_change`, and `mu_point`.
 namespace bsqlite;
 
-/// Validate a non-partial 1-column ascending BINARY/INT secondary index against
-/// its rowid primary table in lockstep without materializing unindexed columns
-/// or sorting, returning `true` only when every primary row is wholly local with
-/// canonical serial encoding, strictly ascending in index order (matching SQLite
-/// storage-class order `INT < TEXT`), and byte-identical to the matching index
-/// entry (with identical row counts). Returns `false` on any overflow, NULL,
-/// REAL/BLOB, non-canonical integer, short/wide header, duplicate/out-of-order
-/// key, or mismatch so `mu_certify` runs the full sort-based verification.
+@derive(Copy)
+priv struct CertEntry { priv rowid: i64, priv key: i64 }
+
+/// Two 16-byte entries per ordinal, at most 1 MiB per verification batch.
+priv const CERT_BATCH_ROWS: u64 = 32_768
+
+/// Both walks have equal lengths, with strictly increasing table rowids
+/// and strictly increasing index keys. Matching every index entry by rowid
+/// therefore proves a bijection, even when the keys are in a different order.
+priv fn mu_match_batch(mut p: Pager, root: u32, field: u64, rows: [CertEntry],
+                       mut entries: Vec<CertEntry>, mut rec: Rec) -> bool needs { std.sys.Fs } fails { Error } {
+    let n = rows.len
+    if entries.len() != n { return false }
+    if n == 0 { return true }
+    let first = rows[0].rowid
+    let last = rows[n - 1].rowid
+    let dense = last.to_u64().wrapping_sub(first.to_u64()) == n - 1
+    let misses = 0u64
+    for i in 0..n {
+        let entry = entries[i]
+        if entry.rowid < first || entry.rowid > last {
+            // Compact off-batch entries in place, keeping the rows intact.
+            entries[misses] = entry
+            misses += 1
+            continue
+        }
+        let at = entry.rowid.to_u64().wrapping_sub(first.to_u64())
+        if !dense {
+            let (lo, hi) = (0u64, n)
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if rows[mid].rowid < entry.rowid { lo = mid + 1 } else { hi = mid }
+            }
+            at = lo
+        }
+        if at >= n || rows[at].rowid != entry.rowid || rows[at].key != entry.key { return false }
+    }
+    misses == 0 || match_integer_entries(mut p, root, field, mut entries.slice_mut(0, misses), mut rec)?
+}
+
+/// Visit outstanding index references in rowid order to reuse table pages.
+/// Both admission and write-time verification use the current snapshot.
+priv fn match_integer_entries(mut p: Pager, root: u32, field: u64, mut pending: [CertEntry],
+                             mut rec: Rec) -> bool needs { std.sys.Fs } fails { Error } {
+    pending.sort_unstable_by(|a: CertEntry, b: CertEntry| -> Ordering { a.rowid.cmp(b.rowid) })
+    for entry in pending {
+        let .Local(row) = seek_local_rowid(mut p, root, entry.rowid)? else { return false }
+        checked_record(row, row.len, mut rec)?
+        if field >= rec.types.len() { return false }
+        let ty = rec.types[field]
+        if ty != serial_int(entry.key) { return false }
+        if page_int_inline(row, rec.offs[field], ty.to_u8(), serial_width_1b(ty.to_u8())) != entry.key { return false }
+    }
+    true
+}
+
+/// Compare a single ascending BINARY index and its rowid table directly.
+/// Matching canonical integers and text need no extra storage. Out-of-order
+/// integer entries are checked in batches. Only a mismatch or unsupported
+/// shape needs the general verification in mu_certify.
 @overflow(wrap)
 priv fn mu_certify_lockstep_fast(mut p: Pager, t: Table, primary: TreeSpec, ix: TreeSpec, mut tmp: TreeWork) -> bool needs { std.sys.Fs } fails { Error } {
     if !p.fast_paths || p.phase is .Poisoned || t.generated.len() != 0 { return false }
@@ -56,6 +108,9 @@ priv fn mu_certify_lockstep_fast(mut p: Pager, t: Table, primary: TreeSpec, ix: 
     let has_prev = false
     let prev_is_text = false
     let prev_i = 0i64
+    let prev_rowid = 0i64
+    let rows: Vec<CertEntry> = []
+    let entries: Vec<CertEntry> = []
     let ok = true
     while pat is .Some(ppos) {
         let .Some(ipos) = iat else { ok = false; break }
@@ -94,7 +149,7 @@ priv fn mu_certify_lockstep_fast(mut p: Pager, t: Table, primary: TreeSpec, ix: 
                         let (ifirst, icontent) = (inode.first.to_u64(), inode.content.to_u64())
                         let (prev_in_page, prev_poff, prev_plen) = (false, 0u64, 0u64)
                         let (c_valid, c_ptot, c_hdr8, c_hmask, c_ty, c_off, c_w) = (false, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
-                        while page_ok && ps < pcount && islot < ix_limit {
+                        while page_ok && ps < pcount && islot < ix_limit && rows.len() < CERT_BATCH_ROWS {
                             let poff = std.bytes.load_u16_be(pbytes, pfirst + (ps.to_u64() << 1)).to_u64()
                             if poff < pcontent || poff + 3 > u { page_ok = false; break }
                             let (ptot, p1) = if pbytes[poff] < 0x80 {
@@ -154,26 +209,35 @@ priv fn mu_certify_lockstep_fast(mut p: Pager, t: Table, primary: TreeSpec, ix: 
                                 page_varint(ibytes, istart)
                             }
                             if ibody == 0 || ibody > u || itot < 3 || itot > max_ix || itot > u - ibody { page_ok = false; break }
-                            let rid_ty = serial_int(rid)
-                            let rid_w = serial_width_1b(rid_ty.to_u8())
-                            if itot != 3 + col_w + rid_w || ibytes[ibody] != 3u8 ||
-                               ibytes[ibody + 1] != col_ty.to_u8() || ibytes[ibody + 2] != rid_ty.to_u8() {
-                                page_ok = false
-                                break
-                            }
-                            let irid = page_int_inline(ibytes, ibody + 3 + col_w, rid_ty.to_u8(), rid_w)
-                            if irid != rid { page_ok = false; break }
+                            if has_prev && rid <= prev_rowid { page_ok = false; break }
+                            prev_rowid = rid
+                            if ibytes[ibody] != 3u8 { page_ok = false; break }
+                            let index_ty = ibytes[ibody + 1]
+                            let rid_ty = ibytes[ibody + 2]
+                            if rid_ty < 1 || rid_ty > 9 || rid_ty == 7 { page_ok = false; break }
+                            let rid_w = serial_width_1b(rid_ty)
                             if is_int {
+                                if index_ty < 1 || index_ty > 9 || index_ty == 7 { page_ok = false; break }
+                                let iw = serial_width_1b(index_ty)
+                                if itot != 3 + iw + rid_w { page_ok = false; break }
+                                let irid = page_int_inline(ibytes, ibody + 3 + iw, rid_ty, rid_w)
+                                let icur = page_int_inline(ibytes, ibody + 3, index_ty, iw)
                                 let cur_i = page_int_inline(pbytes, pbody + col_off, col_ty.to_u8(), col_w)
-                                if serial_int(cur_i) != col_ty { page_ok = false; break }
-                                let icur = page_int_inline(ibytes, ibody + 3, col_ty.to_u8(), col_w)
-                                if icur != cur_i { page_ok = false; break }
-                                if has_prev && (prev_is_text || cur_i <= prev_i) { page_ok = false; break }
+                                if serial_int(cur_i) != col_ty || serial_int(icur) != index_ty.to_u64() ||
+                                    serial_int(irid) != rid_ty.to_u64() { page_ok = false; break }
+                                if has_prev && (prev_is_text || icur <= prev_i) { page_ok = false; break }
+                                if !rows.is_empty() || irid != rid || icur != cur_i {
+                                    rows.push(CertEntry { rowid: rid, key: cur_i })
+                                    entries.push(CertEntry { rowid: irid, key: icur })
+                                }
                                 has_prev = true
                                 prev_is_text = false
-                                prev_i = cur_i
+                                prev_i = icur
                                 prev_in_page = false
                             } else {
+                                if !rows.is_empty() || itot != 3 + col_w + rid_w || index_ty != col_ty.to_u8() ||
+                                    serial_int(rid) != rid_ty.to_u64() ||
+                                    page_int_inline(ibytes, ibody + 3 + col_w, rid_ty, rid_w) != rid { page_ok = false; break }
                                 let (coff, ioff3) = (pbody + col_off, ibody + 3)
                                 if col_w >= 8 && col_w <= 16 {
                                     let tail = col_w - 8
@@ -224,6 +288,13 @@ priv fn mu_certify_lockstep_fast(mut p: Pager, t: Table, primary: TreeSpec, ix: 
             }
         }
         if !page_ok { ok = false; break }
+        // Off-batch lookups can evict either page. All page borrows have
+        // ended here and the cursor positions below use only page IDs and slots.
+        if rows.len() == CERT_BATCH_ROWS {
+            if !mu_match_batch(mut p, primary.root.raw, f, rows.view_of(), mut entries, mut tmp.decode.left)? { ok = false; break }
+            rows.clear()
+            entries.clear()
+        }
         if src.path.len() == 0 || index.path.len() == 0 { ok = false; break }
         if ps == pcount {
             let last_p = ps - 1
@@ -248,7 +319,7 @@ priv fn mu_certify_lockstep_fast(mut p: Pager, t: Table, primary: TreeSpec, ix: 
             iat = .Some(next_i)
         }
     }
-    if ok && (iat is .None) { return true }
+    if ok && (iat is .None) && mu_match_batch(mut p, primary.root.raw, f, rows.view_of(), mut entries, mut tmp.decode.left)? { return true }
     seek_undo(mut p, mark)
     false
 }
@@ -749,7 +820,7 @@ priv fn mu_edit(mut p: Pager, t: Table, spec: TreeSpec, old: Option<view WriteRo
     if old_active {
         if old is .Some(a) {
             // One descent proves the old entry (exact or certified compact REAL) and removes it.
-            if secondary { remove_certified(mut p, t, spec, before, mut tmp)? }
+            if secondary { let _ = remove_certified(mut p, t, spec, before, mut tmp)? }
             else {
                 let key: Key = if spec.kind is .Rowids { .Rowid(a.id) } else { .Record(before, terms) }
                 change_cell(mut p, spec, .Remove(key), mut tmp)?

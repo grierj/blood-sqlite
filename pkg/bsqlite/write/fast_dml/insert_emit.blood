@@ -161,7 +161,7 @@ priv fn fd_find_index_leaf1(mut p: Pager, spec: TreeSpec, is_text: bool, key: i6
             return .None
         }
         let hit = eq_slot == lo
-        if tmp.path.len() == 0 && (n.kind is .IndexBranch) && n.count <= RT_MAX_KEYS &&
+        if tmp.path.len() == 0 && (n.kind is .IndexBranch) && n.count <= RT_MAX_KEYS && tr_cache_writes(p) &&
            (tmp.ir_gen != tmp.lc_gen || tmp.ir_root != id.raw || tmp.ir_kind != want_kind || tmp.ir_flags != flags) {
             if is_text {
                 tr_ir_fill_text1(p, id, sl, g, n, max_local, lock_pg, flags, tmp.lc_gen, mut tmp)

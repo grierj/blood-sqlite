@@ -1118,6 +1118,7 @@ test "clustered prefix assembly separates comparison demand from resume key and 
         assert ix_rows(mut db, "SELECT '%' LIKE x'EFBFBE25' ESCAPE x'EFBFBF'", [])? == "0\n"
         assert ix_rows(mut db, "SELECT '%' LIKE x'EFBFBE25' ESCAPE x'EFBFBD'", [])? == "0\n"
 
+        // A literal LIMIT compiles to a SelectPlan. The session owns its active cursor.
         // Progressive composite-PK comparison during cursor repositioning after mutation:
         // when the leading key resolves order, an over-cap trailing key blob is not assembled.
         let _ = db.exec("CREATE TABLE cp(k INT, v BLOB, PRIMARY KEY(k, v)) WITHOUT ROWID;")?
@@ -1125,13 +1126,14 @@ test "clustered prefix assembly separates comparison demand from resume key and 
         let cps = db.prepare("SELECT k FROM cp WHERE k >= 1 LIMIT 2")?
         let cprun = try {
             assert cps.step(mut db)? == .Row && test_integer(cps, 0)? == 1
-            assert cps.reading.len() == 1 && cps.reading[0].cursor.ordered[0].frames.len() > 0
-            cps.reading[0].cursor.cap = 64
-            cps.reading[0].cursor.tmp.clear()
+            assert db.session.frame_owner == cps.serial && db.session.frame.len() == 1
+            assert db.session.frame[0].ordered[0].frames.len() > 0
+            db.session.frame[0].cap = 64
+            db.session.frame[0].tmp.clear()
             let _ = db.exec("INSERT INTO cp VALUES(0, x'00')")?
-            assert !index_frames_current(mut db.session.pager, cps.reading[0].cursor.ordered[0].frames.view_of())
+            assert !index_frames_current(mut db.session.pager, db.session.frame[0].ordered[0].frames.view_of())
             assert cps.step(mut db)? == .Row && test_integer(cps, 0)? == 3
-            assert cps.reading[0].cursor.tmp.len() == 0
+            assert db.session.frame[0].tmp.len() == 0
             assert cps.step(mut db)? == .Done
         }
         checked_finish(move cps, mut db)?
@@ -1143,13 +1145,14 @@ test "clustered prefix assembly separates comparison demand from resume key and 
         let cos = db.prepare("SELECT length(k) FROM co WHERE k >= '1' LIMIT 2")?
         let corun = try {
             assert cos.step(mut db)? == .Row && test_integer(cos, 0)? == 201
-            assert cos.reading.len() == 1 && cos.reading[0].cursor.ordered[0].frames.len() > 0
-            cos.reading[0].cursor.cap = 512
-            cos.reading[0].cursor.tmp.clear()
+            assert db.session.frame_owner == cos.serial && db.session.frame.len() == 1
+            assert db.session.frame[0].ordered[0].frames.len() > 0
+            db.session.frame[0].cap = 512
+            db.session.frame[0].tmp.clear()
             let _ = db.exec("INSERT INTO co VALUES('0', x'00')")?
-            assert !index_frames_current(mut db.session.pager, cos.reading[0].cursor.ordered[0].frames.view_of())
+            assert !index_frames_current(mut db.session.pager, db.session.frame[0].ordered[0].frames.view_of())
             assert cos.step(mut db)? == .Row && test_integer(cos, 0)? == 201
-            assert cos.reading[0].cursor.tmp.len() < 512
+            assert db.session.frame[0].tmp.len() < 512
             assert cos.step(mut db)? == .Done
         }
         checked_finish(move cos, mut db)?
@@ -1161,10 +1164,11 @@ test "clustered prefix assembly separates comparison demand from resume key and 
         let cts = db.prepare("SELECT k FROM ct WHERE k >= 3 LIMIT 2")?
         let ctrun = try {
             assert cts.step(mut db)? == .Row && test_integer(cts, 0)? == 3
-            assert cts.reading.len() == 1 && cts.reading[0].cursor.ordered[0].frames.len() > 0
-            cts.reading[0].cursor.cap = 64
+            assert db.session.frame_owner == cts.serial && db.session.frame.len() == 1
+            assert db.session.frame[0].ordered[0].frames.len() > 0
+            db.session.frame[0].cap = 64
             let _ = db.exec("INSERT INTO ct VALUES(0, x'00')")?
-            assert !index_frames_current(mut db.session.pager, cts.reading[0].cursor.ordered[0].frames.view_of())
+            assert !index_frames_current(mut db.session.pager, db.session.frame[0].ordered[0].frames.view_of())
             assert (try cts.step(mut db)) is .Err(.Busy)
             assert db.session.pager.err_primary == ABI_BUSY
         }

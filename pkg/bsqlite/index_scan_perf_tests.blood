@@ -430,6 +430,8 @@ test "index_rowids_rev and probe_budget: cap 0, overflow keys, tiny pool, cycles
             defer Database.close(move ro)
             assert isp_is_corrupt(mut ro, "SELECT id FROM td INDEXED BY ixd WHERE a = 1 ORDER BY b DESC LIMIT 2")
             assert isp_is_corrupt(mut ro, "SELECT id FROM td INDEXED BY ixd WHERE a = 1 ORDER BY b ASC LIMIT 2")
+            assert isp_step_is_corrupt(mut ro, "SELECT id FROM td INDEXED BY ixd WHERE a = 1 ORDER BY b DESC LIMIT 2")
+            assert isp_step_is_corrupt(mut ro, "SELECT id FROM td INDEXED BY ixd WHERE a = 1 ORDER BY b ASC LIMIT 2")
         }
 
         // Stale index key truncated at LIMIT cap fails Corrupt instead of silently dropping row 3.
@@ -448,6 +450,7 @@ test "index_rowids_rev and probe_budget: cap 0, overflow keys, tiny pool, cycles
             let ro = Database.open("/isp_stale_trim.db")?
             defer Database.close(move ro)
             assert isp_is_corrupt(mut ro, "SELECT id FROM ts WHERE a = 'k001' ORDER BY b DESC LIMIT 2")
+            assert isp_step_is_corrupt(mut ro, "SELECT id FROM ts WHERE a = 'k001' ORDER BY b DESC LIMIT 2")
         }
     }
 }

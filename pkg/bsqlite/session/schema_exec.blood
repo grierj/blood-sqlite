@@ -176,15 +176,6 @@ priv fn apply_schema_edit(mut s: Session, edit: SchemaEdit) -> bool needs { std.
             let next = TreeId { raw: cat.trees.len().to_u32() }
             let root = ss_new_root(mut s.pager, next, PAGE_LEAF_INDEX)?
             ss_schema_row(mut s.pager, cat, "index", ix.name, ix.table, root, ix.sql, mut s.work, mut s.tree)?
-            // Reload so the new tree has its compiled spec, then fill it.
-            ss_bump_cookie(mut s.pager)?
-            s.catalog = .Some(ss_writer_catalog_with_key(mut s.pager, s.hash_key)?)
-            let .Some(now) = s.catalog else { fail Error.Corrupt }
-            let .Some(new_ii) = ss_index_of(now, ix.name) else { fail Error.Corrupt }
-            let .Some(owner_i) = now.schema.table_index(ix.table) else { fail Error.Corrupt }
-            let tree = ss_index_tree(now, new_ii)?
-            ss_build_index(mut s.pager, now, owner_i, tree, mut s.work, mut s.tree)?
-            return true
         }
         .CreateFts(ft) => {
             ss_format_schema(mut s.pager)?
@@ -198,11 +189,6 @@ priv fn apply_schema_edit(mut s: Session, edit: SchemaEdit) -> bool needs { std.
                 ss_schema_row(mut s.pager, cat, "table", sn, sn, root, ssql, mut s.work, mut s.tree)?
                 si += 1u32
             }
-            ss_bump_cookie(mut s.pager)?
-            s.catalog = .Some(ss_writer_catalog_with_key(mut s.pager, s.hash_key)?)
-            let .Some(now) = s.catalog else { fail Error.Corrupt }
-            fts_init_rows(mut s.pager, now, ft, mut s.tree)?
-            return true
         }
         .Drop(names, trees) => {
             if names.len() > 0 {
@@ -403,23 +389,29 @@ priv fn run_schema_edit(mut s: Session, edit: SchemaEdit) needs { std.sys.Fs } f
     fts_flush(mut s)?
     stamp_sql_clock(mut s.pager)
     if edit is .Delta(delta) { execute_delta(mut s, delta.clone())?; return }
-    let keep = !s.trusted && (edit is .CreateTable(_) || edit is .CreateIndex(_))
     let boundary = begin_statement(mut s)?
     let floor = s.pager.work.spool_top
     let changed = try {
-        // IF NOT EXISTS no-ops arrive as SchemaEdit.NoChange (keep == false), and CreateIndex
-        // reloads s.catalog mid-edit to build the new tree, so snapshot before apply_schema_edit.
-        let before: Option<Catalog> = if keep { s.catalog.clone() } else { .None }
         drop_effects(mut s, edit)?
         if apply_schema_edit(mut s, edit)? {
             advance_layout(mut s)?
-            let next = ss_writer_catalog_with_key(mut s.pager, s.hash_key)?
-            if keep {
-                match move before {
-                    .Some(old) => s.facts.current = preserve_classes_with_key(mut s.pager, old, next, s.facts, s.hash_key)?,
-                    .None => s.facts.current = .Unavailable,
-                }
-            } else { s.facts.current = .Unavailable }
+            let .Some(old) = s.catalog else { fail Error.Corrupt }
+            let start = old.tables.len()
+            let next = if (edit is .CreateTable | .CreateIndex) && old.schema.fts.is_empty() {
+                append_catalog(mut s)?
+            } else { ss_writer_catalog_with_key(mut s.pager, s.hash_key)? }
+            if edit is .CreateIndex(ix) {
+                let .Some(ii) = ss_index_of(next, ix.name) else { fail Error.Corrupt }
+                let .Some(ti) = next.schema.table_index(ix.table) else { fail Error.Corrupt }
+                let tree = ss_index_tree(next, ii)?
+                ss_build_index(mut s.pager, next, ti, tree, mut s.work, mut s.tree)?
+            }
+            if edit is .CreateFts(ft) { fts_init_rows(mut s.pager, next, ft, mut s.tree)? }
+            if !s.trusted && edit is .CreateTable {
+                extend_classes(mut s.pager, mut s.facts, start, next)?
+            } else if s.trusted || !(edit is .CreateIndex) {
+                s.facts.current = .Unavailable
+            }
             s.catalog = .Some(move next)
             check_session(mut s, .Statement)?
         }

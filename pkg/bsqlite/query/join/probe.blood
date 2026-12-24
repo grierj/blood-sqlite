@@ -1001,7 +1001,8 @@ priv fn probe_int_val(key: JoinKey, tuple: Tuple) -> Option<i64> {
 @inline
 priv fn emit_join_row(mut p: Pager, q: Query, t: TableRef, tuple: Tuple, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
     if tuple.fast && tuple.direct_cols.len() > 0 && (q.filter is .None || tuple.skip_filter) &&
-        !q.has_agg && !has_win(q) && !q.stream && q.order.len() == 0 && !q.distinct && acc.results.cap == 0 {
+        !q.has_agg && !has_win(q) && !q.stream && !q.distinct &&
+        (acc.presorted || (q.order.len() == 0 && acc.results.cap == 0)) {
         acc.seen += 1
         if acc.seen <= q.skip_proj {
             acc.results.skipped += 1

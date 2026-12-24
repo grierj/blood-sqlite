@@ -4,7 +4,11 @@ namespace bsqlite
 /// SELECT on an empty table and a non-SELECT control returning no columns
 /// are distinct. Neither invents an initial row.
 @derive(Copy)
-priv struct ScanSpec { priv table: Option<u64>, priv index: Option<IndexPlan>, priv root: u32 }
+priv struct ScanSpec {
+    priv table: Option<u64>, priv index: Option<IndexPlan>, priv root: u32,
+    /// Physical direction when the secondary index satisfies ORDER BY.
+    priv index_order: Option<Direction> = .None,
+}
 
 @derive(Copy)
 priv enum ScanResume { Singleton, Ordered, Point(i64), Rowids, Index, End, Stored, Flat }
@@ -45,6 +49,9 @@ priv struct ReadCursor {
     priv tmp: std.bytes.Bytes = std.bytes.Bytes.new(),
     priv rows: Vec<OutRow> = [],
     priv rowids: Vec<i64> = [],
+    /// Ordered probes must reject duplicate locators even without sorting
+    /// a materialized list. Grow only as the caller consumes the scan.
+    priv seen_ids: Vec<std.SecureMap<i64, bool>> = [],
     priv order_rows: OrderRows = OrderRows {},
     priv skip: u64 = 0,
     priv remaining: u64 = std.u64.MAX,
@@ -160,8 +167,13 @@ priv fn read_cursor(p: Pager, schema: Schema, move q: Query, move rel: Relation)
     if rel.rowids.len() > 0 { c.rowids = move rel.rowids }
     start_cursor(p, schema, rel.storage.view_of(), q, q.filter, [], mut c)?
     if c.resume is .Index && src.index is .Some(ix) {
-        strip_cursor_index_eq(schema, src, rel.storage.view_of(), ix, mut q)?
-        if p.fast_paths { c.fast = range_projection(q, src, schema) }
+        if src.index_order is .Some {
+            // Keep the full predicate to catch stale index entries.
+            c.seen_ids.push(std.SecureMap.with_key(schema.hash_key))
+        } else {
+            strip_cursor_index_eq(schema, src, rel.storage.view_of(), ix, mut q)?
+            if p.fast_paths { c.fast = range_projection(q, src, schema) }
+        }
     }
     PendingRead { columns: move rel.storage, query: .Some(Box.new(move q)), cursor: move c }
 }
@@ -216,11 +228,11 @@ priv fn open_scan(p: Pager, schema: Schema, cols: [ColSpec], q: Query, narrow: O
             c.slots = locator_slots(schema.indexes[i].layout.keys, k.terms)?
             c.primary = k.terms.clone()
         }
-        let eff = plan_for_phase(active, 0)
+        let seek = phase_seek(c.source, 0)
         if c.ordered.len() == 0 {
-            c.ordered.push(IndexCursor.open_borrowed(p, active.root, .Some(eff)))
+            c.ordered.push(IndexCursor.open_borrowed(p, active.root, seek))
         } else {
-            c.ordered[0].reopen(p, active.root, .Some(eff), true, 0)
+            c.ordered[0].reopen(p, active.root, seek, true, 0)
         }
         c.idx_key.clear()
         c.resume = .Index
@@ -502,7 +514,7 @@ priv struct PlanHead { priv narrow: Option<ExprId>, priv source: ScanSpec, priv 
 priv fn select_plan(mut q: Query, pull: Option<ScanSpec>, storage: [ColSpec], schema: Schema) -> Option<PlanHead> fails { Error } {
     let .Some(source) = pull else { return .None }
     if q.subqueries.len() > 0 || q.ctes.len() > 0 || q.arms.len() > 0 || q.bounds.len() > 0 { return .None }
-    if q.has_agg || has_win(q) || q.order.len() > 0 || q.having is .Some || q.sources.len() > 1 { return .None }
+    if q.has_agg || has_win(q) || q.having is .Some || q.sources.len() > 1 { return .None }
     let narrow = q.filter
     let access: PlanAccess = if source.root == 0 { .Once } else { .Walk }
     let param_indexed = false
@@ -533,6 +545,15 @@ priv fn select_plan(mut q: Query, pull: Option<ScanSpec>, storage: [ColSpec], sc
             if rem is .Some(r) {
                 if mentions_operand(q, r) { return .None }
             } else { () }
+            if q.order.len() > 0 {
+                // A forward walk must enforce every predicate and order
+                // every non-equality key, leaving rowid as the tie breaker.
+                if rem is .Some || !(ix.tail is .Rowid) || plan_ord_start(ix.access) + q.order.len() != ix.arity { return .None }
+                ix.all_stripped = true
+                let .Some((_, reverse)) = trim_index_order(schema, q, t, ix, MAX_INDEX_IDS) else { return .None }
+                if reverse { return .None }
+                q.order.clear()
+            }
             source.index = .Some(ix)
             q.filter = rem
             access = .Walk
@@ -544,6 +565,7 @@ priv fn select_plan(mut q: Query, pull: Option<ScanSpec>, storage: [ColSpec], sc
         let found = false
         q.filter = strip_keys(mut q, t, f, mut found)
     }
+    if q.order.len() > 0 { return .None }
     if !param_indexed && source.root != 0 && source.index is .Some(ix) && q.filter is .Some(fe) &&
         q.value_rows.len() == 0 && q.sources.len() == 1 && q.sources[0].on is .None {
         let forced = q.sources[0].hint is .Force

@@ -3533,7 +3533,7 @@ test "mu_certify_lockstep_fast hits and bailout guards" {
         let _ = db.exec("INSERT INTO tm_bad VALUES(1, 'abc'), (2, 5);")?
         assert !fd_w9_cert_fast(mut db, "tm_bad", 0)?
 
-        // 5. Bailout guards: REAL affinity, NULL, REAL, BLOB, DESC, NOCASE, partial, out-of-order, non-canonical int, duplicate, generated.
+        // 5. Bailout guards: REAL affinity, NULL, REAL, BLOB, DESC, NOCASE, partial, non-canonical int, duplicate, generated.
         let _ = db.exec("CREATE TABLE tr(id INTEGER PRIMARY KEY, k REAL UNIQUE); INSERT INTO tr VALUES(1, 1.0);")?
         assert !fd_w9_cert_fast(mut db, "tr", 0)?
         let _ = db.exec("CREATE TABLE tn(id INTEGER PRIMARY KEY, k INT UNIQUE); INSERT INTO tn VALUES(1, NULL);")?
@@ -3549,7 +3549,7 @@ test "mu_certify_lockstep_fast hits and bailout guards" {
         let _ = db.exec("CREATE TABLE tp(id INTEGER PRIMARY KEY, k INT); CREATE UNIQUE INDEX tp_k ON tp(k) WHERE k IS NOT NULL; INSERT INTO tp VALUES(1, 1);")?
         assert !fd_w9_cert_fast(mut db, "tp", 0)?
         let _ = db.exec("CREATE TABLE to_(id INTEGER PRIMARY KEY, k INT UNIQUE); INSERT INTO to_ VALUES(1, 10), (2, 5);")?
-        assert !fd_w9_cert_fast(mut db, "to_", 0)?
+        assert fd_w9_cert_fast(mut db, "to_", 0)?
         let _ = db.exec("CREATE TABLE tdup(id INTEGER PRIMARY KEY, k INT); CREATE INDEX tdup_k ON tdup(k); INSERT INTO tdup VALUES(1, 5), (2, 5);")?
         assert !fd_w9_cert_fast(mut db, "tdup", 0)?
         let _ = db.exec("CREATE TABLE tgen(id INTEGER PRIMARY KEY, k INT UNIQUE, g INT GENERATED ALWAYS AS (k + 1) VIRTUAL); INSERT INTO tgen(id, k) VALUES(1, 1);")?
@@ -7513,5 +7513,181 @@ test "fast_append_ints and fast_insert_inside INSERT OR IGNORE parity and raw tu
         assert done_d && parity_d && val_d && same_d
         assert fd_ok(mut fast)?
         assert fd_ok(mut slow)?
+    }
+}
+
+test "plain UPDATE skips only unrelated foreign keys and triggers" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/update-events", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON;
+            CREATE TABLE p(id INTEGER PRIMARY KEY, v INT);
+            CREATE TABLE c(id INTEGER PRIMARY KEY, parent INT REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED, v INT);
+            CREATE TABLE audit(n INT);
+            CREATE TRIGGER log_parent AFTER UPDATE OF parent ON c BEGIN INSERT INTO audit VALUES(new.parent); END;
+            INSERT INTO p VALUES(1,3),(2,4);
+            INSERT INTO c VALUES(7,1,5),(8,1,6);
+            BEGIN IMMEDIATE; SAVEPOINT s")?
+        assert fd_try_one(mut db, "UPDATE c SET v=v+1 WHERE id=?1", [.Int(7)])?
+        assert fd_try_one(mut db, "UPDATE p SET v=v+1 WHERE id=?1", [.Int(1)])?
+        assert fd_try_one(mut db, "UPDATE c SET v=v+1 WHERE id>=?1", [.Int(7)])?
+        assert connection_int(mut db, "SELECT sum(v) FROM c")? == 14
+        assert connection_int(mut db, "SELECT count(*) FROM audit")? == 0
+        assert !fd_try_one(mut db, "UPDATE c SET parent=?1 WHERE id=7", [.Int(2)])?
+        let _ = db.exec("UPDATE c SET parent=2 WHERE id=7")?
+        assert connection_int(mut db, "SELECT sum(n) FROM audit")? == 2
+        let _ = db.exec("ROLLBACK TO s; RELEASE s; INSERT INTO c VALUES(9,99,0)")?
+        assert connection_int(mut db, "SELECT sum(v) FROM c")? == 11
+        assert !fd_try_one(mut db, "UPDATE c SET v=v+1 WHERE id=?1", [.Int(7)])?
+        assert (try db.exec("COMMIT")) is .Err(.Constraint)
+        let _ = db.exec("ROLLBACK")?
+        assert fd_ok(mut db)?
+    }
+}
+
+test "integer index certification pairs sparse rowids with their exact keys" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/pairs", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, k INT UNIQUE);
+            INSERT INTO t VALUES(-9223372036854775808,-100),(0,40),(10,20),(9223372036854775807,1)")?
+        assert fd_w9_cert_fast(mut db, "t", 0)?
+        // Swap keys in the table alone. The counts, rowids and key sets
+        // still match but neither index entry identifies the right row.
+        fd_set_row_raw(mut db, "t", 0, [3,0,1,20])?
+        fd_set_row_raw(mut db, "t", 10, [3,0,1,40])?
+        assert !fd_w9_cert_fast(mut db, "t", 0)?
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let ti = fd_w9_find_table(db, "t")?
+        let ix = cat.trees[cat.tables[ti].secondaries[0].raw]
+        assert (try mu_certify(mut db.session.pager, cat, TableId { raw: ti.to_u32() }, ix, mut db.session.tree)) is .Err(.Corrupt)
+    }
+}
+
+test "shuffled unique updates across leaves preserve membership through rollback and splits" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/leaves", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; PRAGMA journal_mode=WAL;
+            CREATE TABLE t(id INTEGER PRIMARY KEY, k INT NOT NULL UNIQUE);
+            BEGIN IMMEDIATE")?
+        let ins = db.prepare("INSERT INTO t VALUES(?1,?2)")?
+        let seeded = try {
+            for i in 0i64..509i64 {
+                fd_bind2(mut ins, .Int(i), .Int(i * 97 % 509))?
+                assert fd_step(mut ins, mut db)? == .Done
+            }
+        }
+        checked_finish(move ins, mut db)?
+        if seeded is .Err(e) { fail e }
+        let _ = db.exec("COMMIT")?
+        assert fd_w9_cert_fast(mut db, "t", 0)?
+        let _ = db.exec("BEGIN IMMEDIATE; SAVEPOINT s")?
+        let st = db.prepare("UPDATE t SET k=k+509 WHERE id=?1")?
+        let updated = try {
+            for round in 0..2 {
+                for i in 0i64..509i64 {
+                    st.bind(1, .Int(i * 37 % 509))?
+                    assert fd_step(mut st, mut db)? == .Done
+                }
+                assert connection_int(mut db, "SELECT count(*) FROM t WHERE k=(id*97)%509+509")? == 509
+                assert fd_w9_cert_fast(mut db, "t", 0)?
+                if round == 0 {
+                    let _ = db.exec("ROLLBACK TO s; RELEASE s")?
+                    assert connection_int(mut db, "SELECT max(k) FROM t")? == 508
+                }
+            }
+        }
+        checked_finish(move st, mut db)?
+        if updated is .Err(e) { fail e }
+        assert (try db.exec("UPDATE t SET k=509 WHERE id=1")) is .Err(.Constraint)
+        let _ = db.exec("COMMIT")?
+        assert fd_ok(mut db)?
+    }
+}
+
+test "integer index verification checks a final partial batch against earlier table rows" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/batch-coverage", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, k INT NOT NULL UNIQUE);
+            BEGIN IMMEDIATE; INSERT INTO t VALUES(1,1),(2,0)")?
+        let st = db.prepare("INSERT INTO t VALUES(?1,?2)")?
+        let seeded = try {
+            for i in 0..CERT_BATCH_ROWS {
+                let id = i.to_i64() + 3
+                fd_bind2(mut st, .Int(id), .Int(-id))?
+                assert fd_step(mut st, mut db)? == .Done
+            }
+        }
+        checked_finish(move st, mut db)?
+        if seeded is .Err(e) { fail e }
+        let _ = db.exec("COMMIT")?
+        assert fd_w9_cert_fast(mut db, "t", 0)?
+
+        // The last two index entries point back into the first batch.
+        // Swap only their table values, preserving both key sets and counts.
+        fd_set_row_raw(mut db, "t", 1, [3,0,8])?
+        fd_set_row_raw(mut db, "t", 2, [3,0,9])?
+        assert !fd_w9_cert_fast(mut db, "t", 0)?
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let ti = fd_w9_find_table(db, "t")?
+        let ix = cat.trees[cat.tables[ti].secondaries[0].raw]
+        assert (try mu_certify(mut db.session.pager, cat, TableId { raw: ti.to_u32() }, ix, mut db.session.tree)) is .Err(.Corrupt)
+    }
+}
+
+test "writer admission verifies unique integer keys across leaves and promoted entries" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/admit-keys", "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, k INT NOT NULL UNIQUE);
+                BEGIN IMMEDIATE")?
+            let st = db.prepare("INSERT INTO t VALUES(?1,0,?2)")?
+            let result = try {
+                for i in 0i64..2048i64 {
+                    fd_bind2(mut st, .Int(i - 2), .Int((i * 733) % 2048))?
+                    assert fd_step(mut st, mut db)? == .Done
+                }
+            }
+            checked_finish(move st, mut db)?
+            if result is .Err(e) { fail e }
+            let _ = db.exec("COMMIT")?
+        }
+        {
+            let db = Database.open_writer("/admit-keys", "")?
+            defer Database.close(move db)
+            assert !db.session.facts.trusted
+            assert db.session.facts.coverage[0] == .Exact(db.session.pager.schema_epoch, db.session.pager.mutation)
+            assert fd_ok(mut db)?
+            // Swap keys 0 and 733 without touching the index, its order or its count.
+            fd_set_row_raw(mut db, "t", -2, [4,0,8,2,2,221])?
+            fd_set_row_raw(mut db, "t", -1, [4,0,8,8])?
+        }
+        let db = Database.open_writer("/admit-keys", "")?
+        defer Database.close(move db)
+        assert db.session.facts.coverage[0] is .Unknown
+        assert (try db.exec("UPDATE t SET k=5000 WHERE id=10")) is .Err(.Corrupt)
+    }
+}
+
+test "writer admission leaves sparse, nullable and partial indexes for ordinary verification" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/admit-fallback", "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE s(id INTEGER PRIMARY KEY, k INT UNIQUE);
+                INSERT INTO s VALUES(1,3),(3,1);
+                CREATE TABLE n(k INT UNIQUE); INSERT INTO n VALUES(4),(NULL);
+                CREATE TABLE p(k INT); CREATE UNIQUE INDEX pk ON p(k) WHERE k>0;
+                INSERT INTO p VALUES(2),(1)")?
+        }
+        let db = Database.open_writer("/admit-fallback", "")?
+        defer Database.close(move db)
+        assert db.session.facts.coverage.len() == 3
+        for item in db.session.facts.coverage { assert item is .Unknown }
+        let _ = db.exec("UPDATE s SET k=4 WHERE id=3; UPDATE n SET k=5 WHERE k=4; UPDATE p SET k=3 WHERE k=1")?
+        assert fd_ok(mut db)?
     }
 }

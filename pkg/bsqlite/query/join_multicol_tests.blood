@@ -550,3 +550,34 @@ test "multi-column join late-NaN pre-scan skips key 1 allocation and budget" {
         assert !matched && probes[0].key_buf.len() == 0 && probes[0].key_peak == 0 && acc.tvf_retained == 0
     }
 }
+
+test "ordered joins honor the driving rowid, unmatched rows, offset and rebound limits" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/ordered", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE p(id INTEGER PRIMARY KEY, label TEXT);
+            CREATE TABLE c(pid INT, id INTEGER PRIMARY KEY);
+            INSERT INTO p VALUES(2,'B'),(1,'A');
+            INSERT INTO c VALUES(2,5),(11,3),(1,4),(2,1),(1,7),(2,6)")?
+        let base = "SELECT c.id, p.label FROM c JOIN p ON p.id=c.pid WHERE c.id>=?1"
+        let st = db.prepare("$base ORDER BY c.id LIMIT ?2 OFFSET ?3")?
+        let result = try {
+            assert mc_stmt_rows(mut db, mut st, [.Int(1), .Int(2), .Int(1)])? == "4\tA\n5\tB\n"
+            assert mc_stmt_rows(mut db, mut st, [.Int(3), .Int(1), .Int(0)])? == "4\tA\n"
+            assert mc_stmt_rows(mut db, mut st, [.Int(6), .Int(3), .Int(0)])? == "6\tB\n7\tA\n"
+            assert mc_stmt_rows(mut db, mut st, [.Int(6), .Int(0), .Int(0)])? == ""
+        }
+        checked_finish(move st, mut db)?
+        if result is .Err(e) { fail e }
+        for suffix in ["ORDER BY c.id DESC", "ORDER BY p.id, c.id", "ORDER BY c.pid, c.id"] {
+            let sql = "$base $suffix LIMIT 2"
+            let expected = db.query_params(sql, [.Int(1)])?
+            let other = db.prepare(sql)?
+            let got = try mc_stmt_rows(mut db, mut other, [.Int(1)])
+            checked_finish(move other, mut db)?
+            let .Ok(rows) = got else { fail Error.Corrupt }
+            assert expected.len() == 2
+            assert rows == (if suffix == "ORDER BY c.id DESC" { "7\tA\n6\tB\n" } else { "4\tA\n7\tA\n" })
+        }
+    }
+}

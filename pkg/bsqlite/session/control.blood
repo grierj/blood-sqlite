@@ -149,15 +149,21 @@ priv fn write_session_trusted(path: str, scratch: str) -> Session needs { std.sy
     write_session_trusted_with_key(path, scratch, default_hash_key())?
 }
 
+/// A full admission has already read and validated the writer catalog.
+/// Only trusted and empty snapshots need a separate catalog load.
+priv fn admit_catalog(mut p: Pager, mut facts: Evidence, trusted: bool, hash_key: std.crypto.SipKey) -> Catalog needs { std.sys.Fs } fails { Error } {
+    if page_count(p) != 0 && !is_virtual(p) {
+        if !trusted { return admit_writer_with_key(mut p, mut facts, hash_key)? }
+        admit_writer_trusted(mut p, mut facts)?
+    }
+    ss_writer_catalog_with_key(mut p, hash_key)?
+}
+
 /// Prove (or trusted-admit) an acquired writer's snapshot and load its writer catalog.
 priv fn writer_session_in(move p: Pager, trusted: bool, hash_key: std.crypto.SipKey) -> Session needs { std.sys.Fs } fails { Error } {
     let facts = empty_evidence()
     let cat = try {
-        if page_count(p) != 0 && !is_virtual(p) {
-            if trusted { admit_writer_trusted(mut p, mut facts)? }
-            else { let _ = admit_writer_with_key(mut p, mut facts, hash_key)? }
-        }
-        ss_writer_catalog_with_key(mut p, hash_key)?
+        admit_catalog(mut p, mut facts, trusted, hash_key)?
     } catch { e => { Pager.close(move p); fail e } }
     enable_rollback_dynamic(mut p)
     release_tx_locks(mut p)
@@ -216,14 +222,12 @@ priv fn refresh_session_state(mut s: Session, access: Access, changed: bool) nee
     if is_writer {
         if access is .SharedWriter || s.pager.proof is .Needed {
             let facts = empty_evidence()
-            if page_count(s.pager) != 0 && !is_virtual(s.pager) {
-                if s.trusted { admit_writer_trusted(mut s.pager, mut facts)? }
-                else { let _ = admit_writer_with_key(mut s.pager, mut facts, s.hash_key)? }
-            }
+            s.catalog = .Some(admit_catalog(mut s.pager, mut facts, s.trusted, s.hash_key)?)
             facts.trusted = s.trusted
             s.facts = move facts
+        } else {
+            s.catalog = .Some(ss_writer_catalog_with_key(mut s.pager, s.hash_key)?)
         }
-        s.catalog = .Some(ss_writer_catalog_with_key(mut s.pager, s.hash_key)?)
     } else {
         s.facts = empty_evidence()
         s.catalog = .Some(read_catalog_with_key(mut s.pager, .Current, s.hash_key)?)

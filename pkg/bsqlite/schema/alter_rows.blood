@@ -29,6 +29,12 @@ priv fn check_dependents(mut p: Pager, cat: Catalog, hash_key: std.crypto.SipKey
 /// rejects the request, it does not diagnose a damaged on-disk schema.
 priv fn project_alter(mut p: Pager, before: Catalog, edits: [LineEdit], rule: AlterRule, hash_key: std.crypto.SipKey) -> Catalog needs { std.sys.Fs } fails { Error } {
     if rule.dependencies { check_dependents(mut p, before, hash_key)? }
+    if !rule.dependencies && before.schema.fts.is_empty() && edits.len == 1 && edits[0] is .Replace(id, line) {
+        if id != line.id || table_object(before, rule.table)? != id { fail Error.Corrupt }
+        return try { project_table(p, before, rule.table, line)? } catch {
+            e => { if e is .Corrupt { fail Error.Sql { at: 0 } }; fail e }
+        }
+    }
     let lines = catalog_lines(before)?
     let rows: Vec<Vec<OwnedVal>> = []
     let ids: Vec<i64> = []
@@ -139,4 +145,56 @@ priv fn alter_rows(mut p: Pager, before: Catalog, after: Catalog, how: RowRewrit
             }
         }
     }
+}
+
+/// ADD COLUMN and constraint edits leave every existing column number,
+/// index and object identity in place. Bind the edited table and its
+/// indexes together, then restore their positions in the full catalog.
+priv fn project_table(p: Pager, before: Catalog, table: TableId, line: SchemaLine) -> Catalog fails { Error } {
+    let ti = table.raw
+    let t = before.schema.tables[ti]
+    if line.root != t.root || line.name != t.name || line.kind != "table" { fail Error.Corrupt }
+    let rows: Vec<Vec<OwnedVal>> = [line_values(line)]
+    let old = before.tables[ti]
+    for id in old.secondaries {
+        let .Secondary(ii) = before.trees[id.raw].kind else { fail Error.Corrupt }
+        let ix = before.schema.indexes[ii.raw]
+        let sql: OwnedVal = if ix.sql.is_empty() { .Null } else { ss_text(ix.sql) }
+        rows.push([ss_text("index"), ss_text(ix.name), ss_text(ix.table), .Int(ix.root.to_i64()), sql])
+    }
+    let local = writer_catalog_with_key(p, rows.view_of(), before.schema.hash_key)?
+    let after = before.clone()
+    let next = local.schema.tables.pop() catch { NotFound => fail Error.Corrupt }
+    let rules = local.tables.pop() catch { NotFound => fail Error.Corrupt }
+    if next.name != t.name || rules.secondaries.len() != old.secondaries.len() { fail Error.Corrupt }
+    let primary = old.primary.raw
+    for i in 0..rules.secondaries.len() + 1 {
+        let id = primary + i.to_u32()
+        let spec = local.trees[i + 1].clone()
+        if spec.root != after.trees[id].root { fail Error.Corrupt }
+        spec.id.raw = id
+        spec.kind = after.trees[id].kind
+        after.trees[id] = move spec
+    }
+    rules.primary = old.primary
+    rules.secondaries = old.secondaries.clone()
+    after.tables[ti] = move rules
+    after.schema.tables[ti] = move next
+    check_expression_budget(after)?
+    let .Some(objects) = move std.mem.replace(mut after.objects, .None) else { fail Error.Corrupt }
+    let refs: Vec<ReferenceRule> = []
+    let added = !after.tables[ti].has_references
+    for r in move objects.references {
+        if r.owner.raw <= ti && !added {
+            for rule in move reference_rules(after, table, after.schema.tables[ti].sql)? { refs.push(move rule) }
+            added = true
+        }
+        if r.owner.raw != ti { refs.push(move r) }
+    }
+    if !added {
+        for rule in move reference_rules(after, table, after.schema.tables[ti].sql)? { refs.push(move rule) }
+    }
+    objects.references = move refs
+    refresh_references(mut after, move objects)?
+    after
 }

@@ -52,6 +52,11 @@ priv fn writer_catalog_with_key(p: Pager, rows: [Vec<OwnedVal>], hash_key: std.c
     }
     let schema = Schema { tables, indexes, views: [], fts, hash_key }
     for ft in schema.fts { fts_validate_shadows(schema, ft)? }
+    bind_views(mut schema, rows)?
+    Catalog { epoch: p.schema_epoch, schema, trees, tables: rules }
+}
+
+priv fn bind_views(mut schema: Schema, rows: [Vec<OwnedVal>]) fails { Error } {
     for row in rows {
         if !name_eq(text_field(row, 0)?, "view") { continue }
         let name = text_field(row, 1)?
@@ -63,7 +68,6 @@ priv fn writer_catalog_with_key(p: Pager, rows: [Vec<OwnedVal>], hash_key: std.c
         if !name_eq(name, view.name) { fail Error.Corrupt }
         schema.views.push(move view)
     }
-    Catalog { epoch: p.schema_epoch, schema, trees, tables: rules }
 }
 
 /// Build in schema order. Delegates to `writer_catalog_with_key` with the all-zero `SipKey`.
@@ -76,7 +80,12 @@ priv fn writer_catalog(p: Pager, rows: [Vec<OwnedVal>]) -> Catalog fails { Error
 priv fn physical_catalog_with_key(p: Pager, rows: [Vec<OwnedVal>], ids: [i64], hash_key: std.crypto.SipKey) -> Catalog fails { Error } {
     if rows.len != ids.len { fail Error.Corrupt }
     let cat = writer_catalog_with_key(p, rows, hash_key)?
-    let objects = SqlObjects { order: [] }
+    let refs = catalog_references(cat)?
+    bind_objects(move cat, rows, ids, move refs)?
+}
+
+priv fn bind_objects(move cat: Catalog, rows: [Vec<OwnedVal>], ids: [i64], move refs: Vec<ReferenceRule>) -> Catalog fails { Error } {
+    let objects = SqlObjects { order: [], references: move refs }
     let counts: [u64; 5] = [0, 0, 0, 0, 0]
     for i in 0..ids.len {
         if (i > 0 && ids[i - 1] >= ids[i]) || rows[i].len() != 5 { fail Error.Corrupt }
@@ -87,7 +96,6 @@ priv fn physical_catalog_with_key(p: Pager, rows: [Vec<OwnedVal>], ids: [i64], h
         objects.order.push(CatalogEntry { id: ObjectRef { rowid: ids[i] }, slot })
     }
     validate_objects(cat, counts)?
-    objects.references = catalog_references(cat)?
     cat.objects = .Some(move objects)
     if counts[3] > 0 {
         let triggers = catalog_triggers(cat, rows)?
@@ -175,6 +183,29 @@ priv fn admit_writer(mut p: Pager, mut facts: Evidence) -> Catalog needs { std.s
     admit_writer_with_key(mut p, mut facts, default_hash_key())?
 }
 
+/// Reuse an integer histogram plan so the row decoder supplies the exact
+/// column offset, even when consecutive records have different shapes.
+priv fn admit_key_index(cat: Catalog, t: Table, rules: Rules, mut rows: AdmitSink) -> Option<TreeId> {
+    if !(rows.small is .Row) || t.generated.len() != 0 { return .None }
+    for tree in rules.secondaries {
+        let ix = cat.trees[tree.raw]
+        if ix.partial is .Some || ix.unique != .Terms(1) || ix.slots.len() != 2 ||
+            !(ix.slots[1] is .Rowid) || ix.order.len() != 2 || ix.order[0].field != 0 ||
+            ix.order[1].field != 1 || !(ix.order[0].coll is .Binary) { continue }
+        let .Column(col) = ix.slots[0] else { continue }
+        for i in 0..rows.plans.len() {
+            if rows.plans[i].column == col {
+                rows.proof.active = true
+                rows.proof.plan = i
+                rows.proof.field = rows.plans[i].slot
+                rows.proof.root = cat.trees[rules.primary.raw].root.raw
+                return .Some(tree)
+            }
+        }
+    }
+    .None
+}
+
 priv fn admit_snapshot_with_key(mut p: Pager, mut a: Admission, mut facts: Evidence, hash_key: std.crypto.SipKey) -> Catalog needs { std.sys.Fs } fails { Error } {
     let cat = {
         let sink = admit_sink()
@@ -183,23 +214,34 @@ priv fn admit_snapshot_with_key(mut p: Pager, mut a: Admission, mut facts: Evide
         physical_catalog_with_key(p, sink.catalog, sink.rowids, hash_key)?
     }
     let classes: Vec<Classes> = []
+    let coverage = Vec.filled(cat.schema.indexes.len(), Coverage.Unknown)
     for i in 0..cat.tables.len() {
         let t = cat.schema.tables[i]
         let rules = cat.tables[i]
         let primary = cat.trees[rules.primary.raw]
         let rows = primary_sink(primary, t, rules)?
+        let candidate = admit_key_index(cat, t, rules, mut rows)
         proof_walk(mut p, mut a, primary, mut rows)?
+        let projection = std.mem.replace(mut rows.proof, AdmitKeys {})
         finish_classes(TableId { raw: i.to_u32() }, move rows, mut classes)
         for tree in rules.secondaries {
             let spec = cat.trees[tree.raw]
             let index = secondary_sink(spec, t, rules)
+            if candidate == .Some(tree) && projection.active && !projection.keys.is_empty() {
+                index.proof = std.mem.replace(mut projection, AdmitKeys {})
+            }
             proof_walk(mut p, mut a, spec, mut index)?
+            admit_pending(mut p, mut index.proof)?
+            if index.proof.active && index.proof.matched == index.proof.count {
+                let .Secondary(id) = spec.kind else { fail Error.Corrupt }
+                coverage[id.raw] = .Exact(cat.epoch, p.mutation)
+            }
         }
     }
     prove_free(mut p, mut a)?
     close_admission(mut p, mut a)?
     facts.committed = move classes
-    facts.coverage = Vec.filled(cat.schema.indexes.len(), Coverage.Unknown)
+    facts.coverage = move coverage
     cat
 }
 

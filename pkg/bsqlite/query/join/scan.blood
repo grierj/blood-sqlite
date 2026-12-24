@@ -762,12 +762,32 @@ priv fn scan_rowid_outer_fast(mut p: Pager, mut q: Query, t: TableRef, schema: S
     .Done
 }
 
+/// A forward rowid walk followed by inner probes cannot produce a smaller
+/// outer key later. Stop once LIMIT + OFFSET qualifying rows are retained.
+/// Check the actual driving source and access on every execution, since
+/// rebinding the same plan can change either.
+priv fn ordered_outer_limit(q: Query, t: TableRef, table: Table, access: SourceAccess, scans: [SourceScan], start: u64) -> bool {
+    if q.order.len() != 1 || q.order[0].desc || q.distinct || q.has_agg || has_win(q) ||
+        q.arms.len() != 0 || q.stream || table.without_rowid || !(access is .RowidRange | .FullTable) { return false }
+    let .Col(ci) = q.exprs[gs_target(q, q.order[0].expr).raw].kind else { return false }
+    if ci.to_u64() != start {
+        let .Some(alias) = table.rowid_alias else { return false }
+        if ci.to_u64() != start + 1 + alias.to_u64() { return false }
+    }
+    for scan in scans { if !scan.is_base || !scan.fast_load { return false } }
+    for col in q.cols { if !fast_proj_safe(q, t, col.expr) { return false } }
+    true
+}
+
 /// Streams the driving base table (`steps[0]`) without materializing it, using
 /// its narrowed rowid or index access and copying only demanded columns into
 /// the reusable tuple at `steps[0].start`.
 priv fn join_outer(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, table: Table, sscan: SourceScan, access: SourceAccess, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], mut tuple: Tuple, mut probes: Vec<ProbeState>, mut walk: TableCursor, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
     let cur_access: SourceAccess = access
     if cur_access is .Empty { return }
+    // Inline filters were proven safe for pushdown, including ON terms.
+    acc.presorted = acc.results.cap > 0 && tuple.fast && tuple.skip_filter &&
+        !tuple.direct_cols.is_empty() && ordered_outer_limit(q, t, table, access, scans, steps[0].start)
     let resume_emit: i64 = std.i64.MIN
     let resume_last: Option<i64> = .None
     let start: u64 = steps[0].start
@@ -918,6 +938,17 @@ priv fn try_build_index_step_many(q: Query, schema: Schema, tidx: u64, hint: Ind
     .Some((JoinStep.ProbeIndex(move ip, res), stripped))
 }
 
+/// A small ordered prefix can favor probing the inner table over building
+/// a hash table from all its rows. This estimate never limits the walk.
+priv fn driving_estimate(q: Query, t: TableRef, schema: Schema, table: Option<u64>, start: u64,
+                         scans: [SourceScan], estimate: SourceEstimate, direct: bool) -> u64 {
+    if direct && q.order.len() == 1 && q.limit is .Some(n) && table is .Some(ti) &&
+        ordered_outer_limit(q, t, schema.tables[ti], estimate.access, scans, start) {
+        return std.num.min(estimate.est_rows, std.num.max(1u64, q.offset.saturating_add(n)))
+    }
+    limit_cap_est(q, estimate.est_rows)
+}
+
 priv fn limit_cap_est(q: Query, est: u64) -> u64 {
     if q.order.len() == 0 && !q.has_agg && !has_win(q) && !q.distinct {
         if q.limit is .Some(lim) {
@@ -964,7 +995,8 @@ priv fn plan_fixed(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut env:
     let placed: Vec<bool> = Vec.filled(n, false)
     let steps: Vec<StepPlan> = Vec.with_capacity(n)
     let plan: Plan = base_plan
-    let outer_est: u64 = limit_cap_est(q, ests[0].est_rows)
+    let outer_est = driving_estimate(q, t, schema, env.tables[ids[0]].outer, starts[0], scans, ests[0],
+        tail_where == .Inline && !tuple.direct_cols.is_empty())
     for i in 0..n {
         let id: u64 = ids[i]
         let is_left: bool = q.sources[i].join is .Left

@@ -1927,3 +1927,112 @@ test "Database.prepare and NamedIndex propagate per-connection SipKey" {
         let _ = db_a.exec("PRAGMA foreign_keys = ON; CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(pid INT REFERENCES p(id)); DROP TABLE c; DROP TABLE p;")?
     }
 }
+
+test "prepared ordered ranges stream a literal limit only in proven key order" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/ordered-ranges", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v INT);
+            CREATE INDEX tk ON t(k);
+            INSERT INTO t VALUES(1,40,5),(2,20,8),(3,10,3),(4,20,1),(5,30,7)")?
+        let rowids = db.prepare("SELECT v FROM t WHERE id>=?1 ORDER BY id LIMIT 2")?
+        assert st_has_fast_range(rowids)
+        checked_finish(move rowids, mut db)?
+        let sql = "SELECT id FROM t WHERE k>=?1 ORDER BY k LIMIT 2"
+        let st = db.prepare(sql)?
+        let run = try {
+            assert st_has_fast_range(st)
+            st.bind(1, .Int(20))?
+            assert st.step(mut db)? == .Row && st.column(0)? is .Int(2)
+            assert st.step(mut db)? == .Row && st.column(0)? is .Int(4)
+            assert st.step(mut db)? == .Done
+            st.reset(mut db)?
+            st.bind(1, .Int(35))?
+            assert st.step(mut db)? == .Row && st.column(0)? is .Int(1)
+            assert st.step(mut db)? == .Done
+            st.reset(mut db)?
+            st.bind(1, .Null)?
+            assert st.step(mut db)? == .Done
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+        let base = "SELECT id FROM t WHERE k>=?1"
+        let rev = st_collect_int_rows(mut db, "$base ORDER BY k DESC LIMIT 2", [.Int(10)])?
+        assert rev.len() == 2 && rev[0][0] == 1 && rev[1][0] == 5
+        let other = st_collect_int_rows(mut db, "$base ORDER BY v LIMIT 2", [.Int(10)])?
+        assert other.len() == 2 && other[0][0] == 4 && other[1][0] == 3
+        let filtered = st_collect_int_rows(mut db, "$base AND v>4 ORDER BY k LIMIT 2", [.Int(10)])?
+        assert filtered.len() == 2 && filtered[0][0] == 2 && filtered[1][0] == 5
+        let limited = st_collect_int_rows(mut db, "$base ORDER BY k LIMIT ?2 OFFSET 1", [.Int(20), .Int(2)])?
+        assert limited.len() == 2 && limited[0][0] == 4 && limited[1][0] == 5
+    }
+}
+
+test "prepared ordered ranges pull a bound LIMIT one row at a time in either direction" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/ordered-limit", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512;
+            CREATE TABLE t(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, v TEXT NOT NULL);
+            CREATE INDEX t_ts ON t(ts); BEGIN")?
+        for i in 1i64..=300 {
+            let _ = db.exec_params("INSERT INTO t VALUES(?1, ?1, 'x')", [.Int(i)])?
+        }
+        let _ = db.exec("COMMIT")?
+        for dir in ["ASC", "DESC"] {
+            let st = db.prepare("SELECT id, ts, v FROM t WHERE ts > 0 ORDER BY ts $dir LIMIT ?")?
+            let run = try {
+                st.bind(1, .Int(250))?
+                assert st.step(mut db)? == .Row
+                assert st.reading.len() == 1 && st.reading[0].cursor.resume is .Index
+                assert st.reading[0].cursor.remaining == 249
+                assert st.reading[0].cursor.rows.is_empty() && st.reading[0].cursor.order_rows.vals.is_empty()
+                assert st.reading[0].cursor.rowids.is_empty()
+                st.reset(mut db)?
+                for limit in [0i64, 1, 50, 250, 350] {
+                    st.bind(1, .Int(limit))?
+                    let n = 0i64
+                    while st.step(mut db)? == .Row {
+                        let expected = if dir == "DESC" { 300 - n } else { n + 1 }
+                        assert st.column(0)? is .Int(id) && id == expected
+                        assert st.column(1)? is .Int(ts) && ts == expected
+                        n += 1
+                    }
+                    assert n == (if limit < 300 { limit } else { 300 })
+                    st.reset(mut db)?
+                }
+            }
+            checked_finish(move st, mut db)?
+            if run is .Err(e) { fail e }
+        }
+        let sql = "SELECT id FROM t WHERE ts>?1 AND ts<=?2 ORDER BY ts DESC LIMIT ?3 OFFSET ?4"
+        let rows = st_collect_int_rows(mut db, sql, [.Int(100), .Int(200), .Int(150), .Int(7)])?
+        assert rows.len() == 93 && rows[0][0] == 193 && rows[92][0] == 101
+    }
+}
+
+test "reverse ordered cursor resumes past the last complete key after a write" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/ordered-resume", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, ts INT);
+            CREATE INDEX t_ts ON t(ts);
+            INSERT INTO t VALUES(1,1),(2,2),(3,2),(4,4)")?
+        // An explicit tie breaker overrides the reverse scan's physical rowid order.
+        let ordered = st_collect_int_rows(mut db, "SELECT id FROM t WHERE ts>0 ORDER BY ts DESC, id ASC LIMIT ?", [.Int(3)])?
+        assert ordered.len() == 3 && ordered[0][0] == 4 && ordered[1][0] == 2 && ordered[2][0] == 3
+        let st = db.prepare("SELECT id FROM t WHERE ts>0 ORDER BY ts DESC LIMIT ?")?
+        let run = try {
+            st.bind(1, .Int(5))?
+            assert st.step(mut db)? == .Row && test_integer(st, 0)? == 4
+            assert st.step(mut db)? == .Row && test_integer(st, 0)? == 3
+            let _ = db.exec("DELETE FROM t WHERE id=3; INSERT INTO t VALUES(5,3)")?
+            assert st.step(mut db)? == .Row && test_integer(st, 0)? == 2
+            assert st.step(mut db)? == .Row && test_integer(st, 0)? == 1
+            let _ = db.exec("INSERT INTO t VALUES(6,6)")?
+            assert st.step(mut db)? == .Done
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+    }
+}

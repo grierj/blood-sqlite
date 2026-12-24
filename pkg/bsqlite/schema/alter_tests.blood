@@ -269,3 +269,63 @@ test "ALTER TABLE ADD COLUMN with expression defaults matches SQLite empty-table
         assert (try db.exec("ALTER TABLE empty2 ADD COLUMN bad6 TEXT DEFAULT (uuid() + ) DEFAULT 'ok'")) is .Err(_)
     }
 }
+
+test "incremental DDL keeps writer tree order and foreign keys identical to a fresh binding" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/incremental", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE")?
+        let loads = db.session.pager.observed.catalogs
+        let _ = db.exec("CREATE TABLE child(id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT REFERENCES parent(code), n INT CHECK(n>=0));
+            CREATE TABLE parent(k INT PRIMARY KEY, code TEXT NOT NULL) WITHOUT ROWID;
+            CREATE TABLE other(id INTEGER PRIMARY KEY, child_id INT REFERENCES child(id));
+            CREATE UNIQUE INDEX parent_code ON parent(code);
+            INSERT INTO parent VALUES(1,'x');
+            INSERT INTO child(code,n) VALUES('x',3);
+            CREATE INDEX positive ON child(n) WHERE n>0;
+            CREATE VIEW positives AS SELECT n FROM child WHERE n>0;
+            CREATE TRIGGER added AFTER INSERT ON child BEGIN INSERT INTO other(child_id) VALUES(new.id); END;
+            ALTER TABLE child ADD COLUMN k INT REFERENCES parent(k);
+            ALTER TABLE child ADD COLUMN flag INT NOT NULL DEFAULT 1 CHECK(flag IN (0,1))")?
+        assert db.session.pager.observed.catalogs == loads
+        let fresh = ss_writer_catalog_with_key(mut db.session.pager, db.session.hash_key)?
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        assert cat.epoch == fresh.epoch && cat.trees.len() == fresh.trees.len()
+        for i in 0..fresh.trees.len() {
+            let a = cat.trees[i]
+            let b = fresh.trees[i]
+            assert a.id == b.id && a.kind == b.kind && a.root == b.root
+            assert a.unique == b.unique && a.slots.len() == b.slots.len()
+            for j in 0..a.slots.len() { assert a.slots[j] == b.slots[j] }
+        }
+        let .Some(live) = cat.objects else { fail Error.Corrupt }
+        let .Some(expected) = fresh.objects else { fail Error.Corrupt }
+        assert live.references.len() == 3 && live.references.len() == expected.references.len()
+        for i in 0..live.references.len() {
+            let a = live.references[i]
+            let b = expected.references[i]
+            assert a.owner == b.owner && a.ordinal == b.ordinal
+            let .Some(left) = a.resolved else { fail Error.Corrupt }
+            let .Some(right) = b.resolved else { fail Error.Corrupt }
+            assert left.tree == right.tree && left.table == right.table
+        }
+        assert (try db.exec("INSERT INTO child(code,n,k) VALUES('bad',2,1)")) is .Err(.Constraint)
+        let _ = db.exec("INSERT INTO child(code,n,k) VALUES('x',2,1); COMMIT")?
+        assert connection_int(mut db, "SELECT sum(n) FROM positives")? == 5
+        assert connection_int(mut db, "SELECT count(*) FROM other")? == 1
+    }
+}
+
+test "failed index build and savepoint rollback discard incremental bindings" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/rollback", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(v INT); INSERT INTO t VALUES(7),(7); BEGIN; SAVEPOINT s;
+            CREATE TABLE extra(k INT UNIQUE); ALTER TABLE t ADD COLUMN d INT DEFAULT 4")?
+        assert (try db.exec("CREATE UNIQUE INDEX ix ON t(v)")) is .Err(.Constraint)
+        assert connection_int(mut db, "SELECT sum(d) FROM t")? == 8
+        let _ = db.exec("ROLLBACK TO s; RELEASE s; CREATE INDEX ix ON t(v); COMMIT")?
+        assert connection_int(mut db, "SELECT count(*) FROM sqlite_schema WHERE name='extra'")? == 0
+        assert connection_int(mut db, "SELECT count(*) FROM t INDEXED BY ix WHERE v=7")? == 2
+    }
+}

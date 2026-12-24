@@ -169,12 +169,14 @@ priv fn varint(b: [u8], at: u64) -> (u64, u64) fails { Error } {
 /// A short record shape, only for one-byte header lengths. Exact equality
 /// covers every header byte and the logical size, never any body values.
 /// Zero is not a valid signature. Local cells are at most 64 KiB.
+/// For a short payload the load may include adjacent bytes in the same
+/// page. Only bytes within the record header contribute to the shape.
 @inline
 priv fn short_shape(page: [u8], base: u64, len: u64) -> u64 {
-    if len < 8 || len > MAX_PAGE_SIZE { return 0 }
+    if len == 0 || len > MAX_PAGE_SIZE || base > page.len || page.len - base < 8 { return 0 }
     let word = std.bytes.load_u64_le(page, base)
     let n = word & 255
-    if n == 0 || n > 6 { return 0 }
+    if n == 0 || n > 6 || n > len { return 0 }
     (word & (std.u64.MAX >> (64 - n * 8))) | ((len - 1) << 48)
 }
 

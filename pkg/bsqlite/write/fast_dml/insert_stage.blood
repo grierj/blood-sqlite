@@ -13,7 +13,7 @@ priv fn try_bound_update_scan(mut s: Session, cat: Catalog, prog: Program, value
     let .Update(m) = prog.body else { return .None }
     if m.deferred || !fd_within_arena(m.query, values) { return .None }
     let .Some(.UpdateScan(fast)) = fast_update_plan(cat, m) else { return .None }
-    if !fd_table(cat, fast.table) || needs_events(cat, s.rules, fast.table) { return .None }
+    if !fd_table(cat, fast.table) || update_requires_events(fast.events, s.rules) { return .None }
     if s.rules.foreign_keys && (try validate_references(cat, prog, b"")) is .Err(_) { return .None }
     defer {
         s.insert.row.vals.clear()

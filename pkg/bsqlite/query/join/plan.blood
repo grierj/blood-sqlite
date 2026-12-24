@@ -184,7 +184,8 @@ priv fn plan_inner_order(mut p: Pager, q: Query, t: TableRef, schema: Schema, mu
             JoinStep.Walk(.None)
         }
         if k == 0 {
-            outer_est = limit_cap_est(q, std.num.max(1u64, ests[s].est_rows))
+            outer_est = std.num.max(1u64, driving_estimate(q, t, schema, tidx, starts[s], scans, ests[s],
+                tail_where == .Inline && !tuple.direct_cols.is_empty()))
         } else {
             outer_est = limit_cap_est(q, next_outer_est(outer_est, ests[s].est_rows, step, false))
         }
@@ -483,7 +484,7 @@ priv fn compile_join_read(p: Pager, schema: Schema, move q: Query) -> CompiledJo
     let base_skip_proj: u64 = q.skip_proj
     let sql_state: SqlState = q.sql
     let direct_cols: Vec<u32> = []
-    if !q.has_agg && !has_win(q) && !q.stream && q.order.len() == 0 && !q.distinct && q.cols.len() > 0 {
+    if !q.has_agg && !has_win(q) && !q.stream && !q.distinct && q.cols.len() > 0 {
         let all_direct: bool = for j in 0..q.cols.len() {
             if q.exprs[q.cols[j].expr.raw].kind is .Col(ci) && ci != ROWID_COL && ci.to_u64() < total_cols {
                 direct_cols.push(ci)
