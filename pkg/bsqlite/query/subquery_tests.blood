@@ -209,3 +209,50 @@ test "REAL affinity applies when reading compound table columns (#4266)" {
         assert fs_prepared(mut db, "SELECT typeof(r) FROM (SELECT x r FROM rf UNION ALL SELECT 3 EXCEPT SELECT y FROM ri)", [])? == "real\nreal\n"
     }
 }
+
+test "nested aggregate filter resolves a grandparent column" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE a(id INTEGER PRIMARY KEY, day INT, n INT);
+            CREATE TABLE b(day INT);
+            INSERT INTO a VALUES (1,5,0),(2,1,0);
+            INSERT INTO b VALUES (1),(2),(9)")?
+        assert write_test_script("SELECT id FROM a WHERE 1 = (SELECT count(*) FROM b t
+            WHERE t.day <= (SELECT min(m.day) FROM b m WHERE m.day < a.day))")? == "1\n"
+        assert write_test_script("SELECT count(*) FROM a WHERE 1 = (SELECT count(*) FROM b t
+            WHERE t.day <= (SELECT min(m.day) FROM b m WHERE m.day < a.day))")? == "1\n"
+        assert write_test_script("SELECT id FROM a WHERE 1 = (SELECT count(*) FROM b t
+            WHERE t.day <= (SELECT min(m.day) FROM b m WHERE m.day < (SELECT a.day)))
+            ORDER BY id DESC LIMIT 1")? == "1\n"
+        assert (try write_test_script("SELECT id FROM a WHERE 1 = (SELECT count(*) FROM b t
+            WHERE t.day <= (SELECT min(m.day) FROM b m WHERE m.day < a.missing))")) is .Err(.NotFound)
+        let db = Database.open_rw("/db")?
+        defer Database.close(move db)
+        assert fs_prepared(mut db, "SELECT id FROM a WHERE ?1=(SELECT count(*) FROM b t
+            WHERE t.day <= (SELECT min(m.day) FROM b m WHERE m.day < a.day))", [.Int(0)])? == "2\n"
+    }
+}
+
+test "CASE with correlated EXISTS and a bound filter" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_rw("/db")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE people(id INTEGER PRIMARY KEY,email TEXT);
+            CREATE TABLE mail_stops(address TEXT,kind TEXT);
+            INSERT INTO people VALUES(1,'Hi'),(2,'Bye');
+            INSERT INTO mail_stops VALUES('hi','bounce'),('bye','other')")?
+        let st = db.prepare("SELECT p.id, CASE WHEN EXISTS (SELECT 1 FROM mail_stops s
+            WHERE lower(s.address) = lower(p.email) AND s.kind = 'bounce') THEN 1 ELSE 0 END AS bouncing
+            FROM people p WHERE lower(p.email) = lower(?)")?
+        let run = try {
+            st.bind(1, .Text(own_bytes(b"hi")))?
+            assert st.step(mut db)? == .Row && test_integer(st, 0)? == 1 && test_integer(st, 1)? == 1
+            assert st.step(mut db)? == .Done
+            st.reset(mut db)?
+            st.bind(1, .Text(own_bytes(b"bye")))?
+            assert st.step(mut db)? == .Row && test_integer(st, 0)? == 2 && test_integer(st, 1)? == 0
+            assert st.step(mut db)? == .Done
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+    }
+}

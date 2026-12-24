@@ -311,7 +311,6 @@ priv fn trigger_syntax(sql: str, syntax: SyntaxUse) -> TriggerSyntax fails { Err
         end_statement(p)?
     }
     if q.subqueries.len() != 0 {
-        if verb != .Delete { fail Error.Unsupported }
         trigger_check_subqueries(q.subqueries.view_of(), 0)?
     }
     TriggerSyntax { verb, table, fields, mode, arena: move q }

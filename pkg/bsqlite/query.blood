@@ -595,6 +595,9 @@ priv fn run_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, mode: R
             .Some(o) => if o.require_qualifier { outer_scope_bytes(o) } else { 0u64 },
             .None => 0u64,
         }
+        for extra in env.outer_extra {
+            if extra.require_qualifier { charge(mut ob, outer_scope_bytes(extra))? }
+        }
         if ob > MAX_RETAINED / 4 { fail Error.ResourceLimit }
         let need: u64 = ob * 4
         if need > 0 { charge(mut env.retained, need)? }

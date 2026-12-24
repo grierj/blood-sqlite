@@ -6,7 +6,10 @@ priv const TRIG_DIRECT_CELL_LIMIT: u64 = 65_536
 /// A suspended trigger command owns detached rows (INSERT) or detached
 /// primary keys (UPDATE, DELETE), or whole OLD images for a view. Child
 /// edits can spill but must release that suffix before this command advances.
-priv struct TriggerCursor { priv rows: Spool, priv floor: u64, priv retained: u64 }
+priv struct TriggerCursor {
+    priv rows: Spool, priv floor: u64, priv retained: u64,
+    priv update: Option<Box<Query>>,
+}
 priv enum TriggerStepFlow { Complete, Submit(EventFrame, Option<ConflictPolicy>), Raise(RaiseAction) }
 
 @inline
@@ -256,6 +259,7 @@ priv fn trigger_resolve_subqueries(mut p: Pager, cat: Catalog, owner: Table, eve
                                    mut q: Query, hash_key: std.crypto.SipKey, root: Option<ExprId>) needs { std.sys.Fs } fails { Error } {
     for si in 0..q.subqueries.len() {
         let sub = q.subqueries[si]
+        if !q.sources.is_empty() && !sub.trigger_bound { continue }
         if root is .Some(e) && !expr_reaches(q, e, enclosing_sub_target(q, sub.target), 0) { continue }
         if sub.row_count >= 2 || sub.row_pair != 0 { fail Error.Unsupported }
         if sub_only_in_empty_row_in(q, sub.target) {
@@ -264,12 +268,16 @@ priv fn trigger_resolve_subqueries(mut p: Pager, cat: Catalog, owner: Table, eve
             continue
         }
         let (side, used_cols) = trigger_sub_outer_side(mut p, cat.schema, owner, sub.sql, event.verb)?
-        let outer_row: Option<WriteRow> = if side == 1u8 { event.new } else if side == 2u8 { event.old } else { .None }
+        let outer_row: Option<WriteRow> = if side == 1u8 || side == 3u8 { event.new } else if side == 2u8 { event.old } else { .None }
         let outer = trigger_outer_scope(owner, side, outer_row, used_cols.view_of())?
-        // A WHEN or RAISE expression can skip a nested CASE arm. Writes
-        // without an expression root retain the ordinary DML deferral rules.
-        let can_defer = root is .Some(_) || sub_in_row_test(q, sub.target)
+        // CASE arms and projections may be skipped by the guard or WHERE.
+        let can_defer = root is .Some(_) || sub.target.raw.to_u64() < q.projected || sub_in_row_test(q, sub.target)
         let tmpl: Option<Query> = .None
+        if side == 3 {
+            let child = prepare_child_template(sub.sql, sub.base, sub.uses.view_of(), [], sub.kind)?
+            trigger_add_old(mut child, owner, event.old, used_cols.view_of())?
+            tmpl = .Some(move child)
+        }
         let entry = deferred_plain_entry_cached(mut p, cat, sub, outer, sub.kind, can_defer, hash_key, mut tmpl)?
         apply_entry(mut q, sub.target, sub.probe, sub.kind, entry)?
     }
@@ -363,9 +371,16 @@ priv fn open_command(mut p: Pager, cat: Catalog, cache: TriggerCache, owner: Tab
     let e = exec_scratch()
     e.hash_key = cache.hash_key
     let rows = spool_new()
+    let update: Option<Box<Query>> = .None
     if step.verb == .Insert || step.verb == .Select {
         let input = DmlInput.Prepared(values, step.fragments.view_of())
-        mu_source(mut p, cat, step.arena, step.width, input, mut e, mut rows)?
+        if step.arena.subqueries.is_empty() {
+            mu_source(mut p, cat, step.arena, step.width, input, mut e, mut rows)?
+        } else {
+            let q = step.arena.clone()
+            trigger_resolve_subqueries(mut p, cat, owner, event, mut q, cache.hash_key, .None)?
+            mu_source(mut p, cat, q, step.width, input, mut e, mut rows)?
+        }
     } else {
         let .Some(dest) = step.target else { fail Error.Corrupt }
         let q = step.arena.clone()
@@ -386,10 +401,20 @@ priv fn open_command(mut p: Pager, cat: Catalog, cache: TriggerCache, owner: Tab
                 rows = move w.targets
             }
         }
+        // Keep SET results across child events. The cached step itself
+        // must stay unbound for the next firing.
+        if step.verb == .Update && !q.subqueries.is_empty() {
+            update = .Some(Box.new(move q))
+        }
     }
     let retained = spool_retained(rows)
+    if update is .Some(bound) {
+        let q = bound.view()
+        charge(mut retained, ss_query_bytes(q) + q.exprs.len() * 256)?
+        for set in q.sets { charge(mut retained, set.keys.len() * 128)? }
+    }
     charge(mut budget.bytes, retained)?
-    TriggerCursor { rows, floor, retained }
+    TriggerCursor { rows, floor, retained, update }
 }
 
 priv fn table_has_expr_default(t: Table, rules: Rules) -> bool {
@@ -473,9 +498,13 @@ priv fn command_row(mut p: Pager, cat: Catalog, cache: TriggerCache, step: Trigg
         } else if dest is .Virtual(_) { virtual_image(e.row.view_of())? }
         else { view_image(t, e.row.view_of())? }
         let change: RowChange = if step.verb == .Delete { .Delete(move old) } else {
-            let q = step.arena.clone()
-            specialize_write(mut q, t, values)?
-            let next = assign_terms(t, q, step.targets.view_of(), old, true, mut e.result, live_sql(p))?
+            let next = if cursor.update is .Some(bound) {
+                assign_terms(t, bound.view(), step.targets.view_of(), old, true, mut e.result, live_sql(p))?
+            } else {
+                let q = step.arena.clone()
+                specialize_write(mut q, t, values)?
+                assign_terms(t, q, step.targets.view_of(), old, true, mut e.result, live_sql(p))?
+            }
             if dest is .View { record_budget(next.vals.view_of(), 0, [])? }
             .Update(move old, move next)
         }
@@ -588,7 +617,7 @@ priv fn run_triggers(mut p: Pager, cat: Catalog, state: RuleState, facts: Eviden
                 return .Submit(move event, effective_mode)
             }
         }
-        let need_values = frame.cursor is .None || step.verb == .Update
+        let need_values = frame.cursor is .None || (step.verb == .Update && step.arena.subqueries.is_empty())
         let values: Vec<OwnedVal> = if need_values {
             trigger_values(owner, frame.event, step.reads.view_of())?
         } else { [] }

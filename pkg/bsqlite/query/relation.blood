@@ -329,6 +329,19 @@ priv fn parse_subquery(sub: Subquery, mut env: Scope) -> Query fails { Error } {
 
 /// Uncorrelated SELECTs are independently bound. An unresolved outer name
 /// cannot silently attach to an unrelated local column.
+priv fn child_may_be_shadowed(child: Query, parent: Query) -> bool {
+    // A qualified ancestor reference cannot be shadowed just because
+    // two unrelated tables both have a rowid or a column with the same name.
+    if !child.arms.is_empty() || !child.ctes.is_empty() || !child.subqueries.is_empty() { return true }
+    for src in child.sources { if !src.sql.is_empty() { return true } }
+    for node in child.exprs {
+        if !node.from_outer { continue }
+        let .Some(qualifier) = node.qualifier else { return true }
+        if parent_matches_qualifier(parent, span_str(child.lits.view_of(), qualifier)) { return true }
+    }
+    false
+}
+
 priv fn outer_shadowed_by_parent(mut p: Pager, q: Query, probe: ExprId, s: Schema, mut env: Scope, depth: u64) -> bool needs { std.sys.Fs } {
     if env.outer is .Some(o) && !o.require_qualifier && parent_shadows_outer(mut p, q, probe, s, mut env, depth, -1) {
         return true
@@ -420,6 +433,9 @@ priv fn prepare_nested(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, de
 
 priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, depth: u64, parent_exists: bool) needs { std.sys.Fs } fails { Error } {
     for i in 0..q.subqueries.len() {
+        // The firing supplied this result. Keep the descriptor for
+        // bind_query to build IN indexes with the bound probe's affinity.
+        if q.subqueries[i].trigger_bound { continue }
         let pre_snap = save_nested_scope(env)
         let target: ExprId = q.subqueries[i].target
         let kind: SubqueryKind = q.subqueries[i].kind
@@ -433,9 +449,13 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
         }
         // Compute before decorrelate because decorrelate clears child.bad_limit on ScalarValue/Exists.
         // Single-row subqueries (ScalarValue/Exists) clamp non-zero bad_limit via clamp_single_row.
+        // A grandchild can read this row even when the child has no
+        // direct reference to it. Retry unresolved nested filters with
+        // this query's sources on the existing outer scope stack.
+        let nested_filter = !child.subqueries.is_empty() && q.filter is .Some(fe) && sub_under_expr(q, fe, target)
         let can_per_row_base: bool = !in_empty_in && is_plain_sub &&
             q.arms.len() == 0 && q.sources.len() >= 1 && !q.subqueries[i].per_row &&
-            q.group_by.len() == 0 && q.having is .None && q.agg_args.len() == 0 && !has_win_syntax(q) &&
+            (nested_filter || (q.group_by.is_empty() && q.having is .None && q.agg_args.is_empty())) && !has_win_syntax(q) &&
             !q.defer_key_err &&
             !(kind is .Membership && child.distinct) &&
             !(child.limit == .Some(0) || child.bad_limit_zero || (kind is .Membership && child.bad_limit is .Some))
@@ -463,7 +483,7 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
         }
         if lifted is .Some && env.outer is .Some { fail Error.Unsupported }
         let can_per_row_shape: bool = lifted is .None && can_per_row_base &&
-            (per_row_proj_ok || sub_only_in_projection(mut p, q, target, false, s, mut env, depth))
+            (nested_filter || per_row_proj_ok || sub_only_in_projection(mut p, q, target, false, s, mut env, depth))
         let child_has_tvf: bool = for cs in child.sources { if !(cs.tvf_kind is .None) { break true } } else { false }
         let skip_tvf_lift: bool = can_per_row_shape && child.sources.len() == 1 && !(child.sources[0].tvf_kind is .None)
         let route_truth_per_row: bool = can_per_row_shape && (skip_tvf_lift || child_has_tvf)
@@ -561,7 +581,7 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
             .Ok(sub_out) => {
                 if sub_out.used_outer {
                     if sub_out.used_non_trig_outer {
-                        if outer_shadowed_by_parent(mut p, q, probe, s, mut env, depth) {
+                        if child_may_be_shadowed(child, q) && outer_shadowed_by_parent(mut p, q, probe, s, mut env, depth) {
                             restore_spec_pending(mut env, spec_pending.view_of())
                             if allow_per_row {
                                 defer_nested_sub(mut env, mut q, i, target, pre_snap, false)?
@@ -577,7 +597,10 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
             }
             .Err(Error.NotFound) => {
                 restore_spec_pending(mut env, spec_pending.view_of())
-                if allow_per_row && !has_outer_ref {
+                if !has_outer_ref && (allow_per_row || (!child.subqueries.is_empty() && !q.sources.is_empty() && is_plain_sub)) {
+                    // Even an unsupported placement needs the full scope
+                    // during validation to distinguish a typo from correlation.
+                    q.subqueries[i].validate_only = !allow_per_row
                     defer_nested_sub(mut env, mut q, i, target, pre_snap, false)?
                     continue
                 }

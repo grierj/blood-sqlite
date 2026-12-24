@@ -3608,3 +3608,62 @@ test "rollback restores only previously certified secondary slots (#3785)" {
         assert fs_prepared(mut db, "SELECT v FROM t INDEXED BY tk WHERE key='k1'", [])? == "4\n"
     }
 }
+
+test "tuple assignments share old values and one subquery row" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE u(i INTEGER PRIMARY KEY,a,b);
+            INSERT INTO u VALUES(1,1,2),(2,3,4);
+            CREATE TABLE s(k,x,y); INSERT INTO s VALUES(1,11,'first'),(1,12,'second')")?
+        assert write_test_script("UPDATE u SET (a,b)=(b,a) RETURNING *")? == "1\t2\t1\n2\t4\t3\n"
+        assert write_test_script("UPDATE u SET (a,b)=(5,6),(a)=(7) RETURNING a,b")? == "7\t6\n7\t6\n"
+        assert write_test_script("UPDATE u SET (a,a)=(8,9) RETURNING a")? == "9\n9\n"
+        assert write_test_script("UPDATE u SET (a,b)=(SELECT x,y FROM s WHERE k=u.i) RETURNING *")? ==
+            "1\t11\tfirst\n2\t\t\n"
+        assert write_test_script("UPDATE u SET (a,a)=(SELECT x,y FROM s) RETURNING a")? == "first\nfirst\n"
+        assert write_test_script("UPDATE u SET (a,b)=(SELECT abs(-9223372036854775808),2),
+            a=3,b=4 RETURNING a,b")? == "3\t4\n3\t4\n"
+        for clause in ["(a,b)=(1)", "(a,b)=(1,2,3)", "(a,b)=(SELECT x FROM s)", "(a)=(SELECT x,y FROM s)"] {
+            assert (try write_test_script("UPDATE u SET $clause WHERE 0")) is .Err(.Sql)
+        }
+        let db = Database.open_rw("/db")?
+        defer Database.close(move db)
+        assert fs_prepared(mut db, "UPDATE u SET (a,b)=(SELECT x+?1,y FROM s WHERE k=u.i)
+            WHERE i=?2 RETURNING a,b", [.Int(1),.Int(1)])? == "12\tfirst\n"
+    }
+}
+
+test "VALUES subqueries read the pre-insert image and keep distinct script cache keys" {
+    provide { std.sys.MemFs } {
+        assert write_test_script("CREATE TABLE t(k,a);
+            INSERT INTO t VALUES(1,(SELECT count(*) FROM t)),(2,(SELECT count(*) FROM t)) RETURNING *;
+            INSERT INTO t(k,a) VALUES('x',(SELECT 1));
+            INSERT INTO t(k,a) VALUES('x',(SELECT max(a) FROM t));
+            INSERT INTO t(k,a) VALUES('x',1+(SELECT count(*) FROM t));
+            INSERT INTO t(k,a) VALUES('x',EXISTS(SELECT 1 FROM t));
+            INSERT INTO t(k,a) VALUES('x',1 IN (SELECT a FROM t));
+            INSERT INTO t(k,a) VALUES('x',42);
+            SELECT a FROM t WHERE k='x' ORDER BY rowid")? == "1\t0\n2\t0\n1\n1\n5\n1\n1\n42\n"
+    }
+}
+
+test "prepared VALUES subqueries rebind and spool before RETURNING" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_rw("/db")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(k,a)")?
+        let st = db.prepare("INSERT INTO t VALUES(?1,(SELECT count(*) FROM t WHERE k=?1)),
+            (?1,?2 IN (SELECT a FROM t WHERE k=?1)) RETURNING k,a")?
+        let run = try {
+            for i in 0..3 {
+                st.bind(1, .Int(7))?
+                st.bind(2, .Int(if i == 1 { 0 } else { 99 }))?
+                assert st.step(mut db)? == .Row && test_integer(st, 0)? == 7 && test_integer(st, 1)? == i.to_i64()*2
+                assert st.step(mut db)? == .Row && test_integer(st, 1)? == (if i == 1 { 1 } else { 0 })
+                assert st.step(mut db)? == .Done
+                st.reset(mut db)?
+            }
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+    }
+}

@@ -1048,7 +1048,10 @@ priv fn run_sql_dml(mut p: Pager, cat: Catalog, prog: Program, sql: str, mut e: 
     let floor = p.work.spool_top
     defer reset_work_to(mut p.work, mut work, floor)
     if prog.epoch != cat.epoch { fail Error.Corrupt }
-    if prog.body is .Insert(ins) { validate_script_values(cat, ins, sql)? }
+    if prog.body is .Insert(ins) {
+        validate_script_values(cat, ins, sql)?
+        validate_upsert_tuples(mut p, cat, ins)?
+    }
     execute_dml(mut p, cat, prog, sql, .Script, mut e, mut facts, mut state, mut work, mut tmp, header, mut out)?
 }
 

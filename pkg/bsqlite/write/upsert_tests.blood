@@ -665,3 +665,23 @@ test "upsert DO NOTHING defers STRICT check past rowid probe matching SQLite 3.5
         }
     }
 }
+
+test "UPSERT tuple assignments read excluded and stored columns simultaneously" {
+    provide { std.sys.MemFs } {
+        assert write_test_script("CREATE TABLE u(i INTEGER PRIMARY KEY,a,b); INSERT INTO u VALUES(1,1,2);
+            INSERT INTO u VALUES(1,2,3) ON CONFLICT(i) DO UPDATE SET (a,b)=(excluded.b,excluded.a) RETURNING *;
+            INSERT INTO u VALUES(1,7,8) ON CONFLICT(i) DO UPDATE SET (a,b)=(b,a) RETURNING *")? ==
+            "1\t3\t2\n1\t2\t3\n"
+    }
+}
+
+test "UPSERT tuple subquery binds both rows and validates before conflict" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE u(i INTEGER PRIMARY KEY,a,b);
+            INSERT INTO u VALUES(1,1,2); CREATE TABLE s(k,x,y); INSERT INTO s VALUES(1,11,12)")?
+        assert write_test_script("INSERT INTO u VALUES(1,4,5) ON CONFLICT(i) DO UPDATE
+            SET (a,b)=(SELECT x+excluded.a,y FROM s WHERE k=u.i) RETURNING a,b")? == "15\t12\n"
+        assert (try write_test_script("INSERT INTO u VALUES(2,1,2) ON CONFLICT(i) DO UPDATE
+            SET (a,b)=(SELECT x FROM s)")) is .Err(.Sql)
+    }
+}

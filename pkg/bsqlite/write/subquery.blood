@@ -101,7 +101,7 @@ priv fn exec_child_query(mut p: Pager, cat: Catalog, move parsed: Query, outer: 
     let env = Scope {
         tables: [], retained: 0, statements: 0, params: [],
         describe_only: opts.describe_only, no_values_merge: opts.no_values_merge,
-        outer: outer.clone(), hash_key,
+        outer: outer.clone(), outer_extra: parsed.outer_extra.clone(), hash_key,
     }
     let sink = Output.memory()
     let exists_only: bool = kind is .Exists
@@ -204,13 +204,28 @@ priv fn set_membership(mut q: Query, target: ExprId, operand: ExprId, negated: b
     q.exprs[target.raw].kind = ExprKind.SetTest(SetTest { probe: operand, id, kind: TestKind.In(negated) })
 }
 
+/// Earlier assignments may have been superseded by later SET terms.
+/// Still validate their widths, but skip a child whose entire row is unused.
+priv fn assignment_used(q: Query, sub: Subquery) -> bool {
+    let first = sub.target.raw
+    for c in q.cols {
+        if c.expr.raw >= first && c.expr.raw - first < sub.assignment_width { return true }
+    }
+    false
+}
+
 priv fn row_entry_from_relation(sub: Subquery, mut rel: Relation) -> SubCacheEntry fails { Error } {
-    let k: u64 = if sub.row_pair != 0 { rel.cols.len() } else { sub.row_count.to_u64() }
+    let k = if sub.assignment_width != 0 { sub.assignment_width.to_u64() }
+        else if sub.row_pair != 0 { rel.cols.len() } else { sub.row_count.to_u64() }
     if sub.row_pair == 0 && rel.cols.len() != k { fail Error.Sql { at: sub.row_at.to_u64() } }
     let e = empty_sub_entry()
     e.cached = true
     e.width = k.to_u32()
     e.compound_rhs = rel.is_compound
+    if sub.assignment_width > 0 {
+        if !rel.rows.is_empty() { e.values = std.mem.take(mut rel.rows[0].vals) }
+        return e
+    }
     let is_row_in: bool = sub.row_pair != 1 && sub.row_op == 0
     for j in 0..k {
         if is_row_in && rel_in_has_agg_ep(rel, j) { fail Error.Unsupported }
@@ -232,6 +247,13 @@ priv fn row_entry_from_relation(sub: Subquery, mut rel: Relation) -> SubCacheEnt
 }
 
 priv fn apply_row_entry(mut q: Query, sub: Subquery, target: ExprId, entry: SubCacheEntry) fails { Error } {
+    if sub.assignment_width > 0 {
+        for j in 0..sub.assignment_width.to_u64() {
+            let v = if entry.values.is_empty() { Val.Null } else { subquery_value(entry.values[j], mut q.lits)? }
+            q.exprs[target.raw.to_u64() + j].kind = .Lit(v)
+        }
+        return
+    }
     let keys: Vec<Val> = []
     for item in entry.values { keys.push(subquery_value(item, mut q.lits)?) }
     let probe: ExprId = match sub.kind { .Membership(op, _) => op, _ => sub.probe }
@@ -434,7 +456,9 @@ priv fn validate_deferred_query(mut p: Pager, cat: Catalog, t: Table, alias: Opt
         let sink = Output.memory()
         let out = run_query(mut p, mut child, cat.schema, mut env, Run { destination: .Typed }, mut rel, mut sink)?
         let raw_w: u64 = if check_val_tail && (rel.values_shape is .SingleRun | .MultiArmTailRun) { 1 } else { raw_cols }
-        if sub.row_pair == 2 {
+        if sub.assignment_width > 0 {
+            if rel.cols.len() != sub.assignment_width.to_u64() { fail Error.Sql { at: sub.row_at.to_u64() } }
+        } else if sub.row_pair == 2 {
             let found: bool = for j in 0..widths.len() {
                 if q.subqueries[j].target.raw == sub.row_first {
                     if (is_row_cmp && raw_w != raw_widths[j]) || rel.cols.len() != widths[j] {
@@ -496,7 +520,8 @@ priv fn resolve_dml_subset_with_key(mut p: Pager, cat: Catalog, t: Table, alias:
         let target: ExprId = q.subqueries[i].target
         let kind: SubqueryKind = q.subqueries[i].kind
         let sub = q.subqueries[i]
-        let is_row: bool = sub.row_count >= 2 || sub.row_pair != 0
+        if sub.assignment_width > 0 && !assignment_used(q, sub) { continue }
+        let is_row: bool = sub.assignment_width > 0 || sub.row_count >= 2 || sub.row_pair != 0
         if !is_row && !cache[i].meta_ready {
             cache[i].is_empty_in = sub_only_in_empty_row_in(base_q, target)
             if !cache[i].is_empty_in {
@@ -575,7 +600,8 @@ priv fn attach_deferred_flags(mut p: Pager, cat: Catalog, views: [ViewSource], m
                 prog.body = .Delete(move m)
             }
         }
-        .Select(_) | .Insert(_) => ()
+        .Insert(ins) => validate_upsert_tuples(mut p, cat, ins)?,
+        .Select(_) => ()
     }
 }
 

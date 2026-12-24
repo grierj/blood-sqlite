@@ -1536,7 +1536,7 @@ priv fn build_row_outer_scopes(
     (move first, move extra, cur_depth)
 }
 
-/// Validate per-row correlated projection subqueries eagerly against dummy NULL
+/// Validate per-row correlated subqueries eagerly against dummy NULL
 /// outer scopes so missing columns, bad widths, and prepared fragments are resolved
 /// during describe/bind and on 0-row inputs.
 priv fn validate_per_row_subs(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Scope, depth: u64) needs { std.sys.Fs } fails { Error } {
@@ -1588,6 +1588,7 @@ priv fn validate_per_row_subs(mut p: Pager, mut q: Query, t: TableRef, s: Schema
                 child.outer_extra = []
                 env.retained -= c_charge
                 c_charge = 0
+                if q.subqueries[i].validate_only { fail Error.Unsupported }
                 if !(kind is .Exists) && srel.cols.len() != 1 { fail Error.Unsupported }
                 if is_empty_in {
                     truncate_outer_refs(mut env, sub_orefs)
@@ -2527,7 +2528,7 @@ priv fn enclosing_sub_slot(q: Query, sub: Subquery, cur: ExprId) -> Option<ExprI
     .None
 }
 
-priv fn sub_needed_for_proj(mut q: Query, row: RowView, target: ExprId, done: [bool], mut tmp: std.bytes.Bytes, mut pinned: Vec<(u32, ExprKind, JsonLit)>) -> SubNeed fails { Error } {
+priv fn sub_needed_for_row(mut q: Query, row: RowView, target: ExprId, done: [bool], mut tmp: std.bytes.Bytes, mut pinned: Vec<(u32, ExprKind, JsonLit)>) -> SubNeed fails { Error } {
     let chain: Vec<(ExprId, ExprId)> = []
     let cur: ExprId = target
     let steps: u64 = 0
@@ -2542,6 +2543,16 @@ priv fn sub_needed_for_proj(mut q: Query, row: RowView, target: ExprId, done: [b
         }
         cur = nt
         steps += 1
+    }
+    if q.filter is .Some(fe) {
+        if expr_reaches(q, fe, cur, 0) {
+            return sub_needed_in_expr_mode(mut q, row, fe, cur, .CondTrue, done, mut tmp, mut pinned, 0)?
+        }
+        if first_pending_per_row(q, fe, done) is .Some(sj) { return .Defer(sj) }
+        tmp.clear()
+        let pass = predicate(q, row, fe, mut tmp)?
+        pin_guard_pred(mut q, fe, pass, mut pinned)
+        if !(pass is .True) { return .Skip }
     }
     let in_proj: SubNeed = .Skip
     for ci in 0..q.cols.len() {
@@ -2588,6 +2599,9 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
     let mat = relation()
     // Compute while q.order is still unpinned so pinning absorbed constants cannot mask subtype stripping.
     let order_strips: bool = order_strips_tvf_subtype(q, t)
+    let filter_per_row = q.filter is .Some(fe) && (for sub in q.subqueries {
+        if sub.per_row && sub_under_expr(q, fe, sub.target) { break true }
+    } else { false })
     let scan_out: Outcome = {
         let q_saved_o = std.mem.replace(mut q.outer, .None)
         let q_saved_e = std.mem.replace(mut q.outer_extra, [])
@@ -2619,7 +2633,8 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
             } else { false }
             if hit { break true }
         } else { false }
-        if !q.distinct && !order_uses_per_row {
+        if filter_per_row { q_scan.filter = .None }
+        if !filter_per_row && !q.distinct && !order_uses_per_row {
             q_scan.limit = q.limit
             q_scan.offset = q.offset
             if q.order.len() == 0 && q.offset == 0 && q.skip_proj > 0 { q_scan.skip_proj = q.skip_proj }
@@ -2665,13 +2680,14 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
         q_scan.resident = resident_slots(q_scan, t)
         let msink = Output.memory()
         let scan_mode = Run { destination: .Typed, depth: mode.depth + 1, header: false, pull: false, exists_only: false, trusted_indexes: mode.trusted_indexes }
-        run_plan(mut p, mut q_scan, t, s, mut env, ids, index, scan_mode, mut mat, mut msink)?
+        let scan_index = if filter_per_row { choose_index(s, q_scan, t)? } else { index }
+        run_plan(mut p, mut q_scan, t, s, mut env, ids, scan_index, scan_mode, mut mat, mut msink)?
     }
     let mat_charge: u64 = mat.retained
     if mat_charge > 0 { charge(mut env.retained, mat_charge)? }
     defer { env.retained -= mat_charge }
 
-    q.filter = .None
+    if !filter_per_row { q.filter = .None }
     q.defer_filter = .None
     q.stream = false
     let acc = accumulator_with_key(q, mode.header, env.hash_key)
@@ -2752,7 +2768,7 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                     while stack.len() > 0 {
                         let si: u64 = stack[stack.len() - 1]
                         let target = q.subqueries[si].target
-                        let need: SubNeed = sub_needed_for_proj(mut q, rv, target, done.view_of(), mut acc.tmp, mut pinned)?
+                        let need: SubNeed = sub_needed_for_row(mut q, rv, target, done.view_of(), mut acc.tmp, mut pinned)?
                         if need is .Defer(sj) && sj < done.len() && q.subqueries[sj].per_row && !done[sj] && !in_stack[sj] {
                             in_stack[sj] = true
                             stack.push(sj)

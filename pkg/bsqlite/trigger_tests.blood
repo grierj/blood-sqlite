@@ -1690,3 +1690,41 @@ test "valid unsupported trigger DML reports Unsupported at creation and catalog 
         }
     }
 }
+
+test "trigger UPDATE and INSERT subqueries rebind for each firing and roll back together" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE src(k,v); CREATE TABLE dst(k,v); CREATE TABLE audit(k,v);
+            INSERT INTO dst VALUES(1,0),(2,0);
+            CREATE TRIGGER sync AFTER INSERT ON src BEGIN
+                UPDATE dst SET v=(SELECT max(v) FROM src WHERE k=NEW.k)
+                    WHERE k=(SELECT NEW.k) AND EXISTS(SELECT 1 FROM src WHERE k=NEW.k);
+                INSERT INTO audit SELECT NEW.k,NEW.v WHERE NOT EXISTS(SELECT 1 FROM audit WHERE k=NEW.k);
+                INSERT INTO audit VALUES(NEW.k,(SELECT count(*) FROM src WHERE k=NEW.k));
+            END;
+            CREATE TRIGGER protect BEFORE UPDATE ON src BEGIN
+                SELECT CASE WHEN EXISTS(SELECT 1 FROM audit WHERE k=OLD.k AND v=NEW.v)
+                    THEN RAISE(ABORT,'duplicate') END;
+            END")?
+        assert write_test_script("INSERT INTO src VALUES(1,7),(1,8),(2,9);
+            SELECT * FROM dst ORDER BY k; SELECT * FROM audit ORDER BY rowid")? ==
+            "1\t8\n2\t9\n1\t7\n1\t1\n1\t2\n2\t9\n2\t1\n"
+        assert write_test_script("SAVEPOINT s; INSERT INTO src VALUES(2,10);
+            ROLLBACK TO s; RELEASE s; SELECT v FROM dst WHERE k=2; SELECT count(*) FROM audit")? == "9\n5\n"
+        assert (try write_test_script("UPDATE src SET v=7 WHERE k=1")) is .Err(.Constraint)
+    }
+}
+
+test "trigger reads use OLD in membership tests and correlate with local SELECT rows" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(k); INSERT INTO t VALUES(1);
+            CREATE TABLE a(k); INSERT INTO a VALUES(1),(2);
+            CREATE TABLE log(k); INSERT INTO log VALUES(2);
+            CREATE TRIGGER collect AFTER UPDATE ON t BEGIN
+                INSERT INTO log SELECT a.k FROM a WHERE NOT EXISTS (SELECT 1 FROM log WHERE log.k=a.k);
+                INSERT INTO log VALUES(NEW.k IN (SELECT k FROM a WHERE k<>OLD.k));
+                UPDATE a SET k=(SELECT OLD.k+NEW.k) WHERE k IN (SELECT k FROM log WHERE k=OLD.k);
+            END")?
+        assert write_test_script("UPDATE t SET k=2; SELECT k FROM log ORDER BY rowid;
+            SELECT k FROM a ORDER BY rowid")? == "2\n1\n1\n3\n2\n"
+    }
+}

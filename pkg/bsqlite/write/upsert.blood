@@ -281,7 +281,8 @@ priv fn matches_unique(q: Query, t: Table, spec: TreeSpec) -> bool {
 }
 
 priv fn upsert_source(mut q: Query, alias: str) fails { Error } {
-    if q.agg_args.len() != 0 || has_win_syntax(q) || q.subqueries.len() != 0 { fail Error.Unsupported }
+    if q.agg_args.len() != 0 || has_win_syntax(q) { fail Error.Unsupported }
+    for sub in q.subqueries { if sub.assignment_width == 0 { fail Error.Unsupported } }
     q.sources.push(Source { name: alias.clone(), alias: .None, sql: "", join: .First, on: .None, using_cols: [], is_main_table: true })
 }
 
@@ -402,6 +403,7 @@ priv fn plan_upsert(cat: Catalog, table: TableId, alias: str, tail: [u8], slots:
             charge(mut bytes, indexes.len() * 4)?
             touches_pk = targets_touch_pk(t, cat.trees[cat.tables[table.raw].primary.raw], targets.view_of())
             fast_terms = fast_terms_ok(t, terms, filter)
+            if !terms.arena.subqueries.is_empty() { plan.reads_proposed_rowid = true }
             for read in terms.reads {
                 if read.side is .Proposed && (read.target is .Rowid ||
                     (t.rowid_alias is .Some(ci) && read.target == .Column(ColumnId { raw: ci }))) {

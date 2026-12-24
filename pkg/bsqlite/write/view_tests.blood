@@ -148,3 +148,13 @@ test "fts5 sync triggers succeed under outer INSERT OR IGNORE and OR REPLACE whi
         assert connection_int(mut db, "SELECT count(*) FROM ft_docsize")? == 2
     }
 }
+
+test "stored views with correlated EXISTS and NOT EXISTS filters" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE a(k); CREATE TABLE b(k);
+            INSERT INTO a VALUES(1),(2),(3); INSERT INTO b VALUES(2),(2),(3);
+            CREATE VIEW v AS SELECT k FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k=a.k);
+            CREATE VIEW nv AS SELECT k FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k=a.k)")?
+        assert write_test_script("SELECT count(*) FROM v; SELECT k FROM nv")? == "2\n1\n"
+    }
+}

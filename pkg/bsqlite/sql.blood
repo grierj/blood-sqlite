@@ -242,7 +242,10 @@ priv struct Subquery {
     priv row_pair: u8 = 0,
     priv row_arms: u32 = 0,
     priv row_at: u32 = 0,
+    priv assignment_width: u32 = 0,
     priv per_row: bool = false,
+    priv validate_only: bool = false,
+    priv trigger_bound: bool = false,
     priv empty_in: bool = false,
 }
 

@@ -249,14 +249,13 @@ priv fn is_dml(b: [u8], t: Token) -> bool {
 
 /// Preserve statement-relative coordinates in cached compilers. The scanner
 /// never tokenizes a whole streamed VALUES list just to split its tail.
+priv struct SqlExtent { priv end: u64, priv returning: Option<u64>, priv main_verb: Token, priv conflict: Option<u64>, priv nested_read: bool = false }
 @derive(Copy)
-priv struct SqlExtent { priv end: u64, priv returning: Option<u64>, priv main_verb: Token, priv conflict: Option<u64> }
-@derive(Copy)
-priv struct InsertTail { priv values_end: u64, priv returning: u64 }
+priv struct InsertTail { priv values_end: u64, priv returning: u64, priv nested_read: bool }
 
 priv fn insert_tail(extent: SqlExtent, base: u64) -> InsertTail {
     let ret = extent.returning ?? extent.end
-    InsertTail { values_end: (extent.conflict ?? ret) - base, returning: ret - base }
+    InsertTail { values_end: (extent.conflict ?? ret) - base, returning: ret - base, nested_read: extent.nested_read }
 }
 
 priv fn sql_extent(sql: [u8], start: u64) -> SqlExtent fails { Error } {
@@ -278,15 +277,19 @@ priv fn scan_extent(sql: [u8], main: Token, mut out: TokenSink) -> SqlExtent fai
     let t = main
     let ret: Option<u64> = .None
     let conflict: Option<u64> = .None
+    let nested_read = false
     let depth = 0u64
     loop {
         if t.kind == TK_BAD { fail Error.Sql { at: t.off } }
         if t.kind == TK_END || tok_punct(sql, t, ';') {
-            return SqlExtent { end: t.off, returning: ret, main_verb: main, conflict }
+            return SqlExtent { end: t.off, returning: ret, main_verb: main, conflict, nested_read }
         }
         out.push(t)
         if tok_punct(sql, t, '(') { depth += 1 }
         if tok_punct(sql, t, ')') && depth > 0 { depth -= 1 }
+        if depth >= 2 && t.kind == TK_IDENT && conflict is .None && ret is .None && is_read(sql, t) {
+            nested_read = true
+        }
         if depth == 0 && t.kind == TK_IDENT && ret is .None {
             if tok_is(sql, t, "RETURNING") { ret = .Some(t.off) }
             else if conflict is .None && tok_is(sql, t, "ON") {
@@ -457,24 +460,67 @@ priv fn dependent_indexes(cat: Catalog, ti: u64, targets: [Target]) -> Vec<TreeI
     out
 }
 
+priv fn assignment_rhs(mut p: Parser, mut q: Query, width: u64) -> Vec<ExprId> fails { Error } {
+    let at = p.peek().off
+    if p.punct('(') && paren_row_unwrap(p.b, p.toks.view_of(), p.pos) is .Some {
+        let exprs = parse_row_tuple(mut p, mut q)?
+        if exprs.len() != width { fail Error.Sql { at } }
+        return exprs
+    }
+    if width == 1 {
+        let e = parse_expr(mut p, mut q, 0)?
+        if q.subqueries.len() > 0 {
+            let last = q.subqueries.len() - 1
+            if q.subqueries[last].target == e && q.subqueries[last].kind is .ScalarValue {
+                q.subqueries[last].assignment_width = 1
+                q.subqueries[last].row_at = at.to_u32()
+            }
+        }
+        return [e]
+    }
+    if !p.punct('(') { fail Error.Sql { at } }
+    let info = paren_subquery_info(p.b, p.toks.view_of(), p.pos)
+    if info.after == p.pos { fail Error.Sql { at } }
+    let raw = parse_raw_sub(mut p, info.extra)?
+    // Reserve consecutive slots so a single child execution fills the entire row.
+    let first = push_subquery(mut q, move raw.sql, raw.base, .ScalarValue, move raw.uses, raw.after_with)
+    let last = q.subqueries.len() - 1
+    q.subqueries[last].assignment_width = width.to_u32()
+    q.subqueries[last].row_at = raw.at
+    let exprs = [first]
+    for _ in 1..width { exprs.push(push_node(mut q, .Lit(.Null))) }
+    exprs
+}
+
+priv fn add_assignment(table: Table, mut q: Query, mut targets: Vec<Target>, column: str, expr: ExprId) fails { Error } {
+    let target = target_column(table, column)?
+    if target is .Column(c) && table.cols[c.raw].generated { fail Error.Sql { at: 0 } }
+    // Only the rightmost assignment wins, including aliases of the rowid.
+    for j in 0..targets.len() {
+        if targets[j] == target { q.cols[j].expr = expr; return }
+    }
+    targets.push(target)
+    q.cols.push(ProjCol { expr, alias: .None, is_star: false })
+}
+
 priv fn assignments(mut p: Parser, table: Table, mut q: Query, mut targets: Vec<Target>, mut mentioned: Vec<str>) fails { Error } {
     p.expect("SET")?
     loop {
-        let column: str = p.ident()?
-        if p.punct('.') { fail Error.Sql { at: p.peek().off } }
-        let target = target_column(table, column)?
-        if target is .Column(c) && table.cols[c.raw].generated { fail Error.Sql { at: 0 } }
-        mentioned.push(move column)
-        p.expect_punct('=')?
-        let expr = parse_expr(mut p, mut q, 0)?
-        // Only the rightmost assignment to a target is evaluated,
-        // including different spellings of the same rowid alias.
-        let slot = targets.len()
-        for j in 0..targets.len() { if targets[j] == target { slot = j; break } }
-        if slot == targets.len() {
-            targets.push(target)
-            q.cols.push(ProjCol { expr, alias: .None, is_star: false })
-        } else { q.cols[slot].expr = expr }
+        if p.punct('(') {
+            let names = ident_list(mut p)?
+            p.expect_punct('=')?
+            let exprs = assignment_rhs(mut p, mut q, names.len())?
+            for i in 0..names.len() {
+                add_assignment(table, mut q, mut targets, names[i], exprs[i])?
+                mentioned.push(std.mem.take(mut names[i]))
+            }
+        } else {
+            let column = p.ident()?
+            p.expect_punct('=')?
+            let expr = parse_expr(mut p, mut q, 0)?
+            add_assignment(table, mut q, mut targets, column, expr)?
+            mentioned.push(move column)
+        }
         if !p.punct(',') { break }
         p.pos += 1
     }
@@ -588,7 +634,7 @@ priv fn ss_prefix_ci(b: [u8], word: str) -> bool {
 }
 
 /// The VALUES skeleton is the header through VALUES plus the conflict/RETURNING
-/// tail: run_sql_dml reads every tuple from the current SQL, never the cache.
+/// tail for streamed tuples. A nested read retains the full SQL as its key.
 priv fn ss_write_insert_key(b: [u8], mut key: std.bytes.Bytes) -> bool {
     if b.len > SS_KEY_TEXT { return false }
     let source = ss_source(b)
@@ -598,7 +644,7 @@ priv fn ss_write_insert_key(b: [u8], mut key: std.bytes.Bytes) -> bool {
     if extent.end != b.len || ret < tok_after(source) { return false }
     key.clear()
     key.push_byte(SS_INSERT)
-    if !tok_is(b, source, "VALUES") {
+    if !tok_is(b, source, "VALUES") || extent.nested_read {
         key.push_bytes(b)
         return true
     }
@@ -669,12 +715,14 @@ priv fn compile_insert(b: [u8], cat: Catalog, scanned: Option<InsertTail>, slots
             fail Error.Sql { at: next.off }
         }
         .Defaults
-    } else if tok_is(b, source, "VALUES") {
+    } else if tok_is(b, source, "VALUES") && !split.nested_read {
         if slots is .Some(src) {
             tuples = plan_values(b[0..stop], tok_after(source), targets.len(), src.uses, true)?
         }
         .Values
     } else {
+        // A VALUES matrix containing a read uses the SELECT spool so all
+        // its rows see the same pre-insert image. Its cache key includes the matrix.
         let select = b[source.off..stop]
         if upsert is .Some && ambiguous_join(select) { fail Error.Sql { at: stop } }
         .Select(parse_read(select, [], slot_source(slots, source.off))?)

@@ -347,7 +347,7 @@ priv fn trigger_sub_scan_query(
 }
 
 /// Return `(side, used_cols)` where `side` is `0` for neither `NEW.` nor `OLD.`,
-/// `1` for `NEW.` only, `2` for `OLD.` only. Fails `Unsupported` if a single subquery uses both.
+/// `1` for NEW, `2` for OLD or `3` for both (NEW mask followed by OLD).
 priv fn trigger_sub_outer_side(mut p: Pager, s: Schema, owner: Table, sql: str, verb: RowVerb) -> (u8, Vec<bool>) needs { std.sys.Fs } fails { Error } {
     let want_new = false
     let want_old = false
@@ -365,7 +365,14 @@ priv fn trigger_sub_outer_side(mut p: Pager, s: Schema, owner: Table, sql: str, 
     trigger_sub_scan_query(mut p, s, mut env, owner, verb, mut q, 0, mut statements, mut want_new, mut want_old, mut new_cols, mut old_cols, mut root_sh)?
     if verb == .Delete { want_new = false }
     if verb == .Insert { want_old = false }
-    if want_new && want_old { fail Error.Unsupported }
+    if want_new && want_old {
+        // Compound ORDER BY and derived sources can shadow a register
+        // differently in each arm. Keep their existing admission boundary.
+        if !q.arms.is_empty() || !q.ctes.is_empty() { fail Error.Unsupported }
+        for src in q.sources { if !src.sql.is_empty() { fail Error.Unsupported } }
+        for used in old_cols { new_cols.push(used) }
+        return (3u8, move new_cols)
+    }
     if want_new { return (1u8, move new_cols) }
     if want_old { return (2u8, move old_cols) }
     (0u8, [])
@@ -373,7 +380,7 @@ priv fn trigger_sub_outer_side(mut p: Pager, s: Schema, owner: Table, sql: str, 
 
 priv fn trigger_outer_scope(owner: Table, side: u8, row: Option<WriteRow>, used_cols: [bool]) -> Option<OuterScope> fails { Error } {
     if side == 0u8 { return .None }
-    let label = if side == 1u8 { "new" } else { "old" }
+    let label = if side == 2u8 { "old" } else { "new" }
     let cols: Vec<ColSpec> = Vec.with_capacity(owner.cols.len())
     for i in 0..owner.cols.len() {
         let c = owner.cols[i].clone()
@@ -409,14 +416,22 @@ priv fn trigger_outer_scope(owner: Table, side: u8, row: Option<WriteRow>, used_
     })
 }
 
+priv fn trigger_add_old(mut child: Query, owner: Table, row: Option<WriteRow>, used_cols: [bool]) fails { Error } {
+    let mask = if used_cols.len == 0 { used_cols } else { used_cols[owner.cols.len()..used_cols.len] }
+    if trigger_outer_scope(owner, 2, row, mask)? is .Some(old) {
+        child.outer_extra.push(move old)
+    }
+}
+
 priv fn trigger_validate_one(mut p: Pager, cat: Catalog, owner: Table, side: u8, sub: Subquery) needs { std.sys.Fs } fails { Error } {
     let outer = trigger_outer_scope(owner, side, .None, [])?
     let child = parse_deferred_child(sub)?
     child.outer = outer.clone()
+    if side == 3 { trigger_add_old(mut child, owner, .None, [])? }
     let env = Scope {
         tables: [], retained: 0, statements: 0, params: [],
         pass: .Describe(sub.uses.view_of()), no_values_merge: sub.after_with,
-        outer, hash_key: cat.schema.hash_key,
+        outer, outer_extra: child.outer_extra.clone(), hash_key: cat.schema.hash_key,
     }
     let rel = relation()
     let sink = Output.memory()
@@ -430,6 +445,7 @@ priv fn trigger_sub_matches_target(mut p: Pager, cat: Catalog, owner: Table, sid
     child.outer = .Some(t_outer.clone())
     let extra: Vec<OuterScope> = []
     if trigger_outer_scope(owner, side, .None, [])? is .Some(to) { extra.push(move to) }
+    if side == 3 && trigger_outer_scope(owner, 2, .None, [])? is .Some(old) { extra.push(move old) }
     child.outer_extra = extra.clone()
     let env = Scope {
         tables: [], retained: 0, statements: 0, params: [],
@@ -447,11 +463,16 @@ priv fn trigger_sub_matches_target(mut p: Pager, cat: Catalog, owner: Table, sid
     }
 }
 
-priv fn trigger_validate_subqueries(mut p: Pager, cat: Catalog, owner: Table, verb: RowVerb, subs: [Subquery]) needs { std.sys.Fs } fails { Error } {
-    for sub in subs {
-        if sub.row_count >= 2 || sub.row_pair != 0 { fail Error.Unsupported }
+priv fn trigger_validate_subqueries(mut p: Pager, cat: Catalog, owner: Table, verb: RowVerb, mut q: Query) needs { std.sys.Fs } fails { Error } {
+    for i in 0..q.subqueries.len() {
+        let sub = q.subqueries[i]
         let (side, _) = trigger_sub_outer_side(mut p, cat.schema, owner, sub.sql, verb)?
+        // Leave ordinary SELECT children with the read engine so they
+        // can correlate against the SELECT's own FROM sources.
+        if side == 0 && !q.sources.is_empty() { continue }
+        if sub.row_count >= 2 || sub.row_pair != 0 { fail Error.Unsupported }
         trigger_validate_one(mut p, cat, owner, side, sub)?
+        q.subqueries[i].trigger_bound = true
     }
 }
 
@@ -461,7 +482,7 @@ priv fn trigger_validate_target_subqueries(mut p: Pager, cat: Catalog, owner: Ta
         let (side, _) = trigger_sub_outer_side(mut p, cat.schema, owner, sub.sql, verb)?
         match (try trigger_validate_one(mut p, cat, owner, side, sub)) {
             .Ok(_) => (),
-            // Report target-correlated DELETE subqueries as Unsupported rather than NotFound.
+            // Report target-correlated write subqueries as Unsupported rather than NotFound.
             .Err(Error.NotFound) => if trigger_sub_matches_target(mut p, cat, owner, side, target, sub)? { fail Error.Unsupported } else { fail Error.NotFound },
             .Err(e) => fail e,
         }
@@ -473,7 +494,7 @@ priv fn trigger_validate_target_subqueries(mut p: Pager, cat: Catalog, owner: Ta
 priv fn bind_trigger_terms(mut p: Pager, cat: Catalog, owner: Table, verb: RowVerb, mut q: Query) needs { std.sys.Fs } fails { Error } {
     let tab = TableRef { cols: [], root: 0, rowid_alias: .None }
     if q.subqueries.len() == 0 { bind_query(mut q, tab)?; return }
-    trigger_validate_subqueries(mut p, cat, owner, verb, q.subqueries.view_of())?
+    trigger_validate_subqueries(mut p, cat, owner, verb, mut q)?
     let chk = q.clone()
     bind_query(mut chk, tab)?
 }
@@ -546,6 +567,7 @@ priv fn compile_trigger_step(mut p: Pager, cat: Catalog, rule: TriggerRule, mut 
         }
     }
     if verb == .Select || verb == .Insert || (verb == .Raise && q.sources.len() != 0) {
+        trigger_validate_subqueries(mut p, cat, owner, rule.verb, mut q)?
         let cols = describe_read(mut p, cat.schema, q, [], mut fragments)?
         width = cols.len()
         if verb == .Insert && cols.len() != targets.len() { fail Error.Sql { at: 0 } }

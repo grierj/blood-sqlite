@@ -74,8 +74,40 @@ priv fn apply_upsert_fast(t: Table, targets: [Target], terms: BoundTerms, filter
     .Some(.Update(move next))
 }
 
-priv fn apply_upsert_into(t: Table, arm: UpsertArm, stored: WriteRow, proposed: WriteRow, bindings: [OwnedVal],
-                     sql: SqlState, mut scratch: std.bytes.Bytes) -> UpsertChoice fails { Error } {
+/// Bind tuple children against the stored row and the qualified excluded
+/// row. Validate the shape even when the insert never hits a conflict.
+priv fn upsert_tuple(mut p: Pager, cat: Catalog, sub: Subquery, move stored: OuterScope, move proposed: OuterScope,
+                     bindings: [OwnedVal], describe_only: bool) -> SubCacheEntry needs { std.sys.Fs } fails { Error } {
+    let child = if describe_only { parse_deferred_child(sub)? } else {
+        prepare_child_template(sub.sql, sub.base, sub.uses.view_of(), bindings, .ScalarValue)?
+    }
+    if !name_eq(stored.name, "excluded") {
+        proposed.require_qualifier = true
+        child.outer_extra.push(move proposed)
+    }
+    let rel = relation()
+    let opts = ChildRun { describe_only, no_values_merge: sub.after_with }
+    exec_child_query(mut p, cat, move child, .Some(move stored), .ScalarValue, opts, cat.schema.hash_key, mut rel)?
+    row_entry_from_relation(sub, mut rel)?
+}
+
+priv fn validate_upsert_tuples(mut p: Pager, cat: Catalog, ins: InsertProgram) needs { std.sys.Fs } fails { Error } {
+    let .Some(plan) = ins.upsert else { return }
+    let .Table(id) = ins.target else { fail Error.Unsupported }
+    let t = cat.schema.tables[id.raw]
+    for arm in plan.arms {
+        let .Assign(_, terms, _) = arm.effect else { continue }
+        for sub in terms.arena.subqueries {
+            let stored = validation_outer(t, .Some(terms.arena.sources[0].name.clone()))
+            let proposed = validation_outer(t, .Some("excluded"))
+            let _ = upsert_tuple(mut p, cat, sub, move stored, move proposed, [], true)?
+        }
+    }
+}
+
+priv fn apply_upsert_into(mut p: Pager, cat: Catalog, t: Table, arm: UpsertArm, stored: WriteRow, proposed: WriteRow, bindings: [OwnedVal],
+                     mut scratch: std.bytes.Bytes) -> UpsertChoice needs { std.sys.Fs } fails { Error } {
+    let sql = live_sql(p)
     let .Assign(targets, terms, filter) = arm.effect else { return .Ignore }
     if arm.fast_terms {
         if apply_upsert_fast(t, targets.view_of(), terms, filter, stored, proposed, bindings, sql, mut scratch)? is .Some(choice) {
@@ -105,6 +137,14 @@ priv fn apply_upsert_into(t: Table, arm: UpsertArm, stored: WriteRow, proposed: 
     let row = mu_view(tab, tuple, stored.id, [], sql)
     scratch.clear()
     if filter is .Some(e) && !(predicate(q, row, e, mut scratch)? is .True) { return .Ignore }
+    for i in 0..q.subqueries.len() {
+        let sub = q.subqueries[i]
+        if !assignment_used(q, sub) { continue }
+        let current = make_outer(t, .Some(q.sources[0].name.clone()), stored)
+        let excluded = make_outer(t, .Some("excluded"), proposed)
+        let entry = upsert_tuple(mut p, cat, sub, move current, move excluded, bindings, false)?
+        apply_row_entry(mut q, sub, sub.target, entry)?
+    }
     // Simultaneous assignment: every RHS sees the same old registers.
     let next = WriteRow { id: stored.id, vals: stored.vals.clone() }
     let data = 0u64
@@ -391,7 +431,7 @@ priv fn arbitrate_upsert_inner(mut p: Pager, cat: Catalog, table: TableId, plan:
                 load_payload(mut p, .Current, data, mut tmp.decode.bytes)?
                 decode_upsert_bytes(primary, t, row.id, p.sql.now_ns, tmp.decode.bytes.view_of(), mut tmp.decode.left)?
             }
-            let choice = apply_upsert_into(t, arm, stored, row, bindings, live_sql(p), mut tmp.cell)?
+            let choice = apply_upsert_into(mut p, cat, t, arm, stored, row, bindings, mut tmp.cell)?
             if choice is .Ignore { return .Ignore }
             let .Update(next) = move choice else { fail Error.Corrupt }
             if stored.id == next.id && arm.indexes.len() == 0 {
@@ -420,7 +460,7 @@ priv fn arbitrate_upsert_inner(mut p: Pager, cat: Catalog, table: TableId, plan:
                 let bytes = 0u64
                 charge(mut bytes, tmp.cell.len() + 64)?
             }
-            let choice = apply_upsert_into(t, arm, stored, row, bindings, live_sql(p), mut tmp.cell)?
+            let choice = apply_upsert_into(mut p, cat, t, arm, stored, row, bindings, mut tmp.cell)?
             if choice is .Ignore { return .Ignore }
             let .Update(next) = move choice else { fail Error.Corrupt }
             if !arm.touches_pk && arm.indexes.len() == 0 {
@@ -440,7 +480,7 @@ priv fn arbitrate_upsert_inner(mut p: Pager, cat: Catalog, table: TableId, plan:
             let bytes = 0u64
             charge(mut bytes, tmp.cell.len() + 64)?
         }
-        let choice = apply_upsert_into(t, arm, stored, row, bindings, live_sql(p), mut tmp.cell)?
+        let choice = apply_upsert_into(mut p, cat, t, arm, stored, row, bindings, mut tmp.cell)?
         if choice is .Ignore { return .Ignore }
         let .Update(next) = move choice else { fail Error.Corrupt }
         return .Update(move stored, move next, i)
@@ -577,7 +617,7 @@ priv fn arbitrate_upsert_inner(mut p: Pager, cat: Catalog, table: TableId, plan:
             .Record(b, n) => mu_load(mut p, primary, t, .Record(b.view_of(), n), mut tmp.decode)?,
         },
     }
-    let choice = apply_upsert_into(t, arm, stored, row, bindings, live_sql(p), mut tmp.cell)?
+    let choice = apply_upsert_into(mut p, cat, t, arm, stored, row, bindings, mut tmp.cell)?
     if choice is .Ignore { hint = .None; return .Ignore }
     let .Update(next) = move choice else { fail Error.Corrupt }
     if !(primary.kind is .Rowids && stored.id == next.id && arm.indexes.len() == 0) { hint = .None }
