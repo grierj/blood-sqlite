@@ -800,17 +800,25 @@ priv fn match_keys_order_limit(q: Query, t: TableRef, keys: [IndexKey], access: 
     if lim == 0 || q.offset > base_cap || lim > base_cap - q.offset { return .None }
     let cap = lim + q.offset
     let ord_start = plan_ord_start(access)
-    if ord_start > keys.len || q.order.len() > keys.len - ord_start { return .None }
+    if ord_start > keys.len { return .None }
     let rev = false
     for i in 0..q.order.len() {
-        let ok_key = keys[ord_start + i]
-        if ok_key.coll is .Unknown { return .None }
         let ok_ord = q.order[i]
         if ok_ord.is_ord || !(ok_ord.nulls is .Native) { return .None }
         let .Col(oc) = q.exprs[ok_ord.expr.raw].kind else { return .None }
-        if oc != ok_key.column || is_rowid_col(t, oc) || !fast_col_safe(t, oc) { return .None }
-        if expr_coll(q, ok_ord.expr) != ok_key.coll { return .None }
-        let term_rev = ok_ord.desc != ok_key.desc
+        let slot = ord_start + i
+        let desc = if slot < keys.len {
+            let key = keys[slot]
+            if oc != key.column || !fast_col_safe(t, oc) { return .None }
+            if key.coll is .Unknown || expr_coll(q, ok_ord.expr) != key.coll { return .None }
+            key.desc
+        } else {
+            // Rowid tables append one ascending integer after all declared
+            // terms. Never skip an intervening key or assume this on a PK tree.
+            if t.without_rowid || i + 1 != q.order.len() || !is_rowid_col(t, oc) { return .None }
+            false
+        }
+        let term_rev = ok_ord.desc != desc
         if i == 0 { rev = term_rev }
         else if term_rev != rev { return .None }
     }
@@ -822,8 +830,8 @@ priv fn match_keys_order_limit(q: Query, t: TableRef, keys: [IndexKey], access: 
 
 /// Returns `(limit_plus_offset, reverse)` when `ix` enforces the full `WHERE`
 /// predicate and orders matching entries by `q`'s `ORDER BY` terms (matching
-/// collation, direction parity, native NULL placement, and stored non-rowid
-/// columns) within `base_cap`, with only infallible projections so skipped
+/// collation, direction parity, native NULL placement, and any final rowid
+/// tiebreaker) within `base_cap`, with only infallible projections so skipped
 /// rows cannot hide evaluation errors.
 priv fn trim_index_order(s: Schema, q: Query, t: TableRef, ix: IndexPlan, base_cap: u64) -> Option<(u64, bool)> {
     if !ix.all_stripped || has_second_phase(ix) { return .None }
