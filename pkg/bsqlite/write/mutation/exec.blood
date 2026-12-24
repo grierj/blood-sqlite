@@ -405,8 +405,9 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
 }
 
 /// A prepared single-row INSERT whose checks all run before the first byte
-/// changes: a rowid table with no secondary tree, CHECK, generated column,
-/// AUTOINCREMENT or clock default, and a tuple of slots and literals only.
+/// changes. Accept up to four simple secondary trees and a tuple of slots
+/// and literals. CHECK, generated columns, AUTOINCREMENT and clock defaults
+/// require ordinary DML.
 priv struct FastInsert { priv table: TableId, priv defaults: Vec<OwnedVal> }
 
 /// The right edge the last fast row installed. Every write, fold, rollback
@@ -430,7 +431,7 @@ priv fn fast_table(cat: Catalog, table: TableId, width: u64) -> bool {
     let t = cat.schema.tables[table.raw]
     let rules = cat.tables[table.raw]
     !t.without_rowid && t.autoincrement is .None && t.generated.len() == 0 && t.cols.len() == width &&
-        rules.secondaries.len() == 0 && rules.checks.len() == 0 && cat.trees[rules.primary.raw].kind is .Rowids
+        rules.secondaries.len() <= FD_MAX_SECS && rules.checks.len() == 0 && cat.trees[rules.primary.raw].kind is .Rowids
 }
 
 /// Decide once per prepared plan; the runtime repeats the cheap table test.
@@ -446,6 +447,17 @@ priv fn fast_insert_plan(cat: Catalog, prog: Program) -> Option<FastInsert> {
     if table.raw.to_u64() >= cat.tables.len() { return .None }
     let t = cat.schema.tables[table.raw]
     if !fast_table(cat, table, t.cols.len()) { return .None }
+    for sid in cat.tables[table.raw].secondaries {
+        let ix = cat.trees[sid.raw]
+        let n = ix.slots.len()
+        if !(ix.kind is .Secondary) || ix.partial is .Some || n < 2 || n > FD_MAX_COLS ||
+            ix.order.len() != n || !tr_order_is_prefix(ix, n.to_u32()) || !(ix.slots[n - 1] is .Rowid) { return .None }
+        if ix.unique is .Terms(k) && k.to_u64() != n - 1 { return .None }
+        for i in 0..(n - 1) {
+            let .Column(c) = ix.slots[i] else { return .None }
+            if c.raw.to_u64() >= t.cols.len() { return .None }
+        }
+    }
     for c in t.cols {
         if dflt_is_dynamic(c.dflt) { return .None }
     }
@@ -829,7 +841,7 @@ priv fn fast_append(mut s: Session, fast: FastInsert, plan: InsertProgram, value
     let usable = s.pager.pool.geometry.usable
     if usable < 35u64 { return false }
     let max_local = usable - 35u64
-    if ncols <= 8u64 && plan.targets.len() == ncols && rules.strict.len() == 0u64 &&
+    if rules.secondaries.len() == 0 && ncols <= 8u64 && plan.targets.len() == ncols && rules.strict.len() == 0u64 &&
        (slots.len() == 0u64 || slots.len() == ncols) && max_local >= 96u64 {
         match fast_append_ints(mut s, fast.table, cat.epoch, t, primary, plan, values, ncols)? {
             .Done => return true,
@@ -865,6 +877,9 @@ priv fn fast_append(mut s: Session, fast: FastInsert, plan: InsertProgram, value
     s.insert.row.id = id
     if t.rowid_alias is .Some(ci) { args[ci] = .Int(id) }
     let defaults = fast.defaults.view_of()
+    if !rules.secondaries.is_empty() {
+        return fd_indexed_rowid(mut s, cat, fast, edge, id, args, fields, values, before)?
+    }
     let owned = s.insert.row.vals.view_of()
     let has_strict = rules.strict.len() != 0
     let serials = 0u64

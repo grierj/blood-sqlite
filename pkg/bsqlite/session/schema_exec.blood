@@ -404,6 +404,8 @@ priv fn run_schema_edit(mut s: Session, edit: SchemaEdit) needs { std.sys.Fs } f
     if edit is .Delta(delta) { execute_delta(mut s, delta.clone())?; return }
     let boundary = begin_statement(mut s)?
     let floor = s.pager.work.spool_top
+    let prior_epoch = s.pager.schema_epoch
+    let prior_revision = s.pager.mutation
     let changed = try {
         drop_effects(mut s, edit)?
         if apply_schema_edit(mut s, edit)? {
@@ -418,6 +420,16 @@ priv fn run_schema_edit(mut s: Session, edit: SchemaEdit) needs { std.sys.Fs } f
                 let .Some(ti) = next.schema.table_index(ix.table) else { fail Error.Corrupt }
                 let tree = ss_index_tree(next, ii)?
                 ss_build_index(mut s.pager, next, ti, tree, mut s.work, mut s.tree)?
+                // The completed build walked the entire primary tree. Only
+                // append_catalog also guarantees the prior index slots survived.
+                if next.schema.fts.is_empty() {
+                    rekey_coverage(mut s.facts, prior_epoch, prior_revision, next.epoch, s.pager.mutation)
+                }
+                if s.facts.coverage.len() <= ii {
+                    s.facts.coverage.reserve(ii + 1 - s.facts.coverage.len())
+                    while s.facts.coverage.len() <= ii { s.facts.coverage.push(.Unknown) }
+                }
+                s.facts.coverage[ii] = .Exact(next.epoch, s.pager.mutation)
             }
             if edit is .CreateFts(ft) { fts_init_rows(mut s.pager, next, ft, mut s.tree)? }
             if !s.trusted && edit is .CreateTable {

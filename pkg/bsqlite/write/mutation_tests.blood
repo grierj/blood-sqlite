@@ -3667,3 +3667,26 @@ test "prepared VALUES subqueries rebind and spool before RETURNING" {
         if run is .Err(e) { fail e }
     }
 }
+
+test "CREATE INDEX proves only the built image across rollback, savepoints and VACUUM" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/built-coverage", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(a INT, b TEXT); INSERT INTO t VALUES(1,'x'),(2,'y');
+            CREATE INDEX ia ON t(a)")?
+        assert mt_cov_exact(db.session, 0)
+        let _ = db.exec("BEGIN; CREATE UNIQUE INDEX ib ON t(b)")?
+        assert mt_cov_exact(db.session, 1)
+        let _ = db.exec("ROLLBACK")?
+        fresh_catalog(mut db.session)?
+        assert mt_cov_exact(db.session, 0) && !mt_cov_exact(db.session, 1)
+        let _ = db.exec("BEGIN; SAVEPOINT s; CREATE INDEX ib ON t(b)")?
+        assert mt_cov_exact(db.session, 1)
+        let _ = db.exec("ROLLBACK TO s; RELEASE s; COMMIT")?
+        assert !mt_cov_exact(db.session, 1)
+        let _ = db.exec("CREATE INDEX ib ON t(b)")?
+        assert mt_cov_exact(db.session, 1)
+        let _ = db.exec("VACUUM")?
+        assert db.session.facts.coverage.is_empty()
+    }
+}

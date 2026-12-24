@@ -1286,9 +1286,8 @@ priv fn fd_p_run_both(mut t: std.Tape) -> bool needs { std.sys.Fs } fails { Erro
     defer Database.close(move a)
     let b = Database.open_writer("/b", "")?
     defer Database.close(move b)
-    // w takes fast UPDATE only (its index sends INSERT and DELETE to
-    // ordinary DML); d takes every fast plan.
-    if fd_kind(mut a, "INSERT INTO w VALUES(?1, ?2, ?3, ?4, ?5)")? != 0 || fd_kind(mut a, "DELETE FROM w WHERE id = ?1")? != 0 {
+    // w takes fast INSERT and UPDATE. Its index still excludes fast DELETE.
+    if fd_kind(mut a, "INSERT INTO w VALUES(?1, ?2, ?3, ?4, ?5)")? != 1 || fd_kind(mut a, "DELETE FROM w WHERE id = ?1")? != 0 {
         t.show<str>("phase", "w-kind")
         return false
     }
@@ -7731,5 +7730,149 @@ test "bind_owned keeps overflow INSERT bindings through reset and RETURNING" {
         if again is .Err(e) { fail e }
         assert connection_int(mut db, "SELECT sum(n) FROM log")? == 524288
         let _ = db.exec("COMMIT")?
+    }
+}
+
+test "indexed rowid INSERT preflights one through four trees and preserves rollback" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT, v INTEGER NOT NULL, r REAL) STRICT;
+            CREATE UNIQUE INDEX uk ON t(k COLLATE NOCASE)")?
+        let sql = "INSERT INTO t VALUES(?1,?2,?3,?4)"
+        for n in 1i64..=4i64 {
+            if n == 2 { let _ = db.exec("CREATE INDEX iv ON t(v DESC, id)")? }
+            if n == 3 { let _ = db.exec("CREATE INDEX ir ON t(r, k)")? }
+            if n == 4 { let _ = db.exec("CREATE UNIQUE INDEX ur ON t(v, r)")? }
+            let _ = db.exec("BEGIN")?
+            assert fd_try_one(mut db, sql, [.Int(n), OwnedVal.text("K$n"), .Int(n), .Real(2.5)])?
+            assert fd_try_one(mut db, sql, [.Null, .Null, .Int(10), .Null])?
+            assert fd_try_one(mut db, sql, [.Int(-n), .Null, .Int(10), .Null])?
+            let before = db.session.pager.mutation
+            assert !fd_try_one(mut db, sql, [.Int(99), OwnedVal.text("k$n"), .Int(11), .Null])?
+            assert !fd_try_one(mut db, sql, [.Int(99), .Null, .Null, .Null])?
+            assert !fd_try_one(mut db, sql, [.Int(99), .Null, OwnedVal.text("bad"), .Null])?
+            assert !fd_try_one(mut db, sql, [.Int(99), .Text(fd_word(5000)), .Int(11), .Null])?
+            if n == 4 { assert !fd_try_one(mut db, sql, [.Int(99), .Null, .Int(n), .Real(2.5)])? }
+            assert db.session.pager.mutation == before
+            let _ = db.exec("INSERT OR IGNORE INTO t VALUES(99,'k$n',11,NULL)")?
+            assert connection_int(mut db, "SELECT count(*) FROM t")? == 3
+            assert (try db.exec("INSERT INTO t VALUES(99,'k$n',11,NULL)")) is .Err(.Constraint)
+            let st = db.prepare(sql)?
+            let run = try {
+                st.bind(1, .Int(99))?
+                st.bind(2, .Text(fd_word(5000)))?
+                st.bind(3, .Int(11))?
+                assert fd_step(mut st, mut db)? == .Done
+            }
+            checked_finish(move st, mut db)?
+            if run is .Err(e) { fail e }
+            assert connection_int(mut db, "SELECT length(k) FROM t WHERE id=99")? == 5000
+            assert fd_ok(mut db)?
+            let _ = db.exec("ROLLBACK")?
+            assert connection_int(mut db, "SELECT count(*) FROM t")? == 0
+        }
+    }
+}
+
+test "fresh composite and unique indexes admit checked point updates" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, grp INT, val INT, u INT);
+            INSERT INTO t VALUES(1,2,30,7),(2,2,30,8),(3,2,31,9);
+            CREATE INDEX ig ON t(grp,val); CREATE UNIQUE INDEX iu ON t(u); BEGIN")?
+        assert mt_cov_exact(db.session, 0) && mt_cov_exact(db.session, 1)
+        let inc = "UPDATE t SET val=val+1 WHERE id=?1"
+        let update = "UPDATE t SET u=?2 WHERE id=?1"
+        assert fd_try_one(mut db, inc, [.Int(1)])?
+        assert fd_try_one(mut db, update, [.Int(2), .Int(10)])?
+        assert !fd_try_one(mut db, update, [.Int(2), .Int(7)])?
+        assert connection_int(mut db, "SELECT count(*) FROM t WHERE grp=2 AND val=31")? == 2
+        assert fd_ok(mut db)?
+        let _ = db.exec("COMMIT")?
+        assert mt_cov_exact(db.session, 0) && mt_cov_exact(db.session, 1)
+    }
+}
+
+test "indexed inserts and composite updates across splits preserve every physical key" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/indexed-moves", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, name TEXT);
+            CREATE INDEX ab ON t(a,b); CREATE INDEX names ON t(name); BEGIN IMMEDIATE")?
+        let ins = db.prepare("INSERT INTO t VALUES(?1,?2,?3,?4)")?
+        let seeded = try {
+            for id in 1i64..=1200i64 {
+                fd_bind_all(mut ins, [.Int(id), .Int(id % 7), .Int(id % 21), OwnedVal.text("n${id % 37}")])?
+                assert fd_try(mut ins, mut db)?
+            }
+        }
+        checked_finish(move ins, mut db)?
+        if seeded is .Err(e) { fail e }
+        let _ = db.exec("COMMIT; BEGIN IMMEDIATE; SAVEPOINT before_moves")?
+        let upd = db.prepare("UPDATE t SET b=?2 WHERE id=?1")?
+        let moved = try {
+            for base in [10i64, 11i64] {
+                for id in 1i64..=1200i64 {
+                    fd_bind2(mut upd, .Int(id), .Int(base - (id % 21)))?
+                    assert fd_try(mut upd, mut db)?
+                }
+                assert fd_ok(mut db)?
+            }
+        }
+        checked_finish(move upd, mut db)?
+        if moved is .Err(e) { fail e }
+        assert connection_int(mut db, "SELECT count(*) FROM t WHERE b != 11-(id%21)")? == 0
+        let _ = db.exec("ROLLBACK TO before_moves; RELEASE before_moves; COMMIT")?
+        assert connection_int(mut db, "SELECT count(*) FROM t WHERE b != id%21")? == 0
+        assert fd_ok(mut db)?
+    }
+}
+
+test "unproved unique index misses defer to ordinary DML unless caller vouched for the snapshot" {
+    provide { std.sys.MemFs } {
+        let ins = "INSERT INTO t VALUES(?1,?2)"
+        let upd = "UPDATE t SET k=?2 WHERE id=?1"
+        {
+            let db = Database.open_writer("/unproved", "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT UNIQUE); INSERT INTO t VALUES(1,'one')")?
+        }
+        {
+            let db = Database.open_writer("/unproved", "")?
+            defer Database.close(move db)
+            let _ = db.exec("BEGIN IMMEDIATE")?
+            assert !mt_cov_exact(db.session, 0) && !db.session.facts.trusted
+            assert !fd_try_one(mut db, ins, [.Int(2), OwnedVal.text("two")])?
+            assert !fd_try_one(mut db, upd, [.Int(1), OwnedVal.text("new")])?
+            let _ = db.exec("ROLLBACK")?
+        }
+        let db = Database.open_rw_trusted("/unproved")?
+        defer Database.close(move db)
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        assert db.session.facts.trusted
+        assert fd_try_one(mut db, ins, [.Int(2), OwnedVal.text("two")])?
+        assert fd_try_one(mut db, upd, [.Int(1), OwnedVal.text("new")])?
+        assert !fd_try_one(mut db, ins, [.Int(3), OwnedVal.text("new")])?
+        let _ = db.exec("COMMIT")?
+        assert fd_ok(mut db)?
+    }
+}
+
+test "indexed rowid INSERT rejects an orphan full key before editing either tree" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("fd-orphan")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let _ = mt_run(dir, "CREATE TABLE t(id INTEGER PRIMARY KEY, k INT); CREATE INDEX ik ON t(k); INSERT INTO t VALUES(1,10)")?
+        mt_break(dir, 10, 1, .Some((20, 2)))?
+        let db = Database.open_writer("$dir/db", dir)?
+        defer Database.close(move db)
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let revision = db.session.pager.mutation
+        assert (try fd_try_one(mut db, "INSERT INTO t VALUES(?1,?2)", [.Int(2), .Int(20)])) is .Err(.Corrupt)
+        assert db.session.pager.mutation == revision
+        let _ = db.exec("ROLLBACK")?
     }
 }

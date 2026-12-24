@@ -1,0 +1,25 @@
+namespace bsqlite
+
+test "integer join probes group repeated and duplicate matches with SQLite collations" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE items(grp INTEGER, v INTEGER);
+            CREATE TABLE lookup(k INTEGER, label TEXT, code INTEGER);
+            INSERT INTO lookup VALUES(1,'a',1),(1,'A',1),(2,'a ',2),(3,NULL,NULL),(4,'A',3);
+            INSERT INTO items VALUES(1,3),(2,4),(3,5),(4,1),(1,2),(2,NULL),(3,6),(4,2.5),(8,100),(NULL,1)")?
+        for key in ["l.label", "l.label COLLATE NOCASE", "l.label COLLATE RTRIM", "l.code"] {
+            for aggs in ["count(*), sum(i.v)", "count(i.v), avg(i.v), total(i.v)", "min(i.v), max(i.v), i.grp", "sum(DISTINCT i.v)"] {
+                let sql = "SELECT $key, $aggs FROM items i JOIN lookup l ON i.grp=l.k GROUP BY $key ORDER BY 1"
+                db.session.pager.fast_paths = false
+                let want = mc_rows(mut db, sql)?
+                db.session.pager.fast_paths = true
+                assert mc_rows(mut db, sql)? == want
+            }
+        }
+        let sql = "SELECT l.label, count(*), sum(i.v) FROM items i JOIN lookup l ON i.grp=l.k GROUP BY l.label ORDER BY 1"
+        assert mc_rows(mut db, sql)? == "NULL\t2\t11\nA\t4\t8.5\na\t2\t5\na \t2\t4\n"
+        let _ = db.exec("DELETE FROM items")?
+        assert mc_rows(mut db, sql)? == ""
+    }
+}

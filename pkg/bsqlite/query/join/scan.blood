@@ -578,6 +578,61 @@ priv fn emit_outer_loaded(mut p: Pager, mut q: Query, t: TableRef, schema: Schem
     }
 }
 
+/// A materialized integer probe has stable row positions, even for duplicate
+/// keys. Each position fixes the inner GROUP BY value for this scan. Cache
+/// only the resulting group id, never a borrowed value or a hash of SQL input.
+@derive(Copy)
+priv struct JoinGroupArgs {
+    priv cols: [u32; 8] = [ROWID_COL; 8],
+    priv count: u64 = 0,
+}
+
+priv fn join_group_args(q: Query, t: TableRef, steps: [StepPlan], tuple: Tuple) -> JoinGroupArgs {
+    let off = JoinGroupArgs {}
+    if !tuple.fast || steps.len != 2 || !q.has_agg || q.group_by.len() != 1 ||
+       q.filter is .Some || q.defer_key_err || tuple.tvf_guard_end != 0 ||
+       q.agg_args.is_empty() || q.agg_args.len() > 8 { return off }
+    let sp = steps[1]
+    let .ProbeInt(lookup, .None) = sp.step else { return off }
+    if lookup.keys.len() > 256 || q.sources[sp.source].join is .Left ||
+       !sp.on_filters.is_empty() || !sp.post_filters.is_empty() { return off }
+    let .Col(gc) = q.exprs[gs_target(q, q.group_by[0]).raw].kind else { return off }
+    if gc.to_u64() < sp.start || gc.to_u64() >= sp.start + sp.width ||
+       gc.to_u64() >= t.cols.len || t.cols[gc].is_json_tvf_val { return off }
+    let args = JoinGroupArgs { count: q.agg_args.len() }
+    for i in 0..args.count {
+        let spec = q.agg_args[i]
+        if spec.distinct || spec.filter is .Some || spec.separator is .Some ||
+           !(spec.func is .Count | .Sum | .Avg | .Total) { return off }
+        if spec.arg is .Some(e) {
+            let .Col(ci) = q.exprs[gs_target(q, e).raw].kind else { return off }
+            if ci.to_u64() < steps[0].start || ci.to_u64() >= steps[0].start + steps[0].width ||
+               ci.to_u64() >= t.cols.len || is_rowid_col(t, ci) || t.cols[ci].is_json_tvf_val { return off }
+            args.cols[i] = ci
+        } else if !(spec.func is .Count) { return off }
+    }
+    args
+}
+
+/// The first visit runs normal grouping, including collation, sample choice
+/// and retained-byte charging. Later visits cannot replace the sample.
+@inline
+priv fn join_group_hit(q: Query, tuple: Tuple, args: JoinGroupArgs, gi: u64, mut acc: Acc) {
+    acc.seen += 1
+    let base = gi * args.count
+    for i in 0..args.count {
+        let ci = args.cols[i]
+        let slot = base + i
+        if ci == ROWID_COL { acc.buckets.aggs[slot].count += 1; continue }
+        let v = tuple.values[ci]
+        if v is .Null { continue }
+        acc.buckets.aggs[slot].count += 1
+        if q.agg_args[i].func is .Count { continue }
+        if v is .Int(x) && exact_term(mut acc.buckets.aggs[slot], x) { continue }
+        add_number(mut acc.buckets.aggs[slot], v, Buf { row: tuple.bytes.view_of(), lits: q.lits.view_of(), agg: b"" })
+    }
+}
+
 priv fn scan_rowid_outer(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, table: Table, sscan: SourceScan, range: RowRange, emit_lo: i64, init_last: Option<i64>, start: u64, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], mut walk: TableCursor, mut b: ScanBuffers, mut cell_tmp: std.bytes.Bytes, mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
     walk.pending.clear()
     walk.pending.push(PgNode { pgno: table.root, depth: 0 })
@@ -592,12 +647,19 @@ priv fn scan_rowid_outer(mut p: Pager, mut q: Query, t: TableRef, schema: Schema
     let bounded: bool = range.lo != std.i64.MIN || range.hi != std.i64.MAX || emit_lo != std.i64.MIN
     let sp0: StepPlan = steps[0]
     let direct_next: bool = steps.len > 1 && sp0.on_filters.len() == 0 && sp0.post_filters.len() == 0
+    let grouped = if direct_next { join_group_args(q, t, steps, tuple) } else { JoinGroupArgs {} }
+    let groups = [0u64; 256]
     while !acc.stopped {
         let .Some(h) = walk.next(mut p, mut b.page)? else { break }
         let page: [u8] = b.page.view_range(0, u)
         for i in 0..h.count {
             if acc.stopped { break }
-            let cell: TableCell = walk.cell(page, h, i)?
+            let cell = if grouped.count != 0 && table_leaf_cell_fast(page, h, i) is .Some(local) {
+                // Preserve TableCursor.cell's cross-page order proof.
+                if walk.last is .Some(prev) { if local.rowid <= prev { fail Error.Corrupt } }
+                walk.last = .Some(local.rowid)
+                local
+            } else { walk.cell(page, h, i)? }
             if bounded {
                 if cell.rowid < range.lo || cell.rowid < emit_lo { continue }
                 if cell.rowid > range.hi { return }
@@ -612,7 +674,32 @@ priv fn scan_rowid_outer(mut p: Pager, mut q: Query, t: TableRef, schema: Schema
             } else {
                 load_cell_into_tuple(mut p, table, sscan, cell, start, mut b, mut tuple, mut cell_tmp)?
             }
-            if direct_next {
+            // Empty outer byte storage makes the inner lending budget
+            // identical on every visit. Other rows take the general path.
+            if grouped.count != 0 && tuple.bytes.len() == 0 && steps[1].step is .ProbeInt(lookup, .None) {
+                if lookup.head.is_empty() { continue }
+                let .Some(target) = probe_int_val(lookup.key, tuple) else { continue }
+                let cursor = lookup.head[lookup.hash_key.hash13_le(target.to_u64(), 8u64) & lookup.mask]
+                while cursor != EMPTY_SLOT {
+                    let pos = cursor.to_u64()
+                    cursor = lookup.next[pos]
+                    if lookup.keys[pos] != target { join_step(mut tuple)?; continue }
+                    if groups[pos] != 0 {
+                        join_step(mut tuple)?
+                        join_group_hit(q, tuple, grouped, groups[pos] - 1, mut acc)
+                    } else {
+                        let at = if lookup.rows.is_empty() { pos } else { lookup.rows[pos].to_u64() }
+                        let prior = acc.buckets.groups.len()
+                        let rel = env.tables[ids[steps[1].source]]
+                        let _ = join_try_row(mut p, mut q, t, schema, env, ids, scans, steps, 1, rel, at, 0, .None,
+                                             mut tuple, mut probes, mut acc, mut out)?
+                        // Synthetic rows always use group_index_exact and
+                        // leave the canonical key in buckets.key.
+                        let gi = if acc.buckets.groups.len() > prior { prior } else { group_for_key_grouped(q, mut acc.buckets)? }
+                        groups[pos] = gi + 1
+                    }
+                }
+            } else if direct_next {
                 join_next(mut p, mut q, t, schema, env, ids, scans, steps, 1, mut tuple, mut probes, mut acc, mut out)?
             } else {
                 emit_outer_loaded(mut p, mut q, t, schema, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)?

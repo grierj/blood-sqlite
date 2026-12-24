@@ -9,8 +9,6 @@ priv fn fd_finish_rowid_insert(mut s: Session, table: TableId, epoch: Epoch, bef
     fast_counted_opt(mut s, table, epoch, before, id, tracked)
 }
 
-/// Editing-epoch leaf-cached descent for a 1-term leading INTEGER key on an
-/// index or WITHOUT ROWID B-tree. Returns `.None` (restoring `seek_mark`) when
 /// Swap the primary and secondary rowid root-branch separator cache slots in `tmp`.
 @inline
 priv fn fd_rt_swap(mut tmp: TreeWork) {
@@ -42,9 +40,73 @@ priv fn fd_fk_lookup_rowid(mut p: Pager, ptree: TreeSpec, pid: i64, primary_root
     tr_rowid_lookup(mut p, ptree, pid, mut tmp, mut fhit)?
 }
 
-/// any page needs the general `tr_find_record` path (overflow, non-INT, etc.).
+/// Common non-unique composite index layout (integer, integer, rowid).
+/// Accept only exact short headers and complete local cells. Any other
+/// representation resumes through the general SQLite record comparator.
+@derive(Copy)
+priv struct FdIntKey { a: i64, b: i64, id: i64 }
+
+@inline
+priv fn fd_int_key(rec: [u8]) -> Option<FdIntKey> {
+    if rec.len < 4 || rec[0] != 4 || !kp_is_int(rec[1].to_u64()) ||
+       !kp_is_int(rec[2].to_u64()) || !kp_is_int(rec[3].to_u64()) { return .None }
+    let a = serial_width_1b(rec[1])
+    let b = serial_width_1b(rec[2])
+    let c = serial_width_1b(rec[3])
+    if 4 + a + b + c != rec.len { return .None }
+    .Some(FdIntKey { a: page_int_inline(rec, 4, rec[1], a), b: page_int_inline(rec, 4 + a, rec[2], b),
+                     id: page_int_inline(rec, 4 + a + b, rec[3], c) })
+}
+
+// Offsets and cell counts are bounded by one SQLite page.
+@inline @overflow(wrap)
+priv fn fd_int_slot(bytes: [u8], id: PageId, lock_pg: u32, node: Node, key: FdIntKey,
+                    mut lo: u32, mut eq: u32) -> bool {
+    let hi = node.count
+    let branch = node.kind is .IndexBranch
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let pos = node.first.to_u64() + 2 * mid.to_u64()
+        let off = std.bytes.load_u16_be(bytes, pos).to_u64()
+        if off < node.content.to_u64() || off + 5 > bytes.len { return false }
+        if branch {
+            let child = std.bytes.load_u32_be(bytes, off)
+            if child <= 1 || child == id.raw || child == lock_pg || child.to_u64() > MAX_DB_PAGES { return false }
+            off += 4
+            if off + 5 > bytes.len { return false }
+        }
+        let total = bytes[off].to_u64()
+        if total < 4 || total > 28 || off + 1 + total > bytes.len || bytes[off + 1] != 4 { return false }
+        let a = bytes[off + 2]
+        let b = bytes[off + 3]
+        let c = bytes[off + 4]
+        if !kp_is_int(a.to_u64()) || !kp_is_int(b.to_u64()) || !kp_is_int(c.to_u64()) { return false }
+        let wa = serial_width_1b(a)
+        let wb = serial_width_1b(b)
+        let wc = serial_width_1b(c)
+        if 4 + wa + wb + wc != total { return false }
+        let x = page_int_inline(bytes, off + 5, a, wa)
+        let less = x < key.a
+        if x == key.a {
+            let y = page_int_inline(bytes, off + 5 + wa, b, wb)
+            less = y < key.b
+            if y == key.b {
+                let z = page_int_inline(bytes, off + 5 + wa + wb, c, wc)
+                less = z < key.id
+                if z == key.id { eq = mid }
+            }
+        }
+        if less { lo = mid + 1 } else { hi = mid }
+    }
+    true
+}
+
+@derive(Copy)
+priv enum FdTail { None, Rowid(i64), Composite(FdIntKey) }
+
+/// Cached descent for short index keys. Restore seek accounting on fallback.
 @inline(always)
-priv fn fd_find_index_leaf1(mut p: Pager, spec: TreeSpec, is_text: bool, key: i64, rk: [u8], flags: u8, mut tmp: TreeWork) -> Option<(bool, Node, Ticket)> needs { std.sys.Fs } fails { Error } {
+priv fn fd_find_index_leaf(mut p: Pager, spec: TreeSpec, is_text: bool, key: i64, rk: [u8], flags: u8, tail: FdTail, mut tmp: TreeWork) -> Option<(bool, Node, Ticket)> needs { std.sys.Fs } fails { Error } {
     let g = p.pool.geometry
     if !p.fast_paths || p.phase is .Poisoned || spec.kind is .Rowids || !valid_geometry(g) { return .None }
     let u = g.usable
@@ -143,7 +205,17 @@ priv fn fd_find_index_leaf1(mut p: Pager, spec: TreeSpec, is_text: bool, key: i6
                 hi = nd.count
                 let bytes = page[0..u]
                 let sk: SlotKind = if nd.kind is .IndexBranch { .Branch } else { .Leaf }
-                done = if is_text {
+                done = if tail is .Composite(k) {
+                    fd_int_slot(bytes, id, lock_pg, nd, k, mut lo, mut eq_slot)
+                } else if tail is .Rowid(rid) {
+                    if is_text {
+                        kp_slot_text_int2(bytes, id.raw, lock_pg, nd.first.to_u64(), nd.content.to_u64(),
+                                          nd.count, sk, max_local, rk, rid, flags, mut lo, mut hi, mut eq_slot)
+                    } else {
+                        kp_slot_int_int2(bytes, id.raw, lock_pg, nd.first.to_u64(), nd.content.to_u64(),
+                                         nd.count, sk, max_local, key, rid, flags, mut lo, mut hi, mut eq_slot)
+                    }
+                } else if is_text {
                     kp_slot_text1(bytes, id.raw, lock_pg, nd.first.to_u64(), nd.content.to_u64(),
                                   nd.count, sk, max_local, rk, flags, mut lo, mut hi, mut eq_slot)
                 } else {
@@ -161,7 +233,7 @@ priv fn fd_find_index_leaf1(mut p: Pager, spec: TreeSpec, is_text: bool, key: i6
             return .None
         }
         let hit = eq_slot == lo
-        if tmp.path.len() == 0 && (n.kind is .IndexBranch) && n.count <= RT_MAX_KEYS && tr_cache_writes(p) &&
+        if tail is .None && tmp.path.len() == 0 && (n.kind is .IndexBranch) && n.count <= RT_MAX_KEYS && tr_cache_writes(p) &&
            (tmp.ir_gen != tmp.lc_gen || tmp.ir_root != id.raw || tmp.ir_kind != want_kind || tmp.ir_flags != flags) {
             if is_text {
                 tr_ir_fill_text1(p, id, sl, g, n, max_local, lock_pg, flags, tmp.lc_gen, mut tmp)
@@ -179,14 +251,14 @@ priv fn fd_find_index_leaf1(mut p: Pager, spec: TreeSpec, is_text: bool, key: i6
 }
 
 priv fn fd_find_index_int1(mut p: Pager, spec: TreeSpec, key: i64, flags: u8, mut tmp: TreeWork) -> Option<(bool, Node, Ticket)> needs { std.sys.Fs } fails { Error } {
-    fd_find_index_leaf1(mut p, spec, false, key, b"", flags, mut tmp)?
+    fd_find_index_leaf(mut p, spec, false, key, b"", flags, .None, mut tmp)?
 }
 
 /// Editing-epoch leaf-cached descent for a 1-term leading BINARY TEXT key on an
 /// index or WITHOUT ROWID B-tree. Returns `.None` (restoring `seek_mark`) when
 /// any page needs the general `tr_find_record` path.
 priv fn fd_find_index_text1(mut p: Pager, spec: TreeSpec, rk: [u8], flags: u8, mut tmp: TreeWork) -> Option<(bool, Node, Ticket)> needs { std.sys.Fs } fails { Error } {
-    fd_find_index_leaf1(mut p, spec, true, 0i64, rk, flags, mut tmp)?
+    fd_find_index_leaf(mut p, spec, true, 0i64, rk, flags, .None, mut tmp)?
 }
 /// Dispatch a 1-term or general index-record probe through the leaf cache when
 /// the leading term is a 1-byte-serial BINARY TEXT or INT field of `rec`.
@@ -224,7 +296,168 @@ priv fn fd_find_record_fast_inner(mut p: Pager, spec: TreeSpec, rec: [u8], terms
             }
         }
     }
+    if p.fast_paths && terms == 3 && fd_int_order(spec) && fd_int_key(rec) is .Some(k) {
+        if fd_find_index_leaf(mut p, spec, false, k.a, b"", 0, .Composite(k), mut tmp)? is .Some(found) {
+            return found
+        }
+    }
+    if p.fast_paths && terms == 2 && tr_order_is_prefix(spec, 2) && spec.order[1].direction is .Asc &&
+       rec.len >= 3 && rec[0] == 3 && rec[1] < 128 && kp_is_int(rec[2].to_u64()) {
+        let w = serial_width_1b(rec[1])
+        let rw = serial_width_1b(rec[2])
+        if rec.len == 3 + w + rw {
+            let rid = page_int_inline(rec, 3 + w, rec[2], rw)
+            let flags = if spec.order[0].direction is .Desc { 2u8 } else { 0u8 }
+            let text = kp_is_text(rec[1].to_u64()) && spec.order[0].coll is .Binary
+            if text || kp_is_int(rec[1].to_u64()) {
+                let k = if text { 0i64 } else { page_int_inline(rec, 3, rec[1], w) }
+                if fd_find_index_leaf(mut p, spec, text, k, rec[3..3 + w], flags, .Rowid(rid), mut tmp)? is .Some(found) {
+                    return found
+                }
+            }
+        }
+    }
     tr_find_record(mut p, spec, rec, terms, mut tmp)?
+}
+
+@inline
+priv fn fd_int_order(spec: TreeSpec) -> bool {
+    spec.order.len() == 3 && tr_order_is_prefix(spec, 3) && spec.order[0].direction is .Asc &&
+        spec.order[1].direction is .Asc && spec.order[2].direction is .Asc
+}
+
+/// Probe every key before the first edit. A non-NULL unique prefix miss
+/// already proves the full record absent and gives its exact insertion slot.
+/// .None requests ordinary DML, .Some reports whether all edits stayed local.
+priv fn fd_add_secondaries(mut s: Session, cat: Catalog, secondaries: [TreeId], primary_leaf: PageId,
+                           ncols: u64, args: [FastArg; 32], codes: [u64; 32], id: i64, rowid_code: u64,
+                           defaults: [OwnedVal], values: [OwnedVal], fields: [ValueField],
+                           max_local: u64) -> Option<bool> needs { std.sys.Fs } fails { Error } {
+    let n = secondaries.len()
+    let landed: [Option<(Step, Node, Ticket)>; 4] = [.None; 4]
+    let owned = s.insert.row.vals.view_of()
+    let last = n - 1
+    let last_probe = 0u64
+    // Retain the first short key when probing a pair of indexes.
+    let first_key = [0u8; 64]
+    let saved_len = 0u64
+    let probed = 0u64
+    // Check unique conflicts first, in the same order as ordinary DML.
+    for unique_pass in [true, false] {
+        for i in 0..n {
+            let ix = cat.trees[secondaries[i].raw]
+            let terms = ix.order.len().to_u32()
+            if rowid_code != 0 && ix.unique is .Terms(k) {
+                let non_null = for j in 0..k.to_u64() {
+                    let .Column(c) = ix.slots[j] else { return .None }
+                    if codes[c.raw] == 0 { break false }
+                } else { true }
+                if non_null {
+                    if !s.facts.trusted && !mu_coverage_exact(cat, s.pager, s.facts, ix) { return .None }
+                    terms = k
+                }
+            }
+            let unique = terms.to_u64() < ix.order.len()
+            if unique != unique_pass { continue }
+            if !fd_encode_slots(ix.slots.view_of(), ncols, args, codes, id, rowid_code,
+                                defaults, values, fields, owned, max_local, mut s.work.key_buf.bytes) { return .None }
+            let (hit, node, ticket) = fd_find_record_fast_inner(mut s.pager, ix, s.work.key_buf.bytes.view_of(), terms, true, mut s.tree)?
+            if hit && unique { return .None }
+            if hit || !(node.kind is .IndexLeaf) || s.tree.path.is_empty() { fail Error.Corrupt }
+            let top = s.tree.path[s.tree.path.len() - 1]
+            if top.page == primary_leaf { fail Error.Corrupt }
+            for prior in landed {
+                if prior is .Some((other, _, _)) && other.page == top.page { fail Error.Corrupt }
+            }
+            landed[i] = .Some((top, node, ticket))
+            last_probe = i
+            if n == 2 && probed == 0 && s.work.key_buf.bytes.len() <= 64 {
+                let key = s.work.key_buf.bytes.view_of()
+                saved_len = key.len
+                for j in 0..saved_len { first_key[j] = key[j] }
+            }
+            probed += 1
+        }
+    }
+    // Reuse the final descent and encoded key, then reuse the other leaf
+    // positions only while no split or materialization has moved any pages.
+    let .Some((top, node, ticket)) = landed[last_probe] else { fail Error.Corrupt }
+    let was_virtual = fast_is_virtual(s.pager)
+    s.insert.mark = .None
+    let before = s.pager.mutation
+    let next: Option<Ticket> = .None
+    let local = fd_insert_index_landed_next(mut s.pager, cat.trees[secondaries[last_probe].raw], node, ticket,
+                                            s.work.key_buf.bytes.view_of(), mut s.tree, mut next)?
+    let all_local = !was_virtual && local
+    if all_local { fast_lc_sync_leaf(mut s, top.page, next, before, false) }
+    for j in 0..last {
+        let i = if j == last_probe { last } else { j }
+        let ix = cat.trees[secondaries[i].raw]
+        let key = if saved_len != 0 { first_key[0..saved_len] } else {
+            if !fd_encode_slots(ix.slots.view_of(), ncols, args, codes, id, rowid_code,
+                                defaults, values, fields, s.insert.row.vals.view_of(), max_local, mut s.work.key_buf.bytes) {
+                fail Error.Corrupt
+            }
+            s.work.key_buf.bytes.view_of()
+        }
+        if all_local {
+            let .Some((st, sn, saved)) = landed[i] else { fail Error.Corrupt }
+            let live = if tr_ticket_live(s.pager, saved, st.page) { saved } else { fetch(mut s.pager, st.page, .Current, .Seek)? }
+            let revision = s.pager.mutation
+            if tr_local_index_add_next(mut s.pager, ix, st.page, live, sn, st.child, key, mut s.tree, mut next)? {
+                fast_lc_sync_leaf(mut s, st.page, next, revision, false)
+                continue
+            }
+        }
+        all_local = false
+        let (hit, landed_node, landed_ticket) = tr_find_record(mut s.pager, ix, key, ix.order.len().to_u32(), mut s.tree)?
+        if hit { fail Error.Corrupt }
+        let _ = fd_insert_index_landed(mut s.pager, ix, landed_node, landed_ticket, key, mut s.tree)?
+    }
+    .Some(all_local)
+}
+
+/// The caller owns the no-statement-mark poison guard. After the secondary
+/// edits a primary miss must still be a miss, or the trees were inconsistent.
+priv fn fd_indexed_rowid(mut s: Session, cat: Catalog, fast: FastInsert, edge: RightEdge, id: i64,
+                         args: [FastArg; 32], fields: [ValueField], values: [OwnedVal], before: Epoch) -> bool needs { std.sys.Fs } fails { Error } {
+    let rules = cat.tables[fast.table.raw]
+    let primary = cat.trees[rules.primary.raw]
+    let defaults = fast.defaults.view_of()
+    let ncols = defaults.len()
+    let codes = [0u64; 32]
+    let rid = serial_int(id)
+    if !fd_col_codes(ncols, args, defaults, values, fields, s.insert.row.vals.view_of(), rules, mut codes) { return false }
+    if !fd_encode_slots(primary.slots.view_of(), ncols, args, codes, id, rid, defaults, values, fields,
+                        s.insert.row.vals.view_of(), s.pager.pool.geometry.usable - 35, mut s.insert.record.bytes) { return false }
+    let inside = edge.last is .Some(last) && id <= last
+    let leaf = edge.page
+    if inside {
+        let (hit, _, _) = tr_rowid_hit_cached(mut s.pager, primary, id, mut s.tree)?
+        if hit is .Some { return false }
+        leaf = s.tree.path[s.tree.path.len() - 1].page
+    }
+    defer s.work.key_buf.bytes.clear()
+    let .Some(local) = fd_add_secondaries(mut s, cat, rules.secondaries.view_of(), leaf, ncols, args, codes, id, rid,
+                                         defaults, values, fields, tr_index_max_local(s.pager.pool.geometry))? else { return false }
+    if inside {
+        let buf = std.mem.replace(mut s.insert.record.bytes, std.bytes.Bytes.new())
+        defer { s.insert.record.bytes = move buf }
+        if !(fast_place_inside(mut s, fast.table, cat.epoch, primary, edge, id, buf.view_of(), false)? is .Placed) { fail Error.Corrupt }
+    } else {
+        let current = if local && edge.initial == edge.count {
+            let ticket: Option<Ticket> = if edge.ticket is .Some(t) && tr_ticket_live(s.pager, t, leaf) { edge.ticket } else { .None }
+            RightEdge { page: leaf, initial: edge.count, count: edge.count, last: edge.last, revision: s.pager.mutation, ticket }
+        } else {
+            tr_right_lazy(mut s.pager, primary, mut s.insert.image, mut s.tree)?
+        }
+        let revision = s.pager.mutation
+        if fd_append_rowid(mut s, fast.table, cat.epoch, primary, current, id)? is .Some(next) {
+            fast_lc_sync_leaf(mut s, next.page, next.ticket, revision, false)
+        }
+    }
+    fd_finish_rowid_insert(mut s, fast.table, cat.epoch, before, ncols, id, args, defaults, values, fields)
+    true
 }
 
 /// Fast single-row INSERT into a WITHOUT ROWID table (0..=4 simple secondaries).
@@ -317,54 +550,8 @@ priv fn fast_wr_insert(mut s: Session, fast: FastWrInsert, plan: InsertProgram, 
                 }
             }
         }
-        let sleaves = [PageId { raw: 0 }; 4]
-        let sslots = [0u32; 4]
-        let snodes = [node; 4]
-        let stickets = [ticket; 4]
-        // Preflight every secondary probe before mutating any page so a
-        // ResourceLimit (>64 MiB existing entry) or duplicate-index Corrupt
-        // leaves the pager unpoisoned, matching ordinary DML's statement mark.
-        for i in 0..n_sec {
-            let ix = cat.trees[fast.secondaries[i].raw]
-            if !fd_encode_slots(ix.slots.view_of(), ncols, args, codes, 0, 0, defaults, values, fields, owned, max_local, mut s.work.key_buf.bytes) {
-                return false
-            }
-            let (sec_hit, snode, sticket) = tr_find_record(mut s.pager, ix, s.work.key_buf.bytes.view_of(), ix.order.len().to_u32(), mut s.tree)?
-            if sec_hit || !(snode.kind is .IndexLeaf) || s.tree.path.len() == 0 { fail Error.Corrupt }
-            let stop = s.tree.path[s.tree.path.len() - 1]
-            if stop.page == ptop.page { fail Error.Corrupt }
-            for j in 0..i {
-                if sleaves[j] == stop.page { fail Error.Corrupt }
-            }
-            sleaves[i] = stop.page
-            sslots[i] = stop.child
-            snodes[i] = snode
-            stickets[i] = sticket
-        }
-        let was_virtual = s.pager.edits.live is .Some(lv) && lv.extent is .Virtual
-        s.insert.mark = .None
-        // The last secondary's encoded payload and landing path are still live.
-        let last = n_sec - 1
-        let last_ix = cat.trees[fast.secondaries[last].raw]
-        let last_local = fd_insert_index_landed(mut s.pager, last_ix, snodes[last], stickets[last], s.work.key_buf.bytes.view_of(), mut s.tree)?
-        let all_local = !was_virtual && last_local
-        for i in 0..last {
-            let ix = cat.trees[fast.secondaries[i].raw]
-            if !fd_encode_slots(ix.slots.view_of(), ncols, args, codes, 0, 0, defaults, values, fields, owned, max_local, mut s.work.key_buf.bytes) {
-                fail Error.Corrupt
-            }
-            let sec_bytes = s.work.key_buf.bytes.view_of()
-            let done = if all_local {
-                let lt = if tr_ticket_live(s.pager, stickets[i], sleaves[i]) { stickets[i] } else { fetch(mut s.pager, sleaves[i], .Current, .Seek)? }
-                tr_local_index_add(mut s.pager, ix, sleaves[i], lt, snodes[i], sslots[i], sec_bytes, mut s.tree)?
-            } else { false }
-            if !done {
-                all_local = false
-                let (sec_hit, snode, sticket) = tr_find_record(mut s.pager, ix, sec_bytes, ix.order.len().to_u32(), mut s.tree)?
-                if sec_hit { fail Error.Corrupt }
-                let _ = fd_insert_index_landed(mut s.pager, ix, snode, sticket, sec_bytes, mut s.tree)?
-            }
-        }
+        let .Some(all_local) = fd_add_secondaries(mut s, cat, fast.secondaries.view_of(), ptop.page, ncols,
+                                                 args, codes, 0, 0, defaults, values, fields, max_local)? else { return false }
         let pri_bytes = s.insert.record.bytes.view_of()
         let pri_done = if all_local {
             let pt = if tr_ticket_live(s.pager, ticket, ptop.page) { ticket } else { fetch(mut s.pager, ptop.page, .Current, .Seek)? }
