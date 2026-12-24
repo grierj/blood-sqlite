@@ -805,7 +805,11 @@ priv fn match_keys_order_limit(q: Query, t: TableRef, keys: [IndexKey], access: 
     for i in 0..q.order.len() {
         let ok_ord = q.order[i]
         if ok_ord.is_ord || !(ok_ord.nulls is .Native) { return .None }
-        let .Col(oc) = q.exprs[ok_ord.expr.raw].kind else { return .None }
+        let oc = match q.exprs[ok_ord.expr.raw].kind {
+            .Col(column) => column,
+            .Rowid => t.rowid_alias ?? ROWID_COL,
+            _ => return .None,
+        }
         let slot = ord_start + i
         let desc = if slot < keys.len {
             let key = keys[slot]

@@ -2041,15 +2041,18 @@ test "standalone SQLite streams explicit and implicit rowid tiebreakers in index
     provide { std.sys.MemFs } {
         let db = Database.open_writer("/ties", "")?
         defer Database.close(move db)
-        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, category INT, price INT);
-            INSERT INTO t VALUES(8,1,3),(4,1,2),(2,1,2),(5,1,3),(1,2,2);
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, category INT, price INT, priority INT);
+            INSERT INTO t VALUES(8,1,3,0),(4,1,2,0),(2,1,2,1),(5,1,3,1),(1,2,2,0);
+            CREATE INDEX intervening ON t(category, price, priority);
             CREATE INDEX implicit_id ON t(category, price);
             CREATE INDEX explicit_id ON t(category, price, id);
             CREATE INDEX mixed_id ON t(category, price, id DESC)")?
         for (ix, order, first, second) in [
             ("implicit_id", "price, id", 2i64, 4i64),
             ("implicit_id", "price DESC, id DESC", 8, 5),
+            ("implicit_id", "price, rowid", 2, 4),
             ("explicit_id", "price, id", 2, 4),
+            ("explicit_id", "price DESC, _rowid_ DESC", 8, 5),
             ("explicit_id", "price DESC, id DESC", 8, 5),
             ("mixed_id", "price, id DESC", 4, 2)
         ] {
@@ -2065,6 +2068,8 @@ test "standalone SQLite streams explicit and implicit rowid tiebreakers in index
             checked_finish(move st, mut db)?
             if run is .Err(e) { fail e }
         }
+        let by_id = st_collect_int_rows(mut db, "SELECT id FROM t INDEXED BY intervening WHERE category=1 ORDER BY price, id LIMIT ?", [.Int(1)])?
+        assert by_id.len() == 1 && by_id[0][0] == 2
         let rows = st_collect_int_rows(mut db, "SELECT id FROM t INDEXED BY implicit_id WHERE category=1 ORDER BY price, id DESC LIMIT ?", [.Int(2)])?
         assert rows.len() == 2 && rows[0][0] == 4 && rows[1][0] == 2
     }
