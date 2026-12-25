@@ -73,7 +73,7 @@ Selected median latencies (µs, lower is better):
 | `wal_autocommit_200x` | **3,347** | 3,871 | 41,412 | 3,963 | 4,603 | **1.16×** |
 | `sql_cached_ins_2000x` (`sql.sqlite` vs `database/sql`) | **1,840** | N/A | N/A | 4,411 | N/A | **2.40×** |
 
-Covering secondary-index rows use `Database.open_rw_trusted`, matching the index-trust model used by SQLite, Turso, FrankenSQLite, and the Go drivers; default untrusted `Database.open` validates every matched index row against the table B-tree (`325 µs` / `309 µs` / `685 µs`). `*` FrankenSQLite produced mismatched BM25/rank checksums against SQLite 3.54.1 on FTS5.
+Covering secondary-index rows use `Database.open_rw_trusted`, matching the index-trust model used by SQLite, Turso, FrankenSQLite, and the Go drivers; default untrusted `Database.open` validates every matched index row against the table B-tree (`325 µs` / `309 µs` / `685 µs`). `*` FrankenSQLite produced mismatched BM25/rank checksums against SQLite 3.54.1 on FTS5. See the standalone interactive dashboard in [docs/benchmarks.html](docs/benchmarks.html).
 
 ## Origins
 
@@ -81,4 +81,4 @@ Based on [anomalyco/blood at eb15346d](https://github.com/anomalyco/blood/tree/e
 
 Local regression tests cover [rowid tiebreakers](https://github.com/anomalyco/blood/issues/2659), [counts on WITHOUT ROWID tables](https://github.com/anomalyco/blood/issues/3729), and [system-table DDL](https://github.com/anomalyco/blood/issues/3305). The latter two changes build on the approaches described by their reporters.
 
-[MIT license](LICENSE) © 2026 Anomaly.
+[MIT license](LICENSE) © 2026 Grier Johnson.

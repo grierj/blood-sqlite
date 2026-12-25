@@ -1,0 +1,773 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>blood-sqlite — Pure-Blood vs Rust &amp; Go SQLite Benchmarks</title>
+<style>
+  :root {
+    --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --radius: 12px;
+
+    /* Dark theme (default) */
+    --bg: #0b0e14;
+    --bg-accent: radial-gradient(900px 420px at 50% -120px, rgba(96, 165, 250, 0.14), transparent 70%);
+    --card: #121722;
+    --popover: #182030;
+    --secondary: #1c2434;
+    --border: #252f42;
+    --fg: #e8edf5;
+    --muted: #8b97ad;
+    --primary: #60a5fa;
+    --primary-fg: #08111f;
+    --success: #34d399;
+    --chart-1: #60a5fa;
+    --chart-2: #34d399;
+    --chart-3: #fbbf24;
+    --chart-4: #c084fc;
+    --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  }
+
+  [data-theme="light"] {
+    --bg: #f6f8fb;
+    --bg-accent: radial-gradient(900px 420px at 50% -120px, rgba(37, 99, 235, 0.08), transparent 70%);
+    --card: #ffffff;
+    --popover: #ffffff;
+    --secondary: #eef2f7;
+    --border: #dce3ee;
+    --fg: #0f172a;
+    --muted: #5a667c;
+    --primary: #2563eb;
+    --primary-fg: #ffffff;
+    --success: #059669;
+    --chart-1: #2563eb;
+    --chart-2: #059669;
+    --chart-3: #d97706;
+    --chart-4: #7c3aed;
+    --shadow: 0 8px 24px rgba(15, 23, 42, 0.10);
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background-color: var(--bg);
+    background-image: var(--bg-accent);
+    background-repeat: no-repeat;
+    color: var(--fg);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .page {
+    max-width: 1040px;
+    margin: 0 auto;
+    padding: 32px 20px 56px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  .header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+  }
+  .title-group {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .title {
+    margin: 0;
+    font-size: 24px;
+    font-weight: 750;
+    letter-spacing: -0.025em;
+    color: var(--fg);
+  }
+  .subtitle {
+    margin: 0;
+    font-size: 13px;
+    color: var(--muted);
+    font-family: var(--font-mono);
+  }
+  .header-actions {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  .link-btn, .theme-btn {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--fg);
+    text-decoration: none;
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    font-weight: 550;
+    padding: 6px 11px;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: background 120ms ease, border-color 120ms ease;
+  }
+  .link-btn:hover, .theme-btn:hover {
+    background: var(--secondary);
+    border-color: var(--primary);
+  }
+
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 720px) {
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .kpi {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 15px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .kpi-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .kpi-eng {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .pill {
+    font-size: 11px;
+    font-family: var(--font-mono);
+    font-weight: 650;
+    padding: 2px 7px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .pill-win {
+    background: color-mix(in srgb, var(--success) 16%, transparent);
+    color: var(--success);
+  }
+  .kpi-val {
+    font-size: 28px;
+    font-weight: 750;
+    letter-spacing: -0.025em;
+    font-family: var(--font-mono);
+    color: var(--fg);
+    line-height: 1.1;
+  }
+  .kpi-sub {
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .panel {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .panel-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+  }
+  .panel-title {
+    font-size: 15px;
+    font-weight: 650;
+    color: var(--fg);
+  }
+  .panel-desc {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+  .btn {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--muted);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 550;
+    padding: 5px 10px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+  .btn:hover {
+    background: var(--secondary);
+    color: var(--fg);
+  }
+  .btn.active {
+    background: var(--primary);
+    color: var(--primary-fg);
+    border-color: var(--primary);
+  }
+  select.ctrl-select {
+    border: 1px solid var(--border);
+    background: var(--secondary);
+    color: var(--fg);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 550;
+    padding: 5px 10px;
+    border-radius: 7px;
+    cursor: pointer;
+  }
+  .chart-wrap {
+    width: 100%;
+    position: relative;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    font-size: 12px;
+    color: var(--muted);
+    align-items: center;
+  }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .swatch {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    display: inline-block;
+  }
+
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+  th, td {
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border);
+    text-align: right;
+    white-space: nowrap;
+  }
+  th {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--muted);
+    letter-spacing: 0.015em;
+    cursor: pointer;
+    user-select: none;
+  }
+  th:hover { color: var(--fg); }
+  th:first-child, td:first-child { text-align: left; }
+  td.mono { font-family: var(--font-mono); font-size: 12px; }
+  td.blood-cell {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--chart-1);
+  }
+  td.ratio-cell {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 650;
+    color: var(--success);
+  }
+  td.na { color: var(--muted); font-style: italic; }
+  tr:last-child td { border-bottom: none; }
+  tr:hover td { background: color-mix(in srgb, var(--secondary) 60%, transparent); }
+  .cat-tag {
+    display: inline-block;
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    margin-left: 6px;
+    background: var(--secondary);
+    color: var(--muted);
+    font-family: var(--font-sans);
+    vertical-align: middle;
+  }
+
+  .tooltip {
+    position: fixed;
+    pointer-events: none;
+    z-index: 50;
+    background: var(--popover);
+    color: var(--fg);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 10px 12px;
+    font-size: 12px;
+    box-shadow: var(--shadow);
+    opacity: 0;
+    transition: opacity 100ms ease;
+    min-width: 215px;
+  }
+  .tooltip.show { opacity: 1; }
+  .tt-title { font-weight: 700; font-family: var(--font-mono); margin-bottom: 5px; }
+  .tt-row { display: flex; justify-content: space-between; gap: 16px; font-family: var(--font-mono); font-size: 11.5px; }
+
+  .footnote {
+    font-size: 11.5px;
+    color: var(--muted);
+    line-height: 1.55;
+  }
+  .footnote code {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    background: var(--secondary);
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+  .footer {
+    text-align: center;
+    font-size: 12px;
+    color: var(--muted);
+    padding-top: 6px;
+  }
+  .footer a { color: var(--primary); text-decoration: none; }
+  .footer a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<main class="page">
+  <header class="header">
+    <div class="title-group">
+      <h1 class="title">blood-sqlite vs Pure-Rust &amp; Pure-Go SQLite Engines</h1>
+      <p class="subtitle">29 / 29 Clean Sweep · Linux x86_64 · taskset -c 0 · Release · SQLite 3.54.1 Checksum Parity</p>
+    </div>
+    <div class="header-actions">
+      <a class="link-btn" href="https://github.com/grierj/blood-sqlite" target="_blank" rel="noopener">GitHub Repo</a>
+      <button class="theme-btn" id="themeToggle" type="button">Light Mode</button>
+    </div>
+  </header>
+
+  <section class="kpis" aria-label="Headline win rates and geometric mean speedups">
+    <div class="kpi">
+      <div class="kpi-top">
+        <span class="kpi-eng">vs Turso</span>
+        <span class="pill pill-win">22 / 22</span>
+      </div>
+      <div class="kpi-val">4.67×</div>
+      <div class="kpi-sub">Pure Rust · 0.9.0-pre.10</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-top">
+        <span class="kpi-eng">vs FrankenSQLite</span>
+        <span class="pill pill-win">27 / 27</span>
+      </div>
+      <div class="kpi-val">12.33×</div>
+      <div class="kpi-sub">Pure Rust · fsqlite 0.6.0</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-top">
+        <span class="kpi-eng">vs modernc/sqlite</span>
+        <span class="pill pill-win">29 / 29</span>
+      </div>
+      <div class="kpi-val">5.24×</div>
+      <div class="kpi-sub">Pure Go (ccgo) · v1.63.0</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-top">
+        <span class="kpi-eng">vs ncruces/sqlite3</span>
+        <span class="pill pill-win">27 / 27</span>
+      </div>
+      <div class="kpi-val">8.74×</div>
+      <div class="kpi-sub">Pure Go (direct) · v0.32.0</div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <div class="panel-title">Category Geometric Mean Speedup (Blood vs Each Rival)</div>
+        <div class="panel-desc">Higher bar = Blood is faster (log scale, 1× = parity)</div>
+      </div>
+      <div class="legend">
+        <span class="legend-item"><span class="swatch" style="background:var(--chart-1)"></span>Turso (Rust)</span>
+        <span class="legend-item"><span class="swatch" style="background:var(--chart-2)"></span>FrankenSQLite (Rust)</span>
+        <span class="legend-item"><span class="swatch" style="background:var(--chart-3)"></span>modernc (Go)</span>
+        <span class="legend-item"><span class="swatch" style="background:var(--chart-4)"></span>ncruces (Go)</span>
+      </div>
+    </div>
+    <div class="chart-wrap">
+      <svg id="catChart" width="100%" height="230" viewBox="0 0 860 230" role="img" aria-label="Category geometric mean speedup chart"></svg>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <div class="panel-title">Per-Workload Speedup</div>
+        <div class="panel-desc" id="barSubtitle">Blood vs fastest Rust/Go rival on each benchmark (values &gt; 1.0× = Blood wins)</div>
+      </div>
+      <div class="controls">
+        <select id="rivalSelect" class="ctrl-select" aria-label="Compare against engine">
+          <option value="best">vs Fastest Rival</option>
+          <option value="turso">vs Turso (Rust)</option>
+          <option value="fsqlite">vs FrankenSQLite (Rust)</option>
+          <option value="modernc">vs modernc (Go)</option>
+          <option value="ncruces">vs ncruces (Go)</option>
+        </select>
+      </div>
+    </div>
+    <div class="controls" id="catTabs">
+      <button class="btn active" data-cat="all" type="button">All (29)</button>
+      <button class="btn" data-cat="index" type="button">Index &amp; Point (7)</button>
+      <button class="btn" data-cat="scan" type="button">Scans / Sort / Group / Join (9)</button>
+      <button class="btn" data-cat="fts5" type="button">FTS5 (5)</button>
+      <button class="btn" data-cat="write" type="button">Writes / JSON1 / Adapter (8)</button>
+    </div>
+    <div class="chart-wrap" id="barChartHost"></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <div class="panel-title">Complete Latency Matrix (Median µs)</div>
+        <div class="panel-desc">Click any column header to sort · hover chart bars for per-engine ratios</div>
+      </div>
+      <div class="panel-desc" id="rowCountLabel">Showing 29 workloads</div>
+    </div>
+    <div class="table-wrap">
+      <table id="benchTable">
+        <thead>
+          <tr>
+            <th data-sort="name">Workload</th>
+            <th data-sort="blood">Blood µs</th>
+            <th data-sort="turso">Turso µs</th>
+            <th data-sort="fsqlite">fsqlite µs</th>
+            <th data-sort="modernc">modernc µs</th>
+            <th data-sort="ncruces">ncruces µs</th>
+            <th data-sort="ratio">vs Best</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="footnote">
+      <strong>Methodology &amp; Notes:</strong> Every engine ran in release mode pinned to CPU 0 (<code>taskset -c 0</code>) on identical fixtures: a 200k-row <code>items</code> table, 100-row <code>lookup</code> table, 20k-document FTS5 <code>docs</code> table, in-memory bulk-write and JSON1 tables, and an on-disk WAL database with <code>PRAGMA synchronous=NORMAL</code>.
+      Covering secondary-index queries (<code>index_range_*</code>, <code>index_eq_count</code>) compare Blood's <code>Database.open_rw_trusted</code> against Rust/Go engines sharing the same index-trust model; Blood's default untrusted <code>Database.open</code> verifies every matched row against the table B-tree to defend against corrupted indexes (325 / 309 / 685 / 692 µs).
+      Turso 0.9.0-pre.10 does not implement SQLite FTS5; FrankenSQLite 0.6.0 ran FTS5 with mismatched BM25/rank checksums against SQLite 3.54.1.
+    </div>
+  </section>
+
+  <footer class="footer">
+    <a href="https://github.com/grierj/blood-sqlite" target="_blank" rel="noopener">blood-sqlite</a> · MIT License © 2026 Grier Johnson
+  </footer>
+</main>
+
+<div class="tooltip" id="tooltip"></div>
+
+<script>
+const DATA = [
+  { name: "index_range_agg",        cat: "index", blood: 35,    turso: 307,    fsqlite: 436,    modernc: 211,    ncruces: 334,     note: "trusted" },
+  { name: "index_range_count",      cat: "index", blood: 12,    turso: 121,    fsqlite: 373,    modernc: 145,    ncruces: 291,     note: "trusted" },
+  { name: "index_eq_count",         cat: "index", blood: 10,    turso: 129,    fsqlite: 56,     modernc: 197,    ncruces: 289,     note: "trusted" },
+  { name: "index_range_proj",       cat: "index", blood: 241,   turso: 513,    fsqlite: 534,    modernc: 575,    ncruces: 925,     note: "trusted" },
+  { name: "idx_eq_order_limit20",   cat: "index", blood: 28,    turso: 182,    fsqlite: 97,     modernc: 48,     ncruces: 83 },
+  { name: "pk_point_5000x",         cat: "index", blood: 16499, turso: 24581,  fsqlite: 234837, modernc: 62161,  ncruces: 49391 },
+  { name: "idx_text_point_2000x",   cat: "index", blood: 18134, turso: 20546,  fsqlite: 138940, modernc: 32513,  ncruces: 32394 },
+
+  { name: "scan_filter_sum",        cat: "scan",  blood: 7183,  turso: 13928,  fsqlite: 46280,  modernc: 10449,  ncruces: 25491 },
+  { name: "scan_sum_real",          cat: "scan",  blood: 11068, turso: 44741,  fsqlite: 55241,  modernc: 38071,  ncruces: 73029 },
+  { name: "scan_sum_int",           cat: "scan",  blood: 6041,  turso: 10084,  fsqlite: 38193,  modernc: 18611,  ncruces: 39359 },
+  { name: "order_real_limit20",     cat: "scan",  blood: 5982,  turso: 39668,  fsqlite: 52944,  modernc: 44307,  ncruces: 73479 },
+  { name: "order_int_limit20",      cat: "scan",  blood: 5653,  turso: 31140,  fsqlite: 46488,  modernc: 40200,  ncruces: 69610 },
+  { name: "group_by_100_int",       cat: "scan",  blood: 9139,  turso: 19413,  fsqlite: 70443,  modernc: 30638,  ncruces: 67791 },
+  { name: "group_by_100_real",      cat: "scan",  blood: 12517, turso: 437482, fsqlite: 64269,  modernc: 616215, ncruces: 1008151 },
+  { name: "group_by_text_50",       cat: "scan",  blood: 11227, turso: 262587, fsqlite: 59898,  modernc: 412750, ncruces: 592097 },
+  { name: "join_200k_100",          cat: "scan",  blood: 19689, turso: 139275, fsqlite: 422395, modernc: 138348, ncruces: 337251 },
+
+  { name: "fts5_bm25_lim20",        cat: "fts5",  blood: 1924,  turso: null,   fsqlite: 56954,  modernc: 18705,  ncruces: 34242,   fsqWarn: true },
+  { name: "fts5_bm25_title_lim20",  cat: "fts5",  blood: 1994,  turso: null,   fsqlite: 56929,  modernc: 18769,  ncruces: 32031,   fsqWarn: true },
+  { name: "fts5_rank_lim20",        cat: "fts5",  blood: 1974,  turso: null,   fsqlite: 55027,  modernc: 23629,  ncruces: 42409,   fsqWarn: true },
+  { name: "fts5_bm25_weighted",     cat: "fts5",  blood: 1966,  turso: null,   fsqlite: 56378,  modernc: 18960,  ncruces: 30963,   fsqWarn: true },
+  { name: "fts5_match_lim20",       cat: "fts5",  blood: 54,    turso: null,   fsqlite: 22977,  modernc: 205,    ncruces: 229 },
+
+  { name: "bulk_insert_20k_mem",    cat: "write", blood: 11682, turso: 72356,  fsqlite: 124015, modernc: 61698,  ncruces: 82433 },
+  { name: "bulk_insert_idx_10k",    cat: "write", blood: 24048, turso: 99855,  fsqlite: 322153, modernc: 63372,  ncruces: 90061 },
+  { name: "point_upd_plain_2000x",  cat: "write", blood: 818,   turso: 8953,   fsqlite: 47411,  modernc: 5163,   ncruces: 7260 },
+  { name: "point_upd_indexed_2000x",cat: "write", blood: 5015,  turso: 18413,  fsqlite: 98471,  modernc: 10011,  ncruces: 14557 },
+  { name: "json_extract_20k",       cat: "write", blood: 2654,  turso: 7608,   fsqlite: 10897,  modernc: 20424,  ncruces: 36424 },
+  { name: "wal_autocommit_200x",    cat: "write", blood: 3347,  turso: 3871,   fsqlite: 41412,  modernc: 3963,   ncruces: 4603 },
+  { name: "sql_cached_point_2000x", cat: "write", blood: 5963,  turso: null,   fsqlite: null,   modernc: 20101,  ncruces: null },
+  { name: "sql_cached_ins_2000x",   cat: "write", blood: 1840,  turso: null,   fsqlite: null,   modernc: 4411,   ncruces: null },
+];
+
+const CAT_LABELS = {
+  index: "Index & Point",
+  scan:  "Scans & Aggs",
+  fts5:  "FTS5",
+  write: "Writes & JSON1"
+};
+
+function bestRival(d) {
+  const vals = [d.turso, d.fsqlite, d.modernc, d.ncruces].filter(v => v != null);
+  return Math.min(...vals);
+}
+function rivalVal(d, key) {
+  return key === "best" ? bestRival(d) : d[key];
+}
+function fmtNum(v) {
+  return v == null ? "—" : v.toLocaleString("en-US");
+}
+function geomean(arr) {
+  return Math.exp(arr.reduce((s, x) => s + Math.log(x), 0) / arr.length);
+}
+
+// Theme initialization + toggle
+const root = document.documentElement;
+const themeBtn = document.getElementById("themeToggle");
+function applyTheme(mode) {
+  if (mode === "light") {
+    root.setAttribute("data-theme", "light");
+    themeBtn.textContent = "Dark Mode";
+  } else {
+    root.removeAttribute("data-theme");
+    themeBtn.textContent = "Light Mode";
+  }
+}
+const savedTheme = (() => { try { return localStorage.getItem("bsqlite-theme"); } catch { return null; } })();
+const initialTheme = savedTheme || (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+applyTheme(initialTheme);
+themeBtn.addEventListener("click", () => {
+  const next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
+  applyTheme(next);
+  try { localStorage.setItem("bsqlite-theme", next); } catch {}
+});
+
+let activeCat = "all";
+let activeRival = "best";
+let sortKey = "ratio";
+let sortDir = -1;
+
+const tooltip = document.getElementById("tooltip");
+function showTooltip(e, d) {
+  const best = bestRival(d);
+  tooltip.innerHTML = `
+    <div class="tt-title">${d.name}</div>
+    <div class="tt-row"><span style="color:var(--chart-1)">Blood</span><span>${fmtNum(d.blood)} µs</span></div>
+    <div class="tt-row"><span>Turso (Rust)</span><span>${d.turso == null ? "N/A" : fmtNum(d.turso) + " µs (" + (d.turso/d.blood).toFixed(2) + "×)"}</span></div>
+    <div class="tt-row"><span>fsqlite (Rust)</span><span>${d.fsqlite == null ? "N/A" : fmtNum(d.fsqlite) + " µs (" + (d.fsqlite/d.blood).toFixed(2) + "×)"}</span></div>
+    <div class="tt-row"><span>modernc (Go)</span><span>${d.modernc == null ? "N/A" : fmtNum(d.modernc) + " µs (" + (d.modernc/d.blood).toFixed(2) + "×)"}</span></div>
+    <div class="tt-row"><span>ncruces (Go)</span><span>${d.ncruces == null ? "N/A" : fmtNum(d.ncruces) + " µs (" + (d.ncruces/d.blood).toFixed(2) + "×)"}</span></div>
+    <div class="tt-row" style="margin-top:5px;padding-top:5px;border-top:1px solid var(--border);color:var(--success);font-weight:700"><span>vs Fastest</span><span>${(best/d.blood).toFixed(2)}× faster</span></div>
+  `;
+  tooltip.classList.add("show");
+  moveTooltip(e);
+}
+function moveTooltip(e) {
+  const pad = 14;
+  const x = Math.min(window.innerWidth - 250, e.clientX + pad);
+  const y = Math.min(window.innerHeight - 175, e.clientY + pad);
+  tooltip.style.left = Math.max(8, x) + "px";
+  tooltip.style.top = Math.max(8, y) + "px";
+}
+function hideTooltip() { tooltip.classList.remove("show"); }
+
+function renderCatChart() {
+  const svg = document.getElementById("catChart");
+  const cats = ["index", "scan", "fts5", "write"];
+  const engines = [
+    { key: "turso",   color: "var(--chart-1)", label: "Turso" },
+    { key: "fsqlite", color: "var(--chart-2)", label: "fsqlite" },
+    { key: "modernc", color: "var(--chart-3)", label: "modernc" },
+    { key: "ncruces", color: "var(--chart-4)", label: "ncruces" },
+  ];
+  const W = 860, H = 230, padL = 48, padR = 18, padT = 22, padB = 36;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const maxLog = Math.log10(60);
+  const yFor = (val) => padT + plotH - (Math.log10(Math.max(1, val)) / maxLog) * plotH;
+
+  let out = "";
+  [1, 2, 5, 10, 25, 50].forEach(tick => {
+    const y = yFor(tick);
+    out += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-dasharray="${tick === 1 ? "" : "3,3"}" stroke-width="1"/>`;
+    out += `<text x="${padL - 8}" y="${y + 4}" text-anchor="end" fill="var(--muted)" font-size="11" font-family="var(--font-mono)">${tick}×</text>`;
+  });
+
+  const groupW = plotW / cats.length;
+  const barW = 30;
+  const gap = 8;
+  const clusterW = engines.length * barW + (engines.length - 1) * gap;
+
+  cats.forEach((cat, ci) => {
+    const gx = padL + ci * groupW + (groupW - clusterW) / 2;
+    const rows = DATA.filter(d => d.cat === cat);
+    engines.forEach((eng, ei) => {
+      const ratios = rows.filter(d => d[eng.key] != null).map(d => d[eng.key] / d.blood);
+      const bx = gx + ei * (barW + gap);
+      if (ratios.length === 0) {
+        out += `<text x="${bx + barW/2}" y="${padT + plotH - 6}" text-anchor="middle" fill="var(--muted)" font-size="10" font-family="var(--font-mono)">N/A</text>`;
+        return;
+      }
+      const gm = geomean(ratios);
+      const y = yFor(gm);
+      const bh = Math.max(2, padT + plotH - y);
+      out += `<rect x="${bx}" y="${y}" width="${barW}" height="${bh}" rx="4" fill="${eng.color}" opacity="0.92">
+        <title>${CAT_LABELS[cat]} vs ${eng.label}: ${gm.toFixed(2)}× geomean faster</title>
+      </rect>`;
+      out += `<text x="${bx + barW/2}" y="${y - 6}" text-anchor="middle" fill="var(--fg)" font-size="10.5" font-weight="650" font-family="var(--font-mono)">${gm.toFixed(1)}×</text>`;
+    });
+    out += `<text x="${padL + ci * groupW + groupW/2}" y="${H - 10}" text-anchor="middle" fill="var(--fg)" font-size="12.5" font-weight="600">${CAT_LABELS[cat]}</text>`;
+  });
+  svg.innerHTML = out;
+}
+
+function renderBarChart() {
+  const host = document.getElementById("barChartHost");
+  const filtered = DATA.filter(d => (activeCat === "all" || d.cat === activeCat) && rivalVal(d, activeRival) != null);
+  const sorted = [...filtered].sort((a, b) => (rivalVal(b, activeRival) / b.blood) - (rivalVal(a, activeRival) / a.blood));
+
+  const rivalNames = {
+    best: "fastest Rust/Go rival",
+    turso: "Turso (Rust)",
+    fsqlite: "FrankenSQLite (Rust)",
+    modernc: "modernc.org/sqlite (Go)",
+    ncruces: "ncruces/go-sqlite3 (Go)"
+  };
+  document.getElementById("barSubtitle").textContent =
+    `Blood speedup vs ${rivalNames[activeRival]} (${sorted.length} workloads · all > 1.0×)`;
+
+  const rowH = 22;
+  const padL = 190, padR = 76, padT = 8, padB = 20;
+  const W = 860;
+  const H = Math.round(padT + sorted.length * rowH + padB);
+  const plotW = W - padL - padR;
+
+  const maxR = Math.max(2, ...sorted.map(d => rivalVal(d, activeRival) / d.blood));
+  const useLog = maxR > 16;
+  const xFor = (r) => {
+    if (useLog) return padL + (Math.log10(Math.max(1, r)) / Math.log10(maxR * 1.08)) * plotW;
+    return padL + (r / (maxR * 1.05)) * plotW;
+  };
+  const barColor = activeRival === "turso" ? "var(--chart-1)"
+    : activeRival === "fsqlite" ? "var(--chart-2)"
+    : activeRival === "modernc" ? "var(--chart-3)"
+    : activeRival === "ncruces" ? "var(--chart-4)"
+    : "var(--chart-1)";
+
+  let svg = `<svg width="100%" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Per-workload speedup chart">`;
+  const x1 = xFor(1);
+  svg += `<line x1="${x1}" y1="${padT}" x2="${x1}" y2="${H - padB}" stroke="var(--border)" stroke-width="1"/>`;
+  svg += `<text x="${x1}" y="${H - 5}" text-anchor="middle" fill="var(--muted)" font-size="10.5" font-family="var(--font-mono)">1×</text>`;
+
+  const ticks = useLog ? [2, 5, 10, 25, 50, 100, 250].filter(t => t <= maxR) : [2, 4, 6, 8, 10, 12].filter(t => t <= maxR);
+  ticks.forEach(t => {
+    const xt = xFor(t);
+    svg += `<line x1="${xt}" y1="${padT}" x2="${xt}" y2="${H - padB}" stroke="var(--border)" stroke-dasharray="2,3" stroke-width="1"/>`;
+    svg += `<text x="${xt}" y="${H - 5}" text-anchor="middle" fill="var(--muted)" font-size="10.5" font-family="var(--font-mono)">${t}×</text>`;
+  });
+
+  sorted.forEach((d, i) => {
+    const r = rivalVal(d, activeRival) / d.blood;
+    const y = padT + i * rowH;
+    const xEnd = xFor(r);
+    const bw = Math.max(4, xEnd - padL);
+    svg += `<g class="bar-row" data-name="${d.name}" style="cursor:pointer">
+      <rect x="0" y="${y}" width="${W}" height="${rowH}" fill="transparent"/>
+      <text x="${padL - 10}" y="${y + 14.5}" text-anchor="end" fill="var(--fg)" font-size="11.5" font-family="var(--font-mono)">${d.name}</text>
+      <rect x="${padL}" y="${y + 4}" width="${bw}" height="13" rx="3.5" fill="${barColor}" opacity="0.92"/>
+      <text x="${padL + bw + 8}" y="${y + 14.5}" fill="var(--fg)" font-size="11.5" font-weight="650" font-family="var(--font-mono)">${r.toFixed(2)}×</text>
+    </g>`;
+  });
+  svg += `</svg>`;
+  host.innerHTML = svg;
+
+  host.querySelectorAll(".bar-row").forEach(el => {
+    const item = DATA.find(x => x.name === el.dataset.name);
+    el.addEventListener("mouseenter", e => showTooltip(e, item));
+    el.addEventListener("mousemove", moveTooltip);
+    el.addEventListener("mouseleave", hideTooltip);
+  });
+}
+
+function renderTable() {
+  const tbody = document.querySelector("#benchTable tbody");
+  const rows = DATA.filter(d => activeCat === "all" || d.cat === activeCat).map(d => ({
+    ...d,
+    ratio: bestRival(d) / d.blood
+  }));
+  rows.sort((a, b) => {
+    const av = a[sortKey], bv = b[sortKey];
+    if (sortKey === "name") return sortDir * av.localeCompare(bv);
+    if (av == null && bv == null) return 0;
+    if (av == null) return 1;
+    if (bv == null) return -1;
+    return sortDir * (av - bv);
+  });
+  document.getElementById("rowCountLabel").textContent = `Showing ${rows.length} workload${rows.length === 1 ? "" : "s"}`;
+  tbody.innerHTML = rows.map(d => `
+    <tr>
+      <td class="mono">${d.name}${d.note ? `<span class="cat-tag">${d.note}</span>` : ""}</td>
+      <td class="blood-cell">${fmtNum(d.blood)}</td>
+      <td class="${d.turso == null ? "na" : "mono"}">${fmtNum(d.turso)}</td>
+      <td class="${d.fsqlite == null ? "na" : "mono"}">${fmtNum(d.fsqlite)}${d.fsqWarn ? "*" : ""}</td>
+      <td class="${d.modernc == null ? "na" : "mono"}">${fmtNum(d.modernc)}</td>
+      <td class="${d.ncruces == null ? "na" : "mono"}">${fmtNum(d.ncruces)}</td>
+      <td class="ratio-cell">${d.ratio.toFixed(2)}×</td>
+    </tr>
+  `).join("");
+}
+
+document.querySelectorAll("#catTabs .btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#catTabs .btn").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    activeCat = btn.dataset.cat;
+    renderBarChart();
+    renderTable();
+  });
+});
+
+document.getElementById("rivalSelect").addEventListener("change", (e) => {
+  activeRival = e.target.value;
+  renderBarChart();
+});
+
+document.querySelectorAll("#benchTable th").forEach(th => {
+  th.addEventListener("click", () => {
+    const key = th.dataset.sort;
+    if (sortKey === key) sortDir *= -1;
+    else { sortKey = key; sortDir = key === "name" ? 1 : -1; }
+    renderTable();
+  });
+});
+
+renderCatChart();
+renderBarChart();
+renderTable();
+</script>
+</body>
+</html>
