@@ -262,6 +262,11 @@ priv fn int_step(op: FastAggOp, i: i64, mut a: AggState) -> bool {
 @derive(Copy)
 priv struct IntAcc { count: u64 = 0, isum: i64 = 0, best: Option<i64> = .None }
 
+@inline
+priv fn int_acc_step(mut r: IntAcc, op: FastAggOp, i: i64) -> bool {
+    r.step(op, i)
+}
+
 /// `int_step` on registers.
 @inline
 priv fn IntAcc.step(mut r: IntAcc, op: FastAggOp, i: i64) -> bool {
@@ -1336,10 +1341,138 @@ priv fn fast_agg(mut p: Pager, q: Query, t: TableRef, mode: Run, mut rel: Relati
     fast_agg_with_key(mut p, q, t, mode, default_hash_key(), mut rel, mut out)?
 }
 
+/// Ungrouped fast table-leaf aggregate over `COUNT(*)` and
+/// `SUM/COUNT/TOTAL/AVG/MIN/MAX(json_extract(col, '$.lit.path'))` with
+/// pre-parsed RFC-8259 paths. Validates every full JSON document with
+/// `j_fast_scan(..., .Validate, ...)` and bails cleanly to the generic
+/// executor on any non-RFC-8259/JSON5/overflow/non-integer/REAL/TEXT row so
+/// SQLite semantics and error reporting stay byte-for-byte identical.
+priv fn try_fast_json_agg(
+    mut p: Pager, q: Query, t: TableRef, mode: Run, hash_key: std.crypto.SipKey,
+    mut rel: Relation, mut out: Output,
+) -> FastAggRun needs { std.sys.Fs } fails { Error } {
+    if !q.has_agg || has_win_syntax(q) || t.root == 0 || t.without_rowid { return .Ineligible }
+    if q.filter is .Some || q.group_by.len() != 0 || q.having is .Some || q.arms.len() > 0 ||
+        q.sources.len() != 1 || q.value_rows.len() > 0 || q.sources[0].hint is .Force {
+        return .Ineligible
+    }
+    let n_terms = q.agg_args.len()
+    if n_terms == 0 || n_terms > 8 { return .Ineligible }
+    for c in q.cols { if !(q.exprs[gs_target(q, c.expr).raw].kind is .Agg) { return .Ineligible } }
+    for o in q.order { if !(q.exprs[gs_target(q, o.expr).raw].kind is .Agg) { return .Ineligible } }
+    let ops = [FastAggOp.CountStar; 8]
+    let slots = [0u64; 8]
+    let path_offs = [0u32; 8]
+    let path_lens = [0u32; 8]
+    let nsteps_arr = [0u64; 8]
+    let has_json = false
+    let need = 0u64
+    let j_steps: Vec<[JFastStep; 16]> = []
+    let term_j = [255u8; 8]
+    let lits = q.lits.view_of()
+    for a in 0..n_terms {
+        let spec = q.agg_args[a]
+        if spec.distinct || spec.filter is .Some || spec.separator is .Some { return .Ineligible }
+        let op: FastAggOp = match spec.func {
+            .Count => if spec.arg is .None { .CountStar } else { .CountCol },
+            .Sum => .Sum, .Total => .Total, .Avg => .Avg, .Min => .Min, .Max => .Max,
+            .Concat => return .Ineligible,
+        }
+        ops[a] = op
+        if spec.arg is .Some(e) {
+            let .Call(call) = q.exprs[gs_target(q, e).raw].kind else { return .Ineligible }
+            if !(call.func is .Json(.JsonExtract)) || call.count != 2u32 { return .Ineligible }
+            let f_arg = call.first.to_u64()
+            if f_arg + 1 >= q.args.len() { return .Ineligible }
+            let .Some((col, _)) = local_expr(q, t, q.args[f_arg]) else { return .Ineligible }
+            let .Field(slot) = col else { return .Ineligible }
+            let .Lit(.LitText { off, len }) = q.exprs[gs_target(q, q.args[f_arg + 1]).raw].kind else { return .Ineligible }
+            let ps = until_nul(lits[off.to_u64()..(off.to_u64() + len.to_u64())])
+            let steps = [JFastStep {}; 16]
+            let ns = j_parse_fast_path(ps, mut steps)
+            if ns < 0 { return .Ineligible }
+            term_j[a] = j_steps.len().to_u8()
+            j_steps.push(steps)
+            slots[a] = slot
+            path_offs[a] = off
+            path_lens[a] = ps.len.to_u32()
+            nsteps_arr[a] = ns.to_u64()
+            has_json = true
+            if slot + 1 > need { need = slot + 1 }
+        } else if !(op is .CountStar) {
+            return .Ineligible
+        }
+    }
+    if !has_json || need > LOCAL_FIELDS { return .Ineligible }
+    let c = TableCursor.open(p, t.root, false)
+    let regs = [IntAcc {}; 8]
+    let f = LocalFields { count: 0, types: [0u64; 32], offs: [0u64; 32] }
+    let matched = JFastMatch {}
+    while next_leaf(mut c, mut p)? is .Some(leaf) {
+        let page = leaf.view(p)?
+        let n = leaf.layout.count
+        let i = 0u64
+        while i < n {
+            let (rowid, payload) = match c.local_cell(page, leaf.layout, i)? {
+                .Row(rowid, payload) => (rowid, payload),
+                .Skip => { i += 1; continue },
+                .Spilled => return .BailToGeneric,
+            }
+            let _ = rowid
+            f.read(payload, need)?
+            for a in 0..n_terms {
+                let op = ops[a]
+                if op is .CountStar {
+                    regs[a].count += 1
+                    continue
+                }
+                let slot = slots[a]
+                if slot >= f.count { return .BailToGeneric }
+                let st = f.types[slot]
+                if st == 0u64 { continue }
+                if st < 13u64 || (st & 1u64) == 0u64 { return .BailToGeneric }
+                let w = (st - 13u64) >> 1u64
+                if w == 0 || w > J_FAST_MAX_DOC { return .BailToGeneric }
+                let off = f.offs[slot]
+                let src = payload[off..(off + w)]
+                let poff = path_offs[a].to_u64()
+                let ps = lits[poff..(poff + path_lens[a].to_u64())]
+                let ji = term_j[a].to_u64()
+                matched = JFastMatch {}
+                if !j_fast_scan(src, ps, j_steps[ji], nsteps_arr[a], .Validate, mut matched) {
+                    return .BailToGeneric
+                }
+                let mk = matched.kind
+                if mk == J_TOK_NONE || mk == J_TOK_NULL { continue }
+                let v: i64 = if mk == J_TOK_INT {
+                    match j_fast_parse_int(src[matched.start.to_u64()..matched.end.to_u64()]) {
+                        .Int(iv) => iv,
+                        _ => return .BailToGeneric,
+                    }
+                } else if mk == J_TOK_TRUE { 1i64 }
+                else if mk == J_TOK_FALSE { 0i64 }
+                else { return .BailToGeneric }
+                if !regs[a].step(op, v) { return .BailToGeneric }
+            }
+            i += 1
+        }
+    }
+    let buckets = new_buckets_with_key(hash_key)
+    let aggs: Vec<AggState> = Vec.with_capacity(n_terms)
+    for _ in 0..n_terms { aggs.push(AggState {}) }
+    buckets.groups.push(Group { aggs, rowid: 0, missing: true })
+    release_terms(regs, n_terms, mut buckets.groups[0])
+    let results = Results { rows: [], distinct: std.SecureMap.with_key<Vec<u8>, u8>(hash_key), cap: topk_cap(q), win: WinBuf { hash_key } }
+    let acc = Acc { results, buckets, header: mode.header, tmp: std.bytes.Bytes.new() }
+    .Done(finish(q, t, .TableScan, mode, move acc, mut rel, mut out)?)
+}
+
 /// The aggregate fast path's entry. A late `.BailToGeneric` skips every other
 /// specialization, so no statement is scanned more than twice.
 priv fn fast_agg_with_key(mut p: Pager, q: Query, t: TableRef, mode: Run, hash_key: std.crypto.SipKey, mut rel: Relation, mut out: Output) -> FastAggRun needs { std.sys.Fs } fails { Error } {
-    let .Some(plan) = fast_agg_plan(q, t) else { return .Ineligible }
+    let .Some(plan) = fast_agg_plan(q, t) else {
+        return try_fast_json_agg(mut p, q, t, mode, hash_key, mut rel, mut out)?
+    }
     let collected: Option<Buckets> = fast_agg_collect_with_key(mut p, q, t, plan, hash_key)?
     let .Some(buckets) = collected else { return .BailToGeneric }
     let access = plan.filter.base.access()

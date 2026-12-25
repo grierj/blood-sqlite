@@ -1118,6 +1118,11 @@ priv fn try_covering_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ix: I
             done.plan_index = index_name_for_root(s, ix.root)
             return .Some(move done)
         }
+        if q.limit is .None && q.offset == 0 && q.agg_args.len() > 0 && q.agg_args.len() <= 8 {
+            if try_covering_int_agg(mut p, q, t, s, ix, keys, mode, hash_key, mut rel, mut out)? is .Some(done) {
+                return .Some(move done)
+            }
+        }
     } else {
         for col in q.cols {
             if !cover_column(q, t, keys, col.expr, mut slots) { return .None }
@@ -1181,17 +1186,262 @@ priv fn is_count_star_eq(q: Query, plan: IndexPlan) -> bool {
     }
 }
 
+/// Fast register-based aggregate over a trusted covering rowid secondary index
+/// when every aggregate is `COUNT(*)`, `COUNT(col)`, `SUM(col)`, `TOTAL(col)`,
+/// `AVG(col)`, `MIN(col)`, or `MAX(col)` over integer-affinity index columns.
+/// Skips double record parsing and per-row range checks on full-match leaf pages.
+/// Returns `.None` untouched on any non-integer, overflow, or `i64` sum overflow
+/// so the general covering loop handles it identically.
+priv fn try_covering_int_agg(
+    mut p: Pager, q: Query, t: TableRef, s: Schema, ix: IndexPlan, keys: [IndexKey],
+    mode: Run, hash_key: std.crypto.SipKey, mut rel: Relation, mut out: Output,
+) -> Option<Outcome> needs { std.sys.Fs } fails { Error } {
+    let n_terms = q.agg_args.len()
+    if n_terms == 0 || n_terms > 8 { return .None }
+    let ops = [FastAggOp.CountStar; 8]
+    let srcs = [0u8; 8]
+    let need = 0u64
+    for a in 0..n_terms {
+        let spec = q.agg_args[a]
+        let op: FastAggOp = match spec.func {
+            .Count => if spec.arg is .None { .CountStar } else { .CountCol },
+            .Sum => .Sum, .Total => .Total, .Avg => .Avg, .Min => .Min, .Max => .Max,
+            .Concat => return .None,
+        }
+        ops[a] = op
+        if spec.arg is .Some(e) {
+            let .Some((col, affinity)) = local_expr(q, t, e) else { return .None }
+            if affinity is .Real { return .None }
+            let .Field(slot) = col else { return .None }
+            let found = 255u64
+            for k in 0..keys.len {
+                let ci = keys[k].column
+                if ci.to_u64() >= t.cols.len { continue }
+                let tc = t.cols[ci]
+                if !tc.generated_virtual && tc.slot >= 0 && tc.slot.to_u64() == slot {
+                    found = k
+                    break
+                }
+            }
+            if found >= 8 { return .None }
+            srcs[a] = found.to_u8()
+            if found + 1 > need { need = found + 1 }
+        }
+    }
+    let eff = plan_for_phase(ix, 0)
+    let c = IndexCursor.open_borrowed(p, ix.root, .Some(eff))
+    let u = usable(p)
+    let lits = q.lits.view_of()
+    let regs = [IntAcc {}; 8]
+    let max_local = max_local_1b(u)
+    while c.next(mut p, lits)? is .Some(first) {
+        let top = c.frames.len() - 1
+        let h = c.frames[top].layout
+        if c.frames[top].bytes.len() != 0 { return .None }
+        let hint: ReadHint = if eff.access is .All { .Scan } else { .Seek }
+        let ticket = ensure_ticket(mut p, mut c.frames[top], hint)?
+        if p.phase is .Opening || p.phase is .Poisoned { fail Error.Corrupt }
+        let page = slot_bytes(p.pool, ticket.slot)[0..u]
+        let is_leaf = h.kind == PAGE_LEAF_INDEX && !c.exhausted
+        let end = first + 1
+        let past = false
+        if is_leaf && first < h.count {
+            match index_cmp_local(h, page, first, eff.access, lits)? {
+                .Some(.Greater) => break,
+                .Some(.Less) => fail Error.Corrupt,
+                .None => return .None,
+                .Some(.Equal) => {
+                    if first + 1 < h.count {
+                        match index_cmp_local(h, page, h.count - 1, eff.access, lits)? {
+                            .Some(.Equal) => { end = h.count }
+                            .Some(.Greater) => {
+                                let lo = first + 1
+                                let hi = h.count - 1
+                                while lo < hi {
+                                    let mid = (lo + hi) >> 1
+                                    match index_cmp_local(h, page, mid, eff.access, lits)? {
+                                        .Some(.Greater) => hi = mid,
+                                        .Some(.Equal) => lo = mid + 1,
+                                        .Some(.Less) => fail Error.Corrupt,
+                                        .None => return .None,
+                                    }
+                                }
+                                end = lo
+                                past = true
+                            }
+                            .Some(.Less) => fail Error.Corrupt,
+                            .None => return .None,
+                        }
+                    }
+                }
+            }
+        } else {
+            match index_cmp_local(h, page, first, eff.access, lits)? {
+                .Some(.Greater) => break,
+                .Some(.Less) => fail Error.Corrupt,
+                .None => return .None,
+                .Some(.Equal) => (),
+            }
+        }
+        let skip = h.first - 8
+        let at = first
+        while at < end {
+            let off = std.bytes.load_u16_be(page, h.first + (at << 1)).to_u64()
+            let p_at = off + skip
+            if off < h.content || p_at + 2 > u { return .None }
+            let b0 = page[p_at]
+            if b0 == 0 || b0 >= 0x80 { return .None }
+            let total = b0.to_u64()
+            let start = p_at + 1
+            if total > max_local || total > u - start { return .None }
+            let hb = page[start]
+            if hb < 2 || hb >= 0x80 || hb.to_u64() > total { return .None }
+            let hlen = hb.to_u64()
+            let types = 0u64
+            let offs = [0u32; 8]
+            let hat = 1u64
+            let boff = hlen
+            let fc = 0u64
+            while hat < hlen && fc < need {
+                let st = page[start + hat]
+                if st >= 0x80 || st == 10 || st == 11 { return .None }
+                let w = fast_serial_len(st)
+                if w > total - boff { return .None }
+                types |= st.to_u64() << (fc << 3u64)
+                offs[fc] = (start + boff).to_u32()
+                boff += w
+                hat += 1
+                fc += 1
+            }
+            if fc < need || (hat == hlen && boff != total) { return .None }
+            for a in 0..n_terms {
+                let op = ops[a]
+                if op is .CountStar {
+                    regs[a].count += 1
+                    continue
+                }
+                let src = srcs[a].to_u64()
+                let st = ((types >> (src << 3u64)) & 0xffu64).to_u8()
+                if st == 0u8 { continue }
+                if st == 7u8 || st >= 10u8 { return .None }
+                let w = serial_width_1b(st)
+                let v = page_int_inline(page, offs[src].to_u64(), st, w)
+                if !int_acc_step(mut regs[a], op, v) { return .None }
+            }
+            at += 1
+        }
+        if past { break }
+        c.frames[top].at = end
+    }
+    let buckets = new_buckets_with_key(hash_key)
+    let aggs: Vec<AggState> = Vec.with_capacity(n_terms)
+    for _ in 0..n_terms { aggs.push(AggState {}) }
+    buckets.groups.push(Group { aggs, rowid: 0, missing: true })
+    release_terms(regs, n_terms, mut buckets.groups[0])
+    let results = Results { rows: [], distinct: std.SecureMap.with_key<Vec<u8>, u8>(hash_key), cap: topk_cap(q), win: WinBuf { hash_key } }
+    let acc = Acc { results, buckets, header: mode.header, tmp: std.bytes.Bytes.new(), plan_index: index_name_for_root(s, ix.root) }
+    .Some(finish(q, t, index_plan(ix), mode, move acc, mut rel, mut out)?)
+}
+
 /// Counts index entries matching a single-phase equality or range without
-/// fetching table rows. Rejects two-phase plans with `Error.Unsupported`.
-/// Callers must gate use on trusted secondary-index consistency.
+/// fetching table rows. On trusted leaf pages, checks the leaf endpoints and
+/// binary-searches the final leaf's upper bound via `index_cmp_local` instead
+/// of decoding every interior entry. Rejects two-phase plans with
+/// `Error.Unsupported`. Callers must gate use on trusted secondary-index
+/// consistency.
 priv fn count_index_eq(mut p: Pager, plan: IndexPlan, lits: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
     if has_second_phase(plan) { fail Error.Unsupported }
+    let eff = plan_for_phase(plan, 0)
+    let c = IndexCursor.open_borrowed(p, plan.root, .Some(eff))
+    let u = usable(p)
     let total = 0u64
-    scan_rowid_index(mut p, plan, lits, |_, _| {
-        if total == std.i64.MAX.to_u64() { fail Error.IntegerOverflow }
-        total += 1
-        true
-    })?
+    let max_total = std.i64.MAX.to_u64()
+    while c.next(mut p, lits)? is .Some(first) {
+        let top = c.frames.len() - 1
+        let h = c.frames[top].layout
+        let is_leaf = h.kind == PAGE_LEAF_INDEX && !c.exhausted
+        let borrowed: Option<Ticket> = if c.frames[top].bytes.len() == 0 {
+            let hint: ReadHint = if eff.access is .All { .Scan } else { .Seek }
+            let t = ensure_ticket(mut p, mut c.frames[top], hint)?
+            if p.phase is .Opening || p.phase is .Poisoned { fail Error.Corrupt }
+            .Some(t)
+        } else { .None }
+        if is_leaf && first + 1 < h.count && borrowed is .Some(t) {
+            let page = slot_bytes(p.pool, t.slot)[0..u]
+            match index_cmp_local(h, page, first, eff.access, lits)? {
+                .Some(.Greater) => break,
+                .Some(.Less) => fail Error.Corrupt,
+                .Some(.Equal) => {
+                    let last = h.count - 1
+                    match index_cmp_local(h, page, last, eff.access, lits)? {
+                        .Some(.Equal) => {
+                            let add = h.count - first
+                            if add > max_total - total { fail Error.IntegerOverflow }
+                            total += add
+                            c.frames[top].at = h.count
+                            continue
+                        }
+                        .Some(.Greater) => {
+                            let lo = first + 1
+                            let hi = last
+                            let spill = false
+                            while lo < hi {
+                                let mid = (lo + hi) >> 1
+                                match index_cmp_local(h, page, mid, eff.access, lits)? {
+                                    .Some(.Greater) => hi = mid,
+                                    .Some(.Equal) => lo = mid + 1,
+                                    .Some(.Less) => fail Error.Corrupt,
+                                    .None => { spill = true; break }
+                                }
+                            }
+                            if !spill {
+                                let add = lo - first
+                                if add > max_total - total { fail Error.IntegerOverflow }
+                                total += add
+                                break
+                            }
+                        }
+                        .Some(.Less) => fail Error.Corrupt,
+                        .None => (),
+                    }
+                }
+                .None => (),
+            }
+        }
+        let end = if is_leaf { h.count } else { first + 1 }
+        let at = first
+        let past = false
+        while at < end {
+            let payload = if borrowed is .Some(t) {
+                let page = slot_bytes(p.pool, t.slot)[0..u]
+                let cell = index_cell(page, h, at)?
+                if cell.local != cell.total {
+                    c.frames[top].bytes = take_page(p, t, mut c.spare)?
+                    borrowed = .None
+                    continue
+                }
+                page[cell.payload_off..(cell.payload_off + cell.total)]
+            } else {
+                let page = c.frames[top].bytes.view_range(0, u)
+                let cell = index_cell(page, h, at)?
+                if cell.local == cell.total {
+                    page[cell.payload_off..(cell.payload_off + cell.total)]
+                } else {
+                    assemble_upto(mut p, page, cell.payload_off, cell.total, cell.local, cell.total, mut c.scratch)?
+                    c.scratch.view_of()
+                }
+            }
+            let (ord, id) = index_entry(payload, eff, lits, mut c.rec)?
+            if ord is .Greater { past = true; break }
+            if ord is .Less { fail Error.Corrupt }
+            let .Some(_) = id else { fail Error.Corrupt }
+            if total == max_total { fail Error.IntegerOverflow }
+            total += 1
+            at += 1
+        }
+        if past { break }
+        c.frames[top].at = at
+    }
     total
 }
 

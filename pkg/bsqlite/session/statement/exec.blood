@@ -627,6 +627,7 @@ priv fn retire_statement(mut family: Option<StatementFamily>) {
 }
 
 priv fn rebind(mut s: Session, mut st: Statement, form: ReadForm) needs { std.sys.Fs } fails { Error } {
+    if st.cells.len() != 0 { st.cells.clear() }
     let saved_clock = save_sql_clock(s.pager)
     defer restore_sql_clock(mut s.pager, saved_clock)
     let next = prepare_sql_checked(mut s, st.plan.source, form)?
@@ -641,6 +642,7 @@ priv fn rebind(mut s: Session, mut st: Statement, form: ReadForm) needs { std.sy
 /// the full bound cursor; retain it for subsequent resets under this stamp.
 priv fn promote_read(mut s: Session, mut st: Statement) -> StepResult needs { std.sys.Fs } fails { Error } {
     // Also calls rebind without a schema change; causes one harmless shim metadata refresh.
+    if st.cells.len() != 0 { st.cells.clear() }
     rebind(mut s, mut st, .Framed)?
     let _ = start_stmt_plan(mut s, mut st)?
     resume_stmt_plan(mut s, mut st)?
@@ -903,7 +905,11 @@ priv fn step_owned_in(mut st: Statement, mut db: Database, skip_fast_dml: bool) 
         stop_stmt_read(mut db.session, mut st)
     }
     if st.state is .SingleRow { st.single = .Null }
-    if st.cells.len() != 0 { st.cells.clear() }
+    if result is .Err(_) {
+        if st.cells.len() != 0 { st.cells.clear() }
+    } else {
+        recycle_stmt_cells(mut st)
+    }
     st.clock = .None
     st.eager_done = false
     if !was_ready { leave_activity(mut db, mut st) }
@@ -952,6 +958,18 @@ priv fn reset_statement(mut st: Statement, mut db: Database) needs { std.sys.Fs 
     reset_on_owner(mut st, mut db)?
 }
 
+@inline
+priv fn recycle_stmt_cells(mut st: Statement) {
+    if st.cells.len() == 0 { return }
+    if st.plan.body is .Point {
+        for v in mut st.cells {
+            if binding_bytes(v) > 4096 { v = .Null }
+        }
+        return
+    }
+    st.cells.clear()
+}
+
 priv fn reset_on_owner(mut st: Statement, mut db: Database) needs { std.sys.Fs } fails { Error } {
     flush_range_buf(mut db.session, mut st)
     let previous = st.state
@@ -959,7 +977,11 @@ priv fn reset_on_owner(mut st: Statement, mut db: Database) needs { std.sys.Fs }
     st.failed_ext = 0i32
     clear_pager_err(mut db.session.pager)
     if st.state is .SingleRow { st.single = .Null }
-    if st.cells.len() != 0 { st.cells.clear() }
+    if previous is .Failed(_) {
+        if st.cells.len() != 0 { st.cells.clear() }
+    } else {
+        recycle_stmt_cells(mut st)
+    }
     st.clock = .None
     st.eager_done = false
     let completed = try {

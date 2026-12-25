@@ -543,15 +543,32 @@ priv fn emit_range_fields(fast: FastRange, payload: [u8], rowid: i64, cap: u64, 
 /// 1-byte header with 1-byte serial types, avoiding zero-initializing
 /// the 648-byte `LocalFields` struct. Returns `false` with `cells` untouched on
 /// any other record shape or error so `point_cells` runs the general path.
+@inline
+priv fn point_store_val(mut cells: Vec<OwnedVal>, k: u64, reuse: bool, move v: OwnedVal) {
+    if reuse { cells[k] = move v } else { cells.push(move v) }
+}
+
+@inline
+priv fn point_store_bytes(mut cells: Vec<OwnedVal>, k: u64, reuse: bool, src: [u8], is_text: bool) {
+    if reuse {
+        write_binding_bytes_slot(mut cells[k], src, is_text)
+        return
+    }
+    let raw = own_bytes(src)
+    cells.push(if is_text { .Text(move raw) } else { .Blob(move raw) })
+}
+
 @overflow(wrap)
 priv fn point_cells_fast(plan: FastPoint, payload: [u8], rowid: i64, mut cells: Vec<OwnedVal>) -> bool fails { Error } {
     if plan.count > 8u64 || plan.need > 8u64 { return false }
+    let reuse = cells.len() == plan.count
+    if !reuse && cells.len() != 0 { cells.clear() }
     if plan.need == 0u64 {
         let bytes = 0u64
         for k in 0..plan.count {
             match plan.fields[k] {
-                .Rowid => { charge(mut bytes, 32u64)?; cells.push(.Int(rowid)) }
-                .Stored { slot: _, affinity: _ } => { charge(mut bytes, 32u64)?; cells.push(.Null) }
+                .Rowid => { charge(mut bytes, 32u64)?; point_store_val(mut cells, k, reuse, .Int(rowid)) }
+                .Stored { slot: _, affinity: _ } => { charge(mut bytes, 32u64)?; point_store_val(mut cells, k, reuse, .Null) }
             }
         }
         return true
@@ -583,33 +600,32 @@ priv fn point_cells_fast(plan: FastPoint, payload: [u8], rowid: i64, mut cells: 
     let data = 0u64
     for k in 0..plan.count {
         match plan.fields[k] {
-            .Rowid => { charge(mut bytes, 32u64)?; cells.push(.Int(rowid)) }
+            .Rowid => { charge(mut bytes, 32u64)?; point_store_val(mut cells, k, reuse, .Int(rowid)) }
             .Stored { slot, affinity } => {
                 if slot >= fcount {
                     charge(mut bytes, 32u64)?
-                    cells.push(.Null)
+                    point_store_val(mut cells, k, reuse, .Null)
                 } else {
                     let st = ((types >> (slot << 3u64)) & 0xffu64).to_u8()
                     let off = offs[slot].to_u64()
                     if st == 0u8 {
                         charge(mut bytes, 32u64)?
-                        cells.push(.Null)
+                        point_store_val(mut cells, k, reuse, .Null)
                     } else if st == 7u8 {
                         let f = std.f64.from_bits(std.bytes.load_u64_be(payload, off))
                         charge(mut bytes, 32u64)?
-                        cells.push(if std.f64.is_nan(f) { .Null } else { .Real(f) })
+                        point_store_val(mut cells, k, reuse, if std.f64.is_nan(f) { .Null } else { .Real(f) })
                     } else if st >= 12u8 {
                         let w = (st - 12u8).to_u64() >> 1u64
                         if w > MAX_BUFFERED_RECORD - data { fail Error.ResourceLimit }
                         data += w
                         charge(mut bytes, 32u64 + w)?
-                        let raw = own_bytes(payload[off..(off + w)])
-                        cells.push(if (st & 1u8) == 1u8 { .Text(move raw) } else { .Blob(move raw) })
+                        point_store_bytes(mut cells, k, reuse, payload[off..(off + w)], (st & 1u8) == 1u8)
                     } else {
                         let w = serial_width_1b(st)
                         let v = page_int_inline(payload, off, st, w)
                         charge(mut bytes, 32u64)?
-                        cells.push(if affinity is .Real { .Real(v.to_f64()) } else { .Int(v) })
+                        point_store_val(mut cells, k, reuse, if affinity is .Real { .Real(v.to_f64()) } else { .Int(v) })
                     }
                 }
             }
@@ -620,6 +636,7 @@ priv fn point_cells_fast(plan: FastPoint, payload: [u8], rowid: i64, mut cells: 
 
 priv fn point_cells(plan: FastPoint, payload: [u8], rowid: i64, mut cells: Vec<OwnedVal>) fails { Error } {
     if point_cells_fast(plan, payload, rowid, mut cells)? { return }
+    if cells.len() != 0 { cells.clear() }
     let f = LocalFields { count: 0, types: [0u64; 32], offs: [0u64; 32] }
     if plan.need > 0 { f.read(payload, plan.need)? }
     let bytes = 0u64

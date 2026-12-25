@@ -123,6 +123,14 @@ priv fn j_fast_skip_ws(b: [u8], mut at: u64, mut compact: bool) {
 priv fn j_fast_skip_str(b: [u8], start: u64, mut has_esc: bool) -> u64 {
     let n: u64 = b.len
     let i: u64 = start + 1
+    // Fast scalar prefix avoids AVX2 setup on short JSON keys/strings (<= 8 bytes).
+    let quick_end = std.num.min(i + 8, n)
+    while i < quick_end {
+        let c: u8 = b[i]
+        if c == '"' { return i + 1 }
+        if c == '\\' || c < 0x20u8 { break }
+        i += 1
+    }
     while i < n {
         i = j_find_str_stop(b, i, n, 34u8)
         if i >= n { return std.u64.MAX }
