@@ -144,15 +144,20 @@ priv fn mu_at(mut p: Pager, primary: TreeSpec, t: Table, defaults: [OwnedVal], c
 priv fn mu_require_at(
     mut p: Pager, t: Table, spec: TreeSpec, mut c: Cursor, expected: [u8], mut d: Decode,
 ) needs { std.sys.Fs } fails { Error } {
+    if !mu_matches_at(mut p, t, spec, mut c, expected, mut d)? { fail .Corrupt }
+}
+
+/// A missing or different entry is repairable. A read or decode error is not.
+priv fn mu_matches_at(
+    mut p: Pager, t: Table, spec: TreeSpec, mut c: Cursor, expected: [u8], mut d: Decode,
+) -> bool needs { std.sys.Fs } fails { Error } {
     let terms = spec.order.len().to_u32()
-    if !mu_seek_payload(mut p, spec, mut c, .Record(expected, terms), mut d)? { fail .Corrupt }
+    if !mu_seek_payload(mut p, spec, mut c, .Record(expected, terms), mut d)? { return false }
     let actual = d.bytes.view_of()
-    if mu_bytes(expected, actual) { return }
+    if mu_bytes(expected, actual) { return true }
     let ord = compare_split(spec, actual, expected, terms, mut d.left, mut d.right)?
-    if !(ord is .Equal) { fail .Corrupt }
-    let eq = spec.kind is .Secondary(_) &&
+    ord is .Equal && spec.kind is .Secondary(_) &&
         mu_certify_entry_eq(t, spec, expected, actual, mut d.left, mut d.right)?
-    if !eq { fail .Corrupt }
 }
 
 priv fn mu_require(mut p: Pager, t: Table, spec: TreeSpec, bytes: [u8], mut d: Decode) needs { std.sys.Fs } fails { Error } {

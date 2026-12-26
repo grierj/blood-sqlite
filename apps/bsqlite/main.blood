@@ -82,10 +82,16 @@ priv fn run(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sy
         return 2
     }
     let scratch = std.sys.temp_dir()
-    let res = if c.trusted == 1 {
-        bsqlite.execute_script_stdio_trusted(c.db, sql, c.header == 1, scratch)?
-    } else {
-        bsqlite.execute_script_stdio(c.db, sql, c.header == 1, scratch)?
+    let message: Option<str> = .None
+    let options = bsqlite.ScriptOptions { header: c.header == 1, trusted: c.trusted == 1 }
+    let res = bsqlite.execute_script_stdio_message(c.db, sql, scratch, options, mut message) catch {
+        e => {
+            if message is .Some(text) {
+                std.sys.Stdio.eprintln("bsqlite: $text")
+                return 1
+            }
+            fail e
+        }
     }
     if c.plan == 1 && (!(res.plan is .NoTable) || res.ran) {
         // `eprintln` writes the newline: the text must not carry a second one

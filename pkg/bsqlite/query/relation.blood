@@ -18,6 +18,7 @@ priv enum TempDescEntry { Off, Uncached(bool), Cached(SavedCte) }
 /// Scope slots hold one materialization per CTE. Multiple references bind
 /// distinct source numbers and can borrow the same rows.
 priv struct Scope {
+    priv consumers: Vec<DerivedUse> = [],
     priv tables: Vec<Relation>,
     priv bindings: Vec<CteBinding> = [],
     priv visible: Option<CteId> = .None,
@@ -1149,7 +1150,7 @@ priv fn prepare_sources(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, d
             q.sources[i].is_main_table = false
             store_table(mut env, tvf_description(q.sources[i].tvf_kind))?
         } else {
-            let (sid, is_main) = source_data(mut p, s, mut env, q.sources[i], i, depth)?
+            let (sid, is_main) = derived_source_data(mut p, s, mut env, q, i, depth)?
             q.sources[i].is_main_table = is_main
             sid
         }

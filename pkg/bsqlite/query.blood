@@ -339,6 +339,13 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
         }
         .None => if mode.exists_only { suppress_exists_projection(mut q) },
     }
+    let derived = mode.destination is .Typed && !env.describe_only && !(env.pass is .Describe) && !env.consumers.is_empty() &&
+        env.consumers[env.consumers.len() - 1].depth == mode.depth
+    if derived {
+        describe(q, t, mut rel)
+        let demand = try { env.consumers.pop()? } catch { _ => fail Error.Corrupt }
+        apply_derived_use(mut q, t, rel, move demand, env.hash_key)?
+    }
     check_between_bounds(t, q, scan_between_filter(s, t, q))?
     if q.defer_key_err && q.filter is .Some(fe) && expr_may_fail_mode(q, fe, t.cols, 0, false) {
         q.defer_filter = .Some(fe)
@@ -348,7 +355,7 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
     let last_vr: u64 = q.value_rows.len()
     let tail_row: u64 = 0
     if mode.destination is .Typed {
-        describe(q, t, mut rel)
+        if !derived { describe(q, t, mut rel) }
         if last_vr > 1 { tail_row = describe_values(q, !env.no_values_merge, mut rel) }
     }
     // Only a nested result needs the extra comparison vectors for sets and IN.

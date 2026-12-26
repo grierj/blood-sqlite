@@ -6,15 +6,11 @@ priv fn schema_edit(cat: Catalog, layout: Epoch, sql: str) -> SchemaEdit fails {
     if p.word("ALTER") {
         let ad = Ddl { b: sql, at: 0 }
         let _ = ad.accept("ALTER")
-        let is_add_col = false
-        if ad.accept("TABLE") {
-            if (try object_name(mut ad)) is .Ok(tt) {
-                let tn = span_text(sql, tt)
-                if cat.schema.fts_index(tn) is .Some || fts_is_shadow(cat.schema, tn) { fail Error.Unsupported }
-            }
-            if ad.accept("ADD") && !ad.is_word("CHECK") && !ad.is_word("CONSTRAINT") { is_add_col = true }
-        }
-        if !is_add_col && cat.objects is .Some(o) && o.triggers.len() != 0 { fail Error.Unsupported }
+        ad.expect("TABLE")?
+        let tn = span_text(sql, object_name(mut ad)?)
+        if cat.schema.fts_index(tn) is .Some || fts_is_shadow(cat.schema, tn) { fail Error.Unsupported }
+        let add_column = ad.accept("ADD") && !ad.is_word("CHECK") && !ad.is_word("CONSTRAINT")
+        if !add_column && !ad.is_word("RENAME") { check_alter_triggers(cat, tn)? }
         let lines = catalog_lines(cat)?
         let delta = plan_alter(cat, lines.view_of(), sql)?
         delta.stamp = layout
@@ -285,8 +281,18 @@ priv fn cancel_statement(mut s: Session, boundary: WriteBoundary) needs { std.sy
 /// FAIL retains the completed prefix, but can never override an immediate
 /// foreign-key error. ROLLBACK reaches the root even inside a savepoint.
 priv fn failed_change(mut s: Session, boundary: WriteBoundary) -> bool needs { std.sys.Fs } fails { Error } {
-    let flow = move s.rules.flow
-    s.rules.flow = .Continue
+    let flow = std.mem.replace(mut s.rules.flow, .Continue)
+    let accepted = unwind_change(mut s, boundary, flow)?
+    if s.pager.err_ext == EXT_CONSTRAINT_TRIGGER && flow is .Raise(action) {
+        match move action {
+            .Abort(msg) | .Fail(msg) | .Rollback(msg) => s.rules.flow = .Reported(move msg)
+            .Ignore => ()
+        }
+    }
+    accepted
+}
+
+priv fn unwind_change(mut s: Session, boundary: WriteBoundary, flow: TriggerFlow) -> bool needs { std.sys.Fs } fails { Error } {
     if s.pager.page_limit_hit { abort_page_limit(mut s)?; return false }
     if !(s.pager.phase is .Editing) { return false }
     if flow is .Raise(action) {
@@ -574,11 +580,17 @@ priv fn cached_change(mut s: Session, sql: str, header: bool, mut out: Output, t
     done
 }
 
+priv fn check_repair_statement(s: Session, sql: [u8], first: Token) fails { Error } {
+    if s.facts.repair_only && !tok_is(sql, first, "REINDEX") && !tok_is(sql, first, "ROLLBACK") {
+        fail Error.Corrupt
+    }
+}
+
 /// Run one statement of a script in order. Reads see the live head.
 priv fn execute_one(mut s: Session, sql: str, header: bool, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
-    clear_pager_err(mut s.pager)
+    clear_statement_error(mut s)
     let done = ss_execute(mut s, sql, header, mut out, .None)?
-    clear_pager_err(mut s.pager)
+    clear_statement_error(mut s)
     done
 }
 
@@ -620,6 +632,7 @@ priv fn ss_execute(mut s: Session, sql: str, header: bool, mut out: Output, scan
     } else {
         ensure_fresh_session(mut s)?
     }
+    check_repair_statement(s, b, t)?
     stamp_sql_clock(mut s.pager)
     if is_read(b, t) {
         fts_flush(mut s)?
@@ -789,7 +802,7 @@ priv fn staged_outcome(move result: Result<Outcome, Error>, mut out: Output) -> 
 }
 
 priv fn run_statements(mut s: Session, sql: str, header: bool, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
-    clear_pager_err(mut s.pager)
+    clear_statement_error(mut s)
     let b: [u8] = sql
     let res = ss_none()
     let ran = false
@@ -801,12 +814,12 @@ priv fn run_statements(mut s: Session, sql: str, header: bool, mut out: Output) 
         ran = true
         let extent = sql_extent(b, start.off)?
         let end = extent.end
-        clear_pager_err(mut s.pager)
+        clear_statement_error(mut s)
         let result = try ss_execute(mut s, sql[start.off..end], header, mut out, .Some(insert_tail(extent, start.off)))
         res = staged_outcome(move result, mut out)?
         at = end + 1
     }
-    clear_pager_err(mut s.pager)
+    clear_statement_error(mut s)
     res.ran = ran
     res
 }
@@ -854,21 +867,38 @@ pub fn execute_script_in(path: str, sql: str, header: bool, fd: i32, scratch: st
 /// reader that hung up fails `BrokenPipe`. SQL dates use the UTC time the script starts,
 /// read once from `std.sys.Clock`.
 pub fn execute_script_stdio(path: str, sql: str, header: bool, scratch: str) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error } {
-    run_stdio(path, sql, header, scratch, false)?
+    let message: Option<str> = .None
+    execute_script_stdio_message(path, sql, scratch, ScriptOptions { header }, mut message)?
 }
 
 /// Trust secondary indexes and skip full writer admission for caller-vouched local files.
 pub fn execute_script_stdio_trusted(path: str, sql: str, header: bool, scratch: str) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error } {
-    run_stdio(path, sql, header, scratch, true)?
+    let message: Option<str> = .None
+    execute_script_stdio_message(path, sql, scratch, ScriptOptions { header, trusted: true }, mut message)?
 }
 
-priv fn run_stdio(path: str, sql: str, header: bool, scratch: str, trusted: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error } {
-    let .Some(s) = open_script(path, sql, scratch, trusted)? else { return ss_none() }
+/// Full writer admission is the default. Only trust caller-vouched files.
+@derive(Copy)
+pub struct ScriptOptions {
+    pub header: bool = false,
+    pub trusted: bool = false,
+}
+
+/// Like execute_script_stdio, retaining the trigger diagnostic before close.
+pub fn execute_script_stdio_message(path: str, sql: str, scratch: str, options: ScriptOptions, mut message: Option<str>) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error } {
+    message = .None
+    let header = options.header
+    let .Some(s) = open_script(path, sql, scratch, options.trusted)? else { return ss_none() }
     defer close_session(move s)
     s.pager.clock_wall_ns = .Some(std.sys.Clock.wall().ns)
     let out = Output.staged(scratch)
     defer out.release()
-    let res = run_statements(mut s, sql, header, mut out)?
+    let res = run_statements(mut s, sql, header, mut out) catch {
+        e => {
+            if e is .Constraint { message = trigger_message(s) }
+            fail e
+        }
+    }
     abort_session(mut s)?
     check_lease(s.pager)?
     out.publish_stdio()?

@@ -538,7 +538,6 @@ priv fn introspection_report(mut s: Session, op: PragmaOp, labels: bool, mut out
                         }
                         let ok = try {
                             mu_certify_verified(mut s.pager, cat, tid, spec, ix_entries, mut tw)?
-                            true
                         } catch {
                             Error.Corrupt => false
                             e => fail e

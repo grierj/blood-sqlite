@@ -488,7 +488,7 @@ priv fn bas_step_batch_with_db(mut child: AbiPrepared, w: u64, eff_max: u64, eag
     let need_bytes_direct = false
     let p0 = dbs[0].db.session.pager
     let pt_common = w > 0u64 && w <= 8u64 && eff_max >= 1u64 &&
-        p0.fast_paths && leased_owner(child.stmt, dbs[0].db) &&
+        p0.fast_paths && !dbs[0].db.session.facts.repair_only && leased_owner(child.stmt, dbs[0].db) &&
         child.stmt.state is .Ready && (child.stmt.plan.body is .Point | .Single)
     let is_private = p0.lease.scope is .PrivateVolume
     let pt_pinned = pt_common && (is_private ||

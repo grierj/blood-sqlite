@@ -2710,3 +2710,22 @@ test "guard_expr_may_fail preserves ExprWalk.GuardMayFail bounds and fail-closed
     assert guard_expr_may_fail(q, both, tv, 0)
     assert guard_expr_may_fail(q, both, p, MAX_EXPR_DEPTH - 1)
 }
+
+test "JSON positions count UTF-8 starts and virtual columns have BLOB affinity" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        assert connection_int(mut db, "SELECT json_error_position('{\"あ\":}')")? == 6
+        assert connection_int(mut db, "SELECT json_error_position('[\"😀\", x]')")? == 7
+        assert connection_int(mut db, "SELECT json_error_position('[1, x]')")? == 5
+        assert connection_int(mut db, "SELECT json_error_position('[\"😀\"]')")? == 0
+        assert connection_int(mut db, "SELECT json_error_position(CAST(x'5b228061222c785d' AS TEXT))")? == 6
+        assert connection_int(mut db, "SELECT json_error_position(CAST(x'5b22ff61222c785d' AS TEXT))")? == 7
+        let _ = db.exec("CREATE TABLE t(c TEXT); INSERT INTO t VALUES('3')")?
+        for func in ["json_each", "json_tree"] {
+            assert connection_int(mut db, "SELECT count(*) FROM t JOIN $func('[3,1]') AS j ON j.value=t.c")? == 0
+            assert connection_int(mut db, "SELECT count(*) FROM t JOIN $func('[3,\"3\"]') AS j ON t.c=j.value")? == 1
+            assert connection_int(mut db, "SELECT atom IN (SELECT c FROM t) FROM $func('[3]') WHERE type='integer'")? == 0
+        }
+    }
+}

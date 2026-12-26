@@ -1728,3 +1728,27 @@ test "trigger reads use OLD in membership tests and correlate with local SELECT 
             SELECT k FROM a ORDER BY rowid")? == "2\n1\n1\n3\n2\n"
     }
 }
+
+test "RAISE messages belong only to the failing statement" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE rooms(n INTEGER UNIQUE); INSERT INTO rooms VALUES(0); CREATE TRIGGER invalid BEFORE INSERT ON rooms WHEN new.n < 0 BEGIN SELECT RAISE(ABORT,'no such room'); END; CREATE TRIGGER full BEFORE INSERT ON rooms WHEN new.n > 3 BEGIN SELECT RAISE(FAIL,'room is full'); END; CREATE TRIGGER undo BEFORE INSERT ON rooms WHEN new.n=2 BEGIN SELECT RAISE(ROLLBACK,'cancelled'); END")?
+        assert (try db.exec("INSERT INTO rooms VALUES(-1)")) is .Err(.Constraint)
+        assert db.last_constraint_kind() == .Some(.Trigger)
+        assert db.last_error_message() == .Some("no such room")
+        assert (try db.exec_params("INSERT INTO rooms VALUES(?)", [.Int(4)])) is .Err(.Constraint)
+        assert db.last_constraint_kind() == .Some(.Trigger)
+        assert db.last_error_message() == .Some("room is full")
+        assert (try db.exec("INSERT INTO rooms VALUES(0)")) is .Err(.Constraint)
+        assert db.last_error_message() is .None
+        assert (try db.exec("BEGIN; INSERT INTO rooms VALUES(2)")) is .Err(.Constraint)
+        assert !db.is_in_transaction()
+        assert db.last_error_message() == .Some("cancelled")
+        let _ = db.query("SELECT 1")?
+        assert db.last_error_message() is .None
+        assert (try db.exec("INSERT INTO rooms VALUES(-1)")) is .Err(.Constraint)
+        assert (try db.query("SELECT bad FROM rooms")) is .Err
+        assert db.last_error_message() is .None
+    }
+}

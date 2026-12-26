@@ -6,6 +6,12 @@ namespace bsqlite
 priv enum SyntaxSource { Stored, Direct([OwnedVal]), Prepared([SlotUse]) }
 
 priv fn check_read_tree(sql: str, base: Option<u64>, source: SyntaxSource, depth: u64, mut statements: u64) fails { Error } {
+    check_read_sources(sql, base, source, depth, mut statements, "")?
+}
+
+/// A trigger dependency check also refuses any nested FROM source naming
+/// the table under edit. A stored table name is never empty.
+priv fn check_read_sources(sql: str, base: Option<u64>, source: SyntaxSource, depth: u64, mut statements: u64, excluded: str) fails { Error } {
     if depth > 16 || statements >= 128 { fail Error.ResourceLimit }
     statements += 1
     let q = match source {
@@ -13,11 +19,12 @@ priv fn check_read_tree(sql: str, base: Option<u64>, source: SyntaxSource, depth
         .Direct(params) => parse_bound(sql, params)?,
         .Prepared(uses) => parse_read(sql, [], .Some(SlotSource { uses, base }))?,
     }
-    for cte in q.ctes { check_read_tree(cte.sql, cte.base, source, depth + 1, mut statements)? }
-    for sub in q.subqueries { check_read_tree(sub.sql, sub.base, source, depth + 1, mut statements)? }
-    for arm in q.arms { check_read_tree(arm.sql, arm.base, source, depth + 1, mut statements)? }
+    for cte in q.ctes { check_read_sources(cte.sql, cte.base, source, depth + 1, mut statements, excluded)? }
+    for sub in q.subqueries { check_read_sources(sub.sql, sub.base, source, depth + 1, mut statements, excluded)? }
+    for arm in q.arms { check_read_sources(arm.sql, arm.base, source, depth + 1, mut statements, excluded)? }
     for src in q.sources {
-        if src.sql.len > 0 { check_read_tree(src.sql, src.base, source, depth + 1, mut statements)? }
+        if !excluded.is_empty() && name_eq(src.name, excluded) { fail Error.Unsupported }
+        if src.sql.len > 0 { check_read_sources(src.sql, src.base, source, depth + 1, mut statements, excluded)? }
     }
 }
 

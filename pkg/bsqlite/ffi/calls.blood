@@ -56,7 +56,9 @@ priv fn call_parent_live(handle: u64, call: ParentCall, sql: [u8], mut out: [u8]
         .Err(e) => {
             signal_poison(mut c.data[0].db)
             let active_busy = e is .Busy && c.data[0].db.session.pager.err_primary == ABI_BUSY
+            let message = c.data[0].db.last_error_message()
             let rc = record_pager_err(mut c.data[0].db.session.pager, mut c.data[0].last, mut c.data[0].meta, e)
+            if e is .Constraint && message is .Some(msg) { c.data[0].last = .Trigger(move msg) }
             if active_busy { c.data[0].meta.primary = ABI_BUSY; ABI_BUSY } else { rc }
         }
         .Ok(n) => {
@@ -109,10 +111,17 @@ priv fn record_child_err(mut c: AbiConnection, mut child: AbiPrepared, e: Error,
         meta_from_err(c.db.session.pager, e)
     }
     let active_busy = e is .Busy && meta.primary == ABI_BUSY
+    if e is .Constraint && was_failed && child.last is .Trigger(msg) {
+        c.last = .Trigger(msg.clone())
+    } else if e is .Constraint && c.db.last_error_message() is .Some(msg) {
+        child.last = .Trigger(msg.clone())
+        c.last = .Trigger(move msg)
+    } else {
+        child.last = .Error(e)
+        c.last = .Error(e)
+    }
     clear_pager_err(mut c.db.session.pager)
-    child.last = .Error(e)
     child.meta = meta
-    c.last = .Error(e)
     c.meta = meta
     if active_busy { ABI_BUSY } else { abi_code(e) }
 }
@@ -793,7 +802,7 @@ priv fn try_pop_range_buf(mut child: AbiPrepared) -> bool {
 
 @inline
 priv fn step_child_body(mut c: AbiConnection, mut child: AbiPrepared) -> (i32, StepGateMode) needs { std.sys.Fs, std.sys.Clock } {
-    let fast = c.db.session.pager.fast_paths
+    let fast = c.db.session.pager.fast_paths && !c.db.session.facts.repair_only
     let (status, mode): (i32, StepGateMode) = if child.stmt.state is .Done && fast && !(c.db.session.pager.phase is .Poisoned) {
         (ABI_DONE, .CheckKeep)
     } else if !leased_owner(child.stmt, c.db) {

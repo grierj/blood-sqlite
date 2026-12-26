@@ -227,6 +227,23 @@ pub fn Database.last_constraint_kind(db: Database) -> Option<ConstraintKind> {
     constraint_kind_of_ext(db.session.pager.err_ext)
 }
 
+/// The message supplied by a trigger's RAISE(ABORT, FAIL or ROLLBACK).
+/// Returns None for other failures and clears at the next statement.
+pub fn Database.last_error_message(db: Database) -> Option<str> {
+    trigger_message(db.session)
+}
+
+priv fn trigger_message(s: Session) -> Option<str> {
+    if s.pager.err_ext == EXT_CONSTRAINT_TRIGGER && s.rules.flow is .Reported(msg) { return .Some(msg.clone()) }
+    .None
+}
+
+@inline
+priv fn clear_statement_error(mut s: Session) {
+    clear_pager_err(mut s.pager)
+    if !(s.rules.flow is .Continue) { s.rules.flow = .Continue }
+}
+
 /// Override the connection's wall clock (UTC nanoseconds). Unset uses the
 /// deterministic fallback exposed by `clock_wall_ns`.
 pub fn Database.set_clock_wall_ns(mut db: Database, wall_ns: i64) {
@@ -315,7 +332,7 @@ priv fn step_idle(mut db: Database, plan: PreparedSql) needs { std.sys.Fs } fail
 /// script, the last transaction may span calls, even across a local ABORT.
 pub fn Database.exec(mut db: Database, sql: str) -> Outcome needs { std.sys.Fs } fails { Error } {
     errdefer signal_poison(mut db)
-    clear_pager_err(mut db.session.pager)
+    clear_statement_error(mut db.session)
     db_check_active_entry(mut db)?
     // A script may write: an EXCLUSIVE WAL lease proves its names first.
     if exclusive_wal(db.session.pager) { check_lease(db.session.pager)? }
@@ -339,7 +356,7 @@ pub fn Database.exec(mut db: Database, sql: str) -> Outcome needs { std.sys.Fs }
 /// multi-statement SQL, and arity mismatches with `Error.Usage`, and rejects
 /// more than 32,766 parameters with `Error.ResourceLimit`.
 pub fn Database.exec_params(mut db: Database, sql: str, params: [OwnedVal]) -> i64 needs { std.sys.Fs } fails { Error } {
-    clear_pager_err(mut db.session.pager)
+    clear_statement_error(mut db.session)
     if params.len > 32_766 { fail Error.ResourceLimit }
     let st = db.prepare(sql)?
     let ran = try {
@@ -448,7 +465,7 @@ priv fn returning_params_with_cap(
     params: [OwnedVal],
     max_retained: u64,
 ) -> RowSet needs { std.sys.Fs } fails { Error } {
-    clear_pager_err(mut db.session.pager)
+    clear_statement_error(mut db.session)
     if params.len > 32_766 { fail Error.ResourceLimit }
     let st = db.prepare(sql)?
     returning_stmt_with_cap(mut db, move st, params, max_retained)?
@@ -473,10 +490,12 @@ pub fn Database.returning(mut db: Database, sql: str) -> RowSet needs { std.sys.
 
 priv fn rollback_preserving_ext(mut db: Database) needs { std.sys.Fs } {
     let saved_ext = db.session.pager.err_ext
+    let saved_flow = std.mem.replace(mut db.session.rules.flow, .Continue)
     match (try db.exec("ROLLBACK")) {
         .Ok(_) | .Err(_) => (),
     }
     db.session.pager.err_ext = saved_ext
+    db.session.rules.flow = move saved_flow
 }
 
 /// Run `body` inside an explicit `BEGIN` transaction on `db`.
@@ -670,6 +689,7 @@ priv fn direct_read(mut p: Pager, schema: Schema, d: DirectRead, values: [OwnedV
 
 priv fn typed_query(mut db: Database, sql: str, params: [OwnedVal], mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
     ensure_fresh_session_in(mut db.session, db.shm.view_linear())?
+    if db.session.facts.repair_only { fail Error.Corrupt }
     fts_flush(mut db.session)?
     if db.session.pager.files.shm is .Some && db.shm.is_empty_linear() && db.shm_tried is .None { sync_shm_map(mut db) }
     fresh_catalog(mut db.session)?
@@ -703,7 +723,7 @@ priv fn sql_starts_with_pragma(sql: str) -> bool {
 
 priv fn pragma_query_params(mut db: Database, sql: str, params: [OwnedVal]) -> RowSet needs { std.sys.Fs } fails { Error } {
     if params.len != 0 {
-        clear_pager_err(mut db.session.pager)
+        clear_statement_error(mut db.session)
         fail Error.Usage
     }
     returning_params_with_cap(mut db, sql, params, MAX_RETAINED)?
@@ -732,7 +752,7 @@ pub fn Database.query_params(mut db: Database, sql: str, params: [OwnedVal]) -> 
         return pragma_query_params(mut db, sql, params)?
     }
     errdefer signal_poison(mut db)
-    clear_pager_err(mut db.session.pager)
+    clear_statement_error(mut db.session)
     db_check_active_entry(mut db)?
     let active = db.active_readers != 0 || db.active_writer != 0
     let saved_clock = save_sql_clock(db.session.pager)
@@ -760,13 +780,13 @@ pub fn Database.query(mut db: Database, sql: str) -> RowSet needs { std.sys.Fs }
 /// snapshot check succeed. The descriptor belongs to the caller and remains open, even on failure.
 pub fn Database.write_tsv_params(mut db: Database, sql: str, params: [OwnedVal], header: bool, fd: i32) -> Outcome needs { std.sys.Fs } fails { Error } {
     if sql_starts_with_pragma(sql) {
-        clear_pager_err(mut db.session.pager)
+        clear_statement_error(mut db.session)
         if fd < 0 { fail Error.Usage }
         let rs = pragma_query_params(mut db, sql, params)?
         return write_rowset_tsv(move rs, header, fd)?
     }
     errdefer signal_poison(mut db)
-    clear_pager_err(mut db.session.pager)
+    clear_statement_error(mut db.session)
     db_check_active_entry(mut db)?
     if fd < 0 { fail Error.Usage }
     let active = db.active_readers != 0 || db.active_writer != 0
@@ -778,6 +798,7 @@ pub fn Database.write_tsv_params(mut db: Database, sql: str, params: [OwnedVal],
         }
     }
     ensure_fresh_session_in(mut db.session, db.shm.view_linear())?
+    if db.session.facts.repair_only { fail Error.Corrupt }
     fts_flush(mut db.session)?
     if db.session.pager.files.shm is .Some && db.shm.is_empty_linear() && db.shm_tried is .None { sync_shm_map(mut db) }
     fresh_catalog(mut db.session)?

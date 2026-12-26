@@ -331,7 +331,15 @@ priv fn eval_json(q: Query, row: RowView, f: JsonFn, args: [ExprId], mut tmp: st
         let result = try j_parse(src.view_of())
         match result {
             .Ok(_) => return Val.Int(0),
-            .Err(.Sql { at }) => return Val.Int(at.to_i64() + 1),
+            .Err(.Sql { at }) => {
+                // Parser coordinates are bytes. SQLite counts character starts,
+                // including malformed leading bytes, before the offending byte.
+                let pos = 1i64
+                for i in 0..std.num.min(at, src.len()) {
+                    if (src[i] & 0xc0) != 0x80 { pos += 1 }
+                }
+                return Val.Int(pos)
+            },
             .Err(_) => return Val.Int(1),
         }
     }

@@ -6,7 +6,7 @@ namespace bsqlite
 priv struct CteId { priv raw: u64 }
 priv struct CteBody { priv head: CteId, priv sql: str, priv base: Option<u64>, priv columns: Vec<str> }
 priv enum CteState { Pending(CteBody), Described(CteBody), Resolving, Ready, ReadyOuter(CteBody) }
-priv struct CteBinding { priv name: str, priv next: Option<CteId>, priv table: u64, priv state: CteState, priv used_outer: bool = false, priv min_non_trig_depth: u32 = std.u32.MAX, priv min_outer_depth: u32 = std.u32.MAX }
+priv struct CteBinding { priv single_use: bool = false, priv name: str, priv next: Option<CteId>, priv table: u64, priv state: CteState, priv used_outer: bool = false, priv min_non_trig_depth: u32 = std.u32.MAX, priv min_outer_depth: u32 = std.u32.MAX }
 
 @derive(Copy)
 priv struct CteOuterMeta {
@@ -143,7 +143,10 @@ priv fn declare_ctes(mut q: Query, mut env: Scope) fails { Error } {
     if q.ctes.len() == 0 { return }
     if q.ctes.len() > 128 - env.statements { fail Error.ResourceLimit }
     let head = CteId { raw: env.bindings.len() + q.ctes.len() - 1 }
+    let sole = q.ctes.len() == 1 && q.sources.len() == 1 && q.subqueries.is_empty() && q.arms.is_empty()
     while (try q.ctes.pop()).ok() is .Some(cte) {
+        let single_use = sole && !cte.materialized && !q.sources[0].in_main &&
+            q.sources[0].sql.is_empty() && name_eq(cte.name, q.sources[0].name)
         let CommonTable { name, columns, sql, base, .. } = move cte
         // Reserve in the declaring query. A child's scratch tables go
         // away when it returns, but a CTE first used there must survive.
@@ -152,7 +155,7 @@ priv fn declare_ctes(mut q: Query, mut env: Scope) fails { Error } {
         let next = env.visible
         env.visible = .Some(CteId { raw: env.bindings.len() })
         let body = CteBody { head, sql, base, columns }
-        env.bindings.push(CteBinding { name, next, table, state: .Pending(move body) })
+        env.bindings.push(CteBinding { single_use, name, next, table, state: .Pending(move body) })
     }
 }
 

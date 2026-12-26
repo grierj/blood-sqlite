@@ -45,6 +45,12 @@ db.set_clock_wall_ns(std.sys.Clock.wall().ns)
 
 Controls: `BEGIN/COMMIT/ROLLBACK`, `SAVEPOINT/RELEASE/ROLLBACK TO` (up to 64 savepoints). Default `open*` constructors currently retain an all-zero hash key; call `*_with_key(..., key: std.crypto.SipKey)` with a key from `std.sys.Random` when querying untrusted data (HashDoS protection). `open_rw_trusted` / `open_writer_trusted` skip full B-tree/freelist admission and trust secondary indexes: caller-vouched local files only. `PRAGMA integrity_check` checks live B-trees and secondary indexes, not full freelist or page ownership (`prove_free`); use `Database.open_writer` when full verification is required.
 
+When full writer admission finds only secondary index order or uniqueness errors, or an out-of-order `WITHOUT ROWID` primary tree, the connection accepts only `REINDEX` and rollback. Other statements fail with `Error.Corrupt`. Run `REINDEX` to rebuild all indexes and clustered primary trees. A table or collation name selects matching trees. A targeted repair leaves the connection restricted until every index passes verification and the repair commits. Structural damage still prevents opening a writer.
+
+`Database.last_error_message()` returns the trigger's `RAISE` text as an `Option<str>` until the next statement. The CLI and `bsqlite_errmsg` report the same diagnostic. Schema edits other than `ADD COLUMN` are refused when a trigger belongs to the target table or references it in its guard or body.
+
+Simple views, FROM subqueries and single-use CTEs can skip unused projections and evaluate an outer filter before projecting values. Explicitly materialized CTEs retain eager evaluation. Filters stay outside limits, offsets, joins, grouping, distinct results and window computations.
+
 `PRAGMA max_page_count = N` limits growth on this connection. It returns the effective page limit, clamped between the current page count and 4,294,967,294. A nonpositive value reads the current limit. A write that exceeds it returns `Error.Full` and rolls back the transaction. The connection remains usable.
 
 Schema inspection supports `SELECT name FROM pragma_table_info(?, 'main') WHERE pk > 0 ORDER BY pk`. The same syntax works for `pragma_table_xinfo`, `pragma_index_list`, `pragma_index_info`, `pragma_index_xinfo` and `pragma_foreign_key_list`. The schema argument is optional. Use `pragma_database_list()` with no arguments.

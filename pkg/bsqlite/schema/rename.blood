@@ -115,10 +115,8 @@ priv fn resolve_objects(cat: Catalog, rows: [SchemaLine]) -> SqlObjects fails { 
         let refs = match entry.slot {
             .Table(table) => table_uses(cat.schema, table)?,
             .Index(index) => index_uses(cat.schema, cat.schema.indexes[index.raw])?,
-            // Trigger bodies need a pager-backed bind pass to track token spans;
-            // fail closed instead of emitting a delta with stale trigger SQL.
-            .Trigger => fail Error.Unsupported,
-            .View | .Virtual => continue,
+            // plan_rename has excluded dependent triggers before collecting spans.
+            .Trigger | .View | .Virtual => continue,
         }
         bind_uses(mut objects, ids.view_of(), entry.id, refs.view_of())?
     }
@@ -202,6 +200,7 @@ priv fn plan_rename(cat: Catalog, rows: [SchemaLine], table: TableId, part: RefP
             fail Error.Sql { at: 0 }
         }
     } else if shadows_rowid(t, name) { fail Error.Sql { at: 0 } }
+    check_alter_triggers(cat, t.name)?
     let objects = resolve_objects(cat, rows)?
     let ids = table_ids(objects)?
     let target = ids[table.raw]

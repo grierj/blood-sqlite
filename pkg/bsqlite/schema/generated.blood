@@ -310,7 +310,30 @@ priv fn compute_generated_cols(t: Table, mut row: WriteRow, mut tmp: std.bytes.B
     if !virtual_only {
         for ci in t.generated_order { row.vals[ci.to_u64()] = .Null }
     }
-    for ci in t.generated_order {
+    compute_generated_order(t, mut row, mut tmp, sql, t.generated_order.view_of(), virtual_only)?
+}
+
+/// Project only the virtual columns required for an index key or predicate.
+/// Walk the topological order backwards to include transitive dependencies.
+priv fn index_virtual_order(t: Table, spec: TreeSpec) -> Vec<u32> fails { Error } {
+    if t.generated_order.is_empty() { return [] }
+    let needed = Vec.filled(t.cols.len(), false)
+    for slot in spec.slots { if slot is .Column(c) { needed[c.raw] = true } }
+    let order: Vec<u32> = []
+    for k in 0..t.generated_order.len() {
+        let ci = t.generated_order[t.generated_order.len() - k - 1]
+        if !t.cols[ci].generated_virtual { continue }
+        if !needed[ci] && !(spec.partial is .Some(pred) && generated_dep(pred, ci)) { continue }
+        order.push(ci)
+        let .Some(gi) = generated_index_table(t, ci) else { fail Error.Corrupt }
+        for dep in generated_deps(t, t.generated[gi].query, ci) { needed[dep] = true }
+    }
+    order.reverse()
+    order
+}
+
+priv fn compute_generated_order(t: Table, mut row: WriteRow, mut tmp: std.bytes.Bytes, sql: SqlState, order: [u32], virtual_only: bool) fails { Error } {
+    for ci in order {
         if virtual_only && !t.cols[ci.to_u64()].generated_virtual { continue }
         let .Some(gi) = generated_index_table(t, ci) else { fail Error.Corrupt }
         let tuple = mu_tuple(t, row)?

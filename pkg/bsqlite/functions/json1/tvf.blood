@@ -31,19 +31,19 @@ priv fn j_tvf_describe_rel() -> Relation {
     let vis_names: [str; 8] = ["key", "value", "type", "atom", "id", "parent", "fullkey", "path"]
     let i: u64 = 0
     while i < 8 {
-        let c = result_column(vis_names[i].clone(), .None, .Binary, i + 1)
+        let c = result_column(vis_names[i].clone(), .Blob, .Binary, i + 1)
         if i == 1 { c.is_json_tvf_val = true }
         rel.cols.push(move c)
         rel.set_coll.push(.Some(.Binary))
         rel.in_coll.push(.Binary)
         i += 1
     }
-    let jcol = result_column("json", .None, .Binary, 9)
+    let jcol = result_column("json", .Blob, .Binary, 9)
     jcol.visibility = .Hidden
     rel.cols.push(move jcol)
     rel.set_coll.push(.Some(.Binary))
     rel.in_coll.push(.Binary)
-    let rcol = result_column("root", .None, .Binary, 10)
+    let rcol = result_column("root", .Blob, .Binary, 10)
     rcol.visibility = .Hidden
     rel.cols.push(move rcol)
     rel.set_coll.push(.Some(.Binary))

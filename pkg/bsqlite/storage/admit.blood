@@ -59,12 +59,16 @@ priv enum ClassWork { Same, Delta(ClassDelta), Active(Vec<Classes>), Unavailable
 priv struct Evidence {
     priv coverage: Vec<Coverage>, priv committed: Vec<Classes>, priv current: ClassWork,
     priv trusted: bool = false,
+    /// Ownership is proved, but only REINDEX may edit this snapshot.
+    priv repair_only: bool = false,
 }
 @derive(Copy)
 priv enum OwnerEdge { Root(TreeId), Child(TreeId, PageId), Overflow(PageId), Trunk, Free }
 @derive(Copy)
 priv struct Admission {
     pub claims: Claims,
+    priv allow_repair: bool = false,
+    priv damaged: bool = false,
 }
 
 /// Prefix equality for SQLite's reserved names (ASCII case folding only).
@@ -96,6 +100,7 @@ priv fn short_shape_slot(shape: u64) -> u64 {
 }
 
 priv struct RecordProof {
+    priv bad_order: bool = false,
     priv rec: Rec, priv header: std.bytes.Bytes, priv total: u64,
     priv last_row: Option<i64>, priv short: u64,
     /// Direct-mapped cache of proven short-row shapes (`short_shape != 0`)
@@ -173,10 +178,10 @@ priv fn proof_order(spec: TreeSpec, bytes: [u8], mut r: RecordProof) fails { Err
         if equal {
             let ord = admit_value_cmp(r.last_key[i], r.last_bytes.view_of(), v, bytes, term.coll)
             if !(ord is .Equal) {
-                if (ord is .Less) != (term.direction is .Asc) { fail Error.Corrupt }
+                if (ord is .Less) != (term.direction is .Asc) { r.bad_order = true }
                 equal = false
             } else if !has_null && spec.unique == .Terms((i + 1).to_u32()) {
-                fail Error.Corrupt
+                r.bad_order = true
             }
         }
         if v is .Text { off, len } { retain = std.num.max(retain, off.to_u64() + len.to_u64()) }
@@ -184,7 +189,11 @@ priv fn proof_order(spec: TreeSpec, bytes: [u8], mut r: RecordProof) fails { Err
         if v is .Int(x) && i < 8 { r.ints[i] = x } else { ints = false }
         if first { r.last_key.push(v) } else { r.last_key[i] = v }
     }
-    if equal { fail Error.Corrupt }
+    if equal {
+        // Duplicate primary keys are data loss, not an ordering repair.
+        if spec.kind is .Clustered { fail Error.Corrupt }
+        r.bad_order = true
+    }
     r.int_key = ints
     if retain != 0 {
         r.last_bytes.clear()
@@ -248,7 +257,7 @@ priv fn page_int(page: [u8], at: u64, t: u8) -> i64 {
 /// order, after an all-integer key. Returns false, having changed nothing,
 /// for any other record; then decides order exactly as proof_order does.
 @inline
-priv fn small_key(page: [u8], base: u64, len: u64, n: u64, desc: u64, unique: u64, mut r: RecordProof) -> bool fails { Error } {
+priv fn small_key(page: [u8], base: u64, len: u64, n: u64, desc: u64, unique: u64, mut r: RecordProof) -> bool {
     if !r.int_key || len <= n || page[base].to_u64() != n + 1 { return false }
     let cur = [0i64; 8]
     let at = base + n + 1
@@ -263,13 +272,14 @@ priv fn small_key(page: [u8], base: u64, len: u64, n: u64, desc: u64, unique: u6
         let x = cur[i]
         let y = r.ints[i]
         if x != y {
-            if (y < x) == ((desc >> i) & 1 == 1) { fail Error.Corrupt }
+            if (y < x) == ((desc >> i) & 1 == 1) { r.bad_order = true }
             r.ints = cur
             return true
         }
-        if unique == i + 1 { fail Error.Corrupt }
+        if unique == i + 1 { r.bad_order = true }
     }
-    fail Error.Corrupt
+    r.bad_order = true
+    true
 }
 
 /// A rowid row of at most sixteen fields with a one-byte header that stores
@@ -355,11 +365,11 @@ priv fn small_row(id: i64, page: [u8], base: u64, len: u64, required: u64, alias
 /// compiled by the sink. False means proof_record must check this one.
 @inline
 priv fn proof_small(rowid: Option<i64>, page: [u8], base: u64, len: u64, mut r: RecordProof,
-    mut sink: AdmitSink) -> bool fails { Error } {
+    mut sink: AdmitSink) -> bool {
     match sink.small {
         .None => false
         .Key(n, desc, unique) => {
-            let ok = small_key(page, base, len, n, desc, unique, mut r)?
+            let ok = small_key(page, base, len, n, desc, unique, mut r)
             if ok && sink.proof.active { admit_key_entry(mut sink.proof, r, page[base..(base + len)]) }
             ok
         }
@@ -784,7 +794,7 @@ priv fn proof_walk_in(
             // cell; after it, cells must wait for the page borrow to end.
             if cells.len() == 0 && layout_local(page, mut layout, mut pass, mut leaf)? {
                 let rowid: Option<i64> = if h.kind is .TableLeaf { .Some(leaf.rowid) } else { .None }
-                if !proof_small(rowid, page, leaf.body, leaf.total, mut r, mut sink)? {
+                if !proof_small(rowid, page, leaf.body, leaf.total, mut r, mut sink) {
                     let body = page[leaf.body..(leaf.body + leaf.total)]
                     proof_record(spec, rowid, body, leaf.total, mut r, mut sink)?
                 } else if h.kind is .TableLeaf && sink.small is .Row {
@@ -836,7 +846,15 @@ priv fn proof_walk_in(
         // Ascend past exhausted rightmost children. Consume exactly the
         // divider whose left subtree just finished, then visit its right.
         loop {
-            if path.len() == 0 { return entries }
+            if path.len() == 0 {
+                // Finish the entire walk even after an ordering fault. A bad
+                // pointer, record, rowid fence or overflow chain still fails.
+                if r.bad_order {
+                    if !a.allow_repair { fail Error.Corrupt }
+                    a.damaged = true
+                }
+                return entries
+            }
             let top = path.len() - 1
             let j = path[top].next
             if j == path[top].cells.len() {

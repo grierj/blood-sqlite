@@ -176,24 +176,29 @@ priv fn reindex_targets(cat: Catalog, name: Option<str>) -> Vec<(u64, TreeId)> f
         .Some(n) => collation(n),
         .None => .Unknown,
     }
-    if !(coll is .Unknown) {
-        for j in 0..cat.schema.indexes.len() {
-            let ix = cat.schema.indexes[j]
-            if !index_uses_coll(ix, coll) { continue }
-            let .Some(oi) = cat.schema.table_index(ix.table) else { fail Error.Corrupt }
-            targets.push((oi, ss_index_tree(cat, j)?))
+    // A WITHOUT ROWID table stores its records in the primary index.
+    // Rebuild it first so any secondary projection reads the ordered tree.
+    for i in 0..cat.tables.len() {
+        let tree = cat.tables[i].primary
+        let spec = cat.trees[tree.raw]
+        if !(spec.kind is .Clustered) { continue }
+        let wanted = name is .None
+        if coll is .Unknown {
+            if name is .Some(n) { wanted = name_eq(n, cat.schema.tables[i].name) }
+        } else {
+            for key in spec.order { if key.coll == coll { wanted = true } }
         }
-        return targets
+        if wanted { targets.push((i, tree)) }
     }
     for j in 0..cat.schema.indexes.len() {
         let ix = cat.schema.indexes[j]
         let .Some(oi) = cat.schema.table_index(ix.table) else { fail Error.Corrupt }
-        let wanted = if name is .Some(n) {
+        let wanted = if !(coll is .Unknown) { index_uses_coll(ix, coll) } else if name is .Some(n) {
             name_eq(ix.name, n) || name_eq(ix.table, n)
         } else { true }
         if wanted { targets.push((oi, ss_index_tree(cat, j)?)) }
     }
-    if name is .Some(n) {
+    if coll is .Unknown && name is .Some(n) {
         let known = targets.len() != 0 || cat.schema.table_index(n) is .Some
         if !known { fail Error.NotFound }
     }
@@ -229,23 +234,93 @@ priv fn reindex_control(mut s: Session, name: Option<str>) needs { std.sys.Fs } 
         .None => fail Error.Corrupt,
     }
     if targets.len() == 0 { return }
-    let boundary = begin_statement(mut s)?
+    let repairing = s.facts.repair_only
+    let boundary = if repairing {
+        // No explicit transaction is admitted in repair mode. The lock
+        // above pins the exact snapshot checked by writer admission.
+        if in_transaction(s.pager) { fail Error.Corrupt }
+        begin(mut s.pager, .Auto)?
+        WriteBoundary.Automatic
+    } else { begin_statement(mut s)? }
+    let clean = false
     let floor = s.pager.work.spool_top
     let changed = try {
         let .Some(cat) = s.catalog else { fail Error.Corrupt }
         ss_format_schema(mut s.pager)?
         for target in targets {
             let spec = cat.trees[target.1.raw]
-            clear_index_cells(mut s.pager, spec)?
-            ss_build_index(mut s.pager, cat, target.0, target.1, mut s.work, mut s.tree)?
+            if spec.kind is .Clustered {
+                rebuild_cluster(mut s.pager, cat, spec, mut s.tree)?
+            } else {
+                clear_index_cells(mut s.pager, spec)?
+                ss_build_index(mut s.pager, cat, target.0, target.1, mut s.work, mut s.tree)?
+            }
+            rewind_spool(mut s.pager.work, floor)
         }
         ss_bump_cookie(mut s.pager)?
-        s.catalog = .Some(ss_writer_catalog_with_key(mut s.pager, s.hash_key)?)
+        let next = ss_writer_catalog_with_key(mut s.pager, s.hash_key)?
+        if repairing {
+            clean = repaired_indexes(mut s.pager, next, mut s.tree)?
+            if !clean && name is .None { fail Error.Corrupt }
+        }
+        s.catalog = .Some(move next)
         s.facts.current = .Unavailable
     }
     reset_work_to(mut s.pager.work, mut s.work, floor)
     if changed is .Err(e) { let _ = failed_change(mut s, boundary)?; fail e }
     accept_statement(mut s, boundary)?
+    if repairing && clean {
+        // Publish evidence only after a successful commit. A targeted repair
+        // that left another bad tree must stay restricted.
+        let stamp = Coverage.Exact(s.pager.schema_epoch, s.pager.mutation)
+        let .Some(cat) = s.catalog else { fail Error.Corrupt }
+        s.facts.coverage = Vec.filled(cat.schema.indexes.len(), stamp)
+        s.facts.repair_only = false
+    }
+}
+
+/// Stage complete physical records (including promoted cells and overflow)
+/// before freeing a single page. No decoding/re-encoding of non-key fields.
+priv fn rebuild_cluster(mut p: Pager, cat: Catalog, spec: TreeSpec, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let rows = sort_new(.BuildKeys)
+    let c = open_cursor(p, spec, .Current, .Asc)
+    let seq = 0u64
+    let at = first(mut p, spec, mut c)?
+    while at is .Some(pos) {
+        let data = payload_at(mut p, spec, c, pos)?
+        load_payload(mut p, .Current, data, mut tmp.decode.bytes)?
+        sort_add(mut p.work, mut rows, cat, spec.id, .Add, seq, tmp.decode.bytes.view_of())?
+        seq += 1
+        at = advance(mut p, spec, mut c, mut tmp.decode)?
+    }
+    sort_seal(mut p.work, mut rows, cat)?
+    clear_index_cells(mut p, spec)?
+    build_sorted(mut p, spec, mut rows, mut tmp)?
+}
+
+priv fn repaired_indexes(mut p: Pager, cat: Catalog, mut tmp: TreeWork) -> bool needs { std.sys.Fs } fails { Error } {
+    let a = Admission { claims: Claims { count: 0 }, allow_repair: true }
+    let checked = try {
+        for i in 0..cat.tables.len() {
+            let rules = cat.tables[i]
+            let primary = cat.trees[rules.primary.raw]
+            if primary.kind is .Clustered {
+                let sink = primary_sink(primary, cat.schema.tables[i], rules)?
+                let _ = proof_walk_in(mut p, mut a, primary, mut sink, true)?
+            }
+            for tree in rules.secondaries {
+                let ix = cat.trees[tree.raw]
+                let sink = secondary_sink(ix, cat.schema.tables[i], rules)
+                let count = proof_walk_in(mut p, mut a, ix, mut sink, true)?
+                if !a.damaged && !mu_certify_verified(mut p, cat, TableId { raw: i.to_u32() }, ix, count, mut tmp)? {
+                    a.damaged = true
+                }
+            }
+        }
+    }
+    try { finish_claims(mut p.work, mut a.claims)? } catch { e => { p.phase = .Poisoned; fail e } }
+    if checked is .Err(e) { fail e }
+    !a.damaged
 }
 
 @derive(Copy)
@@ -852,6 +927,7 @@ priv fn ss_build_index(mut p: Pager, cat: Catalog, ti: u64, tree: TreeId, mut wo
     let c = open_cursor(p, primary, .Current, .Asc)
     let d = decode_new()
     let seq: u64 = 0
+    let order = index_virtual_order(t, spec)?
     let gbuf = std.bytes.Bytes.new()
     let pbuf = std.bytes.Bytes.new()
     let at = first(mut p, primary, mut c)?
@@ -861,7 +937,7 @@ priv fn ss_build_index(mut p: Pager, cat: Catalog, ti: u64, tree: TreeId, mut wo
         load_payload(mut p, .Current, data, mut d.bytes)?
         row.id = rowid
         ss_row_values(primary, t, defaults.view_of(), d.bytes.view_of(), rowid, mut d.left, mut row.vals)?
-        compute_virtual_row(t, mut row, mut gbuf, live_sql(p))?
+        compute_generated_order(t, mut row, mut gbuf, live_sql(p), order.view_of(), true)?
         if partial_match(spec, t, row, mut pbuf)? {
             put_record(row.vals.view_of(), rowid, spec.slots.view_of(), mut work.key_buf.bytes)?
             sort_add(mut p.work, mut rows, cat, tree, .Add, seq, work.key_buf.bytes.view_of())?

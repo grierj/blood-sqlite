@@ -151,7 +151,7 @@ test "DROP COLUMN validates trigger guards and bodies and RENAME fails closed wi
             let db = Database.open_writer("/db-trig-drop", "")?
             defer Database.close(move db)
             let _ = db.exec("CREATE TABLE t(a INT, b INT, c INT, d INT); CREATE TABLE other(x INT); CREATE TABLE t_sel(a INT, b INT); CREATE TABLE log(x INT); CREATE TRIGGER tr_new AFTER INSERT ON t BEGIN INSERT INTO log VALUES(NEW.a); END; CREATE TRIGGER tr_when AFTER DELETE ON t WHEN OLD.b > 0 BEGIN INSERT INTO log VALUES(1); END; CREATE TRIGGER tr_sel AFTER INSERT ON other BEGIN INSERT INTO log SELECT a FROM t_sel; END")?
-            // schema_edit still conservatively refuses non-ADD ALTER TABLE with triggers.
+            // The public path refuses changes on the trigger owner.
             assert (try db.exec("ALTER TABLE t DROP COLUMN c")) is .Err(.Unsupported)
             let before = db.session.layout
             let old = std.sys.Fs.read("/db-trig-drop")?
@@ -327,5 +327,29 @@ test "failed index build and savepoint rollback discard incremental bindings" {
         let _ = db.exec("ROLLBACK TO s; RELEASE s; CREATE INDEX ix ON t(v); COMMIT")?
         assert connection_int(mut db, "SELECT count(*) FROM sqlite_schema WHERE name='extra'")? == 0
         assert connection_int(mut db, "SELECT count(*) FROM t INDEXED BY ix WHERE v=7")? == 2
+    }
+}
+
+test "ALTER allows unrelated triggers and rejects owner, mutation, WHEN and nested read dependencies" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(a,b); CREATE TABLE o(t); CREATE TRIGGER tr AFTER INSERT ON o WHEN new.t > 0 BEGIN SELECT 't'; END; ALTER TABLE t RENAME COLUMN a TO c; ALTER TABLE t DROP COLUMN b; ALTER TABLE t RENAME TO x; INSERT INTO x VALUES(7)")?
+        assert connection_int(mut db, "SELECT c FROM x")? == 7
+        assert (try db.exec("ALTER TABLE o RENAME TO y")) is .Err(.Unsupported)
+        for body in [
+            "WHEN EXISTS(SELECT 1 FROM main.[X]) BEGIN SELECT 1",
+            "BEGIN SELECT (SELECT c FROM x)",
+            "BEGIN SELECT (WITH c AS (SELECT c FROM x) SELECT * FROM c)",
+            "BEGIN SELECT (SELECT 1 UNION SELECT c FROM x)",
+            "BEGIN UPDATE x SET c=1",
+            "BEGIN INSERT INTO x VALUES(1)",
+            "BEGIN DELETE FROM x",
+        ] {
+            let _ = db.exec("CREATE TRIGGER dep AFTER INSERT ON o $body; END")?
+            assert (try db.exec("ALTER TABLE x RENAME COLUMN c TO d")) is .Err(.Unsupported)
+            assert (try db.exec("ALTER TABLE x DROP COLUMN c")) is .Err(.Unsupported)
+            let _ = db.exec("DROP TRIGGER dep")?
+        }
     }
 }

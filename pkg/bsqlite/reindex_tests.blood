@@ -1,0 +1,120 @@
+namespace bsqlite
+
+/// Change a key in place without disturbing cell sizes or the page layout.
+priv fn replace_reindex_key(mut image: Vec<u8>, start: u64, replacement: u8) -> u64 {
+    let hits = 0u64
+    for i in start..(image.len() - 3) {
+        if image.view_of()[i..(i + 4)].eq(b"mmmm") {
+            for j in i..(i + 4) { image[j] = replacement }
+            hits += 1
+        }
+    }
+    hits
+}
+
+test "REINDEX repairs secondary order and content, gating order-damaged opens through commit" {
+    provide { std.sys.MemFs } {
+        // 'a' breaks B-tree key order ('bbbb' > 'aaaa'), entering repair_only admission.
+        // 'n' keeps B-tree order ('bbbb' < 'nnnn' < 'zzzz') while mismatching table content,
+        // leaving coverage Unknown so open stays fast, writes fail closed, and REINDEX repairs it.
+        let patches: Vec<u8> = ['a', 'n']
+        for patch in patches {
+            {
+                let db = Database.open_rw("/seed")?
+                defer Database.close(move db)
+                let _ = db.exec("PRAGMA page_size=512; CREATE TABLE IF NOT EXISTS t(k TEXT, v INT); CREATE UNIQUE INDEX IF NOT EXISTS ix ON t(k); DELETE FROM t; INSERT INTO t VALUES('bbbb',1),('mmmm',2),('zzzz',3)")?
+            }
+            let img = std.sys.Fs.read("/seed")?
+            assert replace_reindex_key(mut img, 1024, patch) == 1
+            std.sys.Fs.write("/damaged", img)?
+            {
+                let db = Database.open_rw("/damaged")?
+                defer Database.close(move db)
+                assert db.session.facts.coverage[0] is .Unknown
+                if patch == 'a' {
+                    assert db.session.facts.repair_only
+                    for sql in ["INSERT INTO t VALUES('ffff',4)", "BEGIN", "DROP INDEX ix", "VACUUM", "SELECT * FROM t", "PRAGMA user_version=4"] {
+                        assert (try db.exec(sql)) is .Err(.Corrupt)
+                    }
+                    assert (try db.query("SELECT v FROM t WHERE k='mmmm'")) is .Err(.Corrupt)
+                    assert (try db.exec_params("UPDATE t SET v=?", [.Int(1)])) is .Err(.Corrupt)
+                    assert (try db.exec("REINDEX absent")) is .Err(.NotFound)
+                    assert db.session.facts.repair_only
+                } else {
+                    assert !db.session.facts.repair_only
+                    assert pt_integrity(mut db)? != "ok\n"
+                    assert (try db.exec("INSERT INTO t VALUES('ffff',4)")) is .Err(.Corrupt)
+                }
+                let _ = db.exec_params("REINDEX ix", [])?
+                assert !db.session.facts.repair_only
+                if patch == 'a' {
+                    assert db.session.facts.coverage[0] == .Exact(db.session.pager.schema_epoch, db.session.pager.mutation)
+                }
+                assert connection_int(mut db, "SELECT v FROM t WHERE k='mmmm'")? == 2
+                let _ = db.exec("INSERT INTO t VALUES('ffff',4)")?
+            }
+            let db = Database.open_rw("/damaged")?
+            defer Database.close(move db)
+            assert pt_integrity(mut db)? == "ok\n"
+        }
+    }
+}
+
+test "REINDEX includes clustered roots, DESC NOCASE, promoted records and overflow" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_rw("/seed")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(k TEXT,v INTEGER,body BLOB,PRIMARY KEY(k COLLATE NOCASE DESC,v)) WITHOUT ROWID; INSERT INTO t VALUES('bbbb',1,zeroblob(1500)),('mmmm',2,zeroblob(1700)),('zzzz',3,zeroblob(1900))")?
+            for i in 10..44 { let _ = db.exec("INSERT INTO t VALUES('ccc$i',$i,zeroblob(700))")? }
+        }
+        let img = std.sys.Fs.read("/seed")?
+        assert replace_reindex_key(mut img, 512, 'a') == 1
+        for sql in ["REINDEX", "REINDEX t", "REINDEX NOCASE"] {
+            std.sys.Fs.write("/damaged", img)?
+            let db = Database.open_rw("/damaged")?
+            defer Database.close(move db)
+            assert db.session.facts.repair_only
+            let _ = db.exec("REINDEX RTRIM")?
+            assert db.session.facts.repair_only
+            let _ = db.exec(sql)?
+            assert !db.session.facts.repair_only
+            assert pt_integrity(mut db)? == "ok\n"
+            assert connection_int(mut db, "SELECT count(*) FROM t")? == 37
+            assert connection_int(mut db, "SELECT length(body) FROM t WHERE k COLLATE NOCASE='AAAA' AND v=2")? == 1700
+            assert connection_int(mut db, "SELECT sum(length(body)) FROM t")? == 28900
+        }
+    }
+}
+
+test "repair admission still refuses rowid disorder, freelist defects and shared pages" {
+    provide { std.sys.MemFs } {
+        let img = branch_seed(2)?
+        img[3071] = 'r'
+        for at in [3587u64, 1535, 39] {
+            let broken = img.clone()
+            broken[at] = if at == 39 { 1 } else { 9 }
+            std.sys.Fs.write("/bad", broken)?
+            assert erg_open_rw_err("/bad") is .Some(.Corrupt)
+        }
+        let rows = ints_seed()
+        rows.copy_from_slice(527, b"\xb8\x01\xd1", 0, 3)
+        std.sys.Fs.write("/bad", test_bytes(rows.view_of()))?
+        assert erg_open_rw_err("/bad") is .Some(.Corrupt)
+    }
+}
+
+test "admission and REINDEX evaluate only virtual columns needed by the index" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_rw("/virtual")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(k INT, body TEXT, a INT AS (k+1), b INT AS (a*2)); INSERT INTO t(k,body) VALUES(2,'invalid'); CREATE INDEX by_b ON t(b) WHERE a>1; ALTER TABLE t ADD COLUMN x AS (json(body)) VIRTUAL")?
+        }
+        let db = Database.open_rw("/virtual")?
+        defer Database.close(move db)
+        assert !db.session.facts.repair_only
+        let _ = db.exec("REINDEX by_b")?
+        assert pt_integrity(mut db)? == "ok\n"
+    }
+}

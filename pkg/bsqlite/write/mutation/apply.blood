@@ -347,10 +347,10 @@ priv fn mu_has_dup_pk(primary: TreeSpec) -> bool fails { Error } {
 priv fn mu_certify_verified(
     mut p: Pager, cat: Catalog, table: TableId, ix: TreeSpec,
     expected_entries: u64, mut tmp: TreeWork,
-) needs { std.sys.Fs } fails { Error } {
+) -> bool needs { std.sys.Fs } fails { Error } {
     let primary = cat.trees[cat.tables[table.raw].primary.raw]
     let t = cat.schema.tables[table.raw]
-    if mu_certify_lockstep_fast(mut p, t, primary, ix, mut tmp)? { return }
+    if mu_certify_lockstep_fast(mut p, t, primary, ix, mut tmp)? { return true }
     if ix.order.len() == 0 { fail .Corrupt }
     let check_pk = mu_has_dup_pk(primary)?
     let pk_len = primary.order.len()
@@ -360,9 +360,16 @@ priv fn mu_certify_verified(
     let idx = open_cursor(p, ix, .Current, .Asc)
     let count: u64 = 0
     let pbuf = std.bytes.Bytes.new()
+    let order = index_virtual_order(t, ix)?
+    let gbuf = std.bytes.Bytes.new()
+    let row = WriteRow { id: 0, vals: [] }
     let at = first(mut p, primary, mut src)?
     while at is .Some(pos) {
-        let row = mu_at(mut p, primary, t, defaults.view_of(), src, pos, mut tmp.decode)?
+        if primary.kind is .Rowids { row.id = place_rowid(mut p, primary, src, pos)? }
+        let data = payload_at(mut p, primary, src, pos)?
+        load_payload(mut p, .Current, data, mut tmp.decode.bytes)?
+        ss_row_values(primary, t, defaults.view_of(), tmp.decode.bytes.view_of(), row.id, mut tmp.decode.left, mut row.vals)?
+        compute_generated_order(t, mut row, mut gbuf, SqlState {}, order.view_of(), true)?
         if check_pk {
             // `ss_row_values` keeps the last slot per column; confirm the
             // re-encoded PK still matches so probing stays injective.
@@ -377,12 +384,12 @@ priv fn mu_certify_verified(
         }
         if partial_match(ix, t, row, mut pbuf)? {
             encode_record_into(row, ix.slots.view_of(), mut tmp.out)?
-            mu_require_at(mut p, t, ix, mut idx, tmp.out.bytes.view_of(), mut tmp.decode)?
+            if !mu_matches_at(mut p, t, ix, mut idx, tmp.out.bytes.view_of(), mut tmp.decode)? { return false }
             count += 1
         }
         at = advance(mut p, primary, mut src, mut tmp.decode)?
     }
-    if count != expected_entries { fail .Corrupt }
+    count == expected_entries
 }
 
 // Amortize unproved UNIQUE misses in a batch. One bounded external sort

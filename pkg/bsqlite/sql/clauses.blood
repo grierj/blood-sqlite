@@ -571,13 +571,12 @@ priv fn parse_ctes(mut p: Parser, mut q: Query) fails { Error } {
         for c in q.ctes { if name_eq(c.name, name) { fail Error.Sql { at: p.peek().off } } }
         let columns: Vec<str> = if p.punct('(') { ident_list(mut p)? } else { [] }
         p.expect("AS")?
-        // Both hints allow a materialized result. Reuse one relation per name.
-        if p.consume("NOT") { p.expect("MATERIALIZED")? }
-        else { let _ = p.consume("MATERIALIZED") }
+        let materialized = if p.consume("NOT") { p.expect("MATERIALIZED")?; false }
+            else { p.consume("MATERIALIZED") }
         p.expect_punct('(')?
         let base = fragment_base(p, p.peek().off)
         let sql: str = p.nested()?
-        q.ctes.push(CommonTable { name, columns, sql, base })
+        q.ctes.push(CommonTable { name, columns, sql, base, materialized })
         if !p.punct(',') { break }
         p.pos += 1
     }

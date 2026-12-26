@@ -508,3 +508,11 @@ test "trusted read-only scripts use the secondary index for count" {
             "plan: secondary index equality probe (tk)\nplan: count(*) by counting b-tree cells (tk)\n"
     }
 }
+
+test "CLI shows the trigger's RAISE message and discards staged rows" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        assert exec_words([":memory:", "CREATE TABLE t(x); CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT RAISE(ABORT,'no stock'); END; SELECT 1; INSERT INTO t VALUES(0)"]) == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "bsqlite: no stock\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}

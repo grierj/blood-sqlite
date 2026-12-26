@@ -14,7 +14,8 @@ priv struct EventFrame {
     priv internal: bool = false,
 }
 priv enum RaiseAction { Ignore, Fail(str), Abort(str), Rollback(str) }
-priv enum TriggerFlow { Continue, Raise(RaiseAction) }
+/// After unwind, retain just the diagnostic in the same statement slot.
+priv enum TriggerFlow { Continue, Raise(RaiseAction), Reported(str) }
 @derive(Copy, Eq)
 priv enum EventStage { Before, Check, Apply, Actions, After, Done }
 priv struct EventResume {

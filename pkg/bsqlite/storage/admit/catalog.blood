@@ -157,6 +157,10 @@ priv fn admit_writer_trusted(mut p: Pager, mut facts: Evidence) needs { std.sys.
 
 /// Same as `admit_writer`, seeding internal schema maps with `hash_key`.
 priv fn admit_writer_with_key(mut p: Pager, mut facts: Evidence, hash_key: std.crypto.SipKey) -> Catalog needs { std.sys.Fs } fails { Error } {
+    admit_writer_mode(mut p, mut facts, hash_key, false)?
+}
+
+priv fn admit_writer_mode(mut p: Pager, mut facts: Evidence, hash_key: std.crypto.SipKey, allow_repair: bool) -> Catalog needs { std.sys.Fs } fails { Error } {
     if !(p.proof is .Needed) || !(p.phase is .Snapshot) || !writer_access(p.lease.access) ||
         p.edits.live is .Some || p.edits.heads.count != 0 { fail Error.Corrupt }
     p.observed.admissions += 1
@@ -166,7 +170,7 @@ priv fn admit_writer_with_key(mut p: Pager, mut facts: Evidence, hash_key: std.c
         head.header.write_version != head.header.read_version { fail Error.Unsupported }
     p.io.proof_run = .None
     p.proof = .Checking
-    let a = Admission { claims: Claims { count: 0 } }
+    let a = Admission { claims: Claims { count: 0 }, allow_repair }
     try { admit_snapshot_with_key(mut p, mut a, mut facts, hash_key)? } catch {
         e => {
             p.io.proof_run = .None
@@ -240,6 +244,10 @@ priv fn admit_snapshot_with_key(mut p: Pager, mut a: Admission, mut facts: Evide
     }
     prove_free(mut p, mut a)?
     close_admission(mut p, mut a)?
+    if a.damaged {
+        facts.repair_only = true
+        for slot in mut coverage { slot = .Unknown }
+    }
     facts.committed = move classes
     facts.coverage = move coverage
     cat

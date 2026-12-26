@@ -2015,3 +2015,23 @@ test "order_rows arena covers mixed types, collations, drain rollover, offset, a
         assert close_handle(db) == ABI_OK
     }
 }
+
+test "ABI errmsg preserves trigger text on exec and prepared step" {
+    provide { std.sys.MemFs } {
+        let db = api_open()?
+        defer { let _ = close_handle(db) }
+        assert api_exec(db, b"CREATE TABLE t(x); CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT RAISE(ABORT,'blocked'); END") == ABI_OK
+        let msg = [0u8; 64]
+        let n = 0u64
+        assert api_exec(db, b"INSERT INTO t VALUES(1)") == ABI_CONSTRAINT
+        assert c_bs_errmsg(db, mut msg, mut n) == ABI_OK && n == 7 && msg[0..n].eq(b"blocked")
+        let st = api_prepare(db, b"INSERT INTO t VALUES(1)")?
+        assert call_child(st, .Step) == ABI_CONSTRAINT
+        for handle in [db, st] {
+            assert c_bs_errmsg(handle, mut msg, mut n) == ABI_OK && n == 7 && msg[0..n].eq(b"blocked")
+        }
+        assert call_child(st, .Finish) == ABI_CONSTRAINT
+        assert api_exec(db, b"SELECT 1") == ABI_OK
+        assert c_bs_errmsg(db, mut msg, mut n) == ABI_OK && msg[0..n].eq(b"not an error")
+    }
+}

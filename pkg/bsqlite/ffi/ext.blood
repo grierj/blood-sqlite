@@ -444,6 +444,12 @@ priv fn fill_errinfo(last: AbiDiagnostic, meta: AbiErrMeta, mut primary: i32, mu
             err_offset = -1
             needed = abi_copy(b"index out of range", mut out)
         }
+        .Trigger(msg) => {
+            primary = meta.primary
+            extended = meta.ext
+            err_offset = meta.offset
+            needed = abi_copy(msg, mut out)
+        }
         .Error(e) => {
             primary = if meta.primary != 0 { meta.primary } else { abi_code(e) }
             extended = meta.ext

@@ -296,10 +296,12 @@ test "fast INSERT plans only plain shapes and leaves the rest to ordinary DML" {
         assert fi_plan(mut db, "INSERT INTO s VALUES(?1, ?2)")?
         assert fi_plan(mut db, "INSERT INTO c VALUES(?1, ?2)")?
         assert fi_plan(mut db, "INSERT INTO tr VALUES(?1, ?2)")?
+        // A healthy rowid table with an ordinary UNIQUE index supports fast INSERT.
+        assert fi_plan(mut db, "INSERT INTO u VALUES(?1, ?2)")?
         for sql in ["INSERT OR REPLACE INTO p VALUES(?1, ?2)", "INSERT INTO p VALUES(?1, ?2) RETURNING id",
                     "INSERT INTO p VALUES(?1, ?2 + 1)", "INSERT INTO p VALUES(?1, ?2), (?1 + 1, ?2)",
                     "INSERT INTO p VALUES(?1, ?2) ON CONFLICT(id) DO UPDATE SET v = 0", "INSERT INTO p SELECT ?1, ?2",
-                    "INSERT INTO ai VALUES(?1, ?2)", "INSERT INTO ck VALUES(?1, ?2)", "INSERT INTO u VALUES(?1, ?2)",
+                    "INSERT INTO ai VALUES(?1, ?2)", "INSERT INTO ck VALUES(?1, ?2)",
                     "INSERT INTO g(id, v) VALUES(?1, ?2)", "INSERT INTO ts(id, v) VALUES(?1, ?2)", "INSERT INTO wr VALUES(?1, ?2)",
                     "INSERT OR FAIL INTO p VALUES(?1, ?2)"] {
             assert !fi_plan(mut db, sql)?

@@ -4,8 +4,7 @@ namespace bsqlite
 // neither the database nor the prepared statement moves on a normal call.
 // Place small hot ABI metadata before the multi-kilobyte engine structs so
 // `parent`/`last` share the leading cache line of each cell.
-@derive(Copy)
-priv enum AbiDiagnostic { Good, Range, Error(Error) }
+priv enum AbiDiagnostic { Good, Range, Error(Error), Trigger(str) }
 @derive(Copy)
 priv struct AbiErrMeta { priv primary: i32 = 0, priv ext: i32 = 0, priv offset: i32 = -1 }
 @repr(C)
@@ -161,6 +160,7 @@ priv fn abi_message(last: AbiDiagnostic, mut out: [u8]) -> u64 {
         .Good => abi_copy(b"not an error", mut out),
         .Range => abi_copy(b"index out of range", mut out),
         .Error(e) => abi_copy(error_text(e), mut out),
+        .Trigger(msg) => abi_copy(msg, mut out),
     }
 }
 

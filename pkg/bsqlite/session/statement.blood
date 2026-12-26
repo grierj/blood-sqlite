@@ -594,6 +594,7 @@ priv fn prepare_sql_checked(mut s: Session, text: str, form: ReadForm) -> Prepar
     s.pager.real_clock = false
     defer { s.pager.real_clock = saved_real_clock }
     let first = lex_at(text, 0)
+    check_repair_statement(s, text, first)?
     if s.pager.fast_paths && form is .Compact && tok_is(text, first, "SELECT") {
         let syn = PointSyntax {}
         if parse_point_syntax(text, first, mut syn) {
@@ -806,7 +807,7 @@ priv struct PrepareEntry {
 
 @inline
 priv fn prepare_enter(mut db: Database) -> PrepareEntry needs { std.sys.Fs } fails { Error } {
-    clear_pager_err(mut db.session.pager)
+    clear_statement_error(mut db.session)
     if db_synthetic_busy(db) { db.session.pager.err_primary = ABI_BUSY; fail Error.Busy }
     let active = db.active_readers != 0 || db.active_writer != 0
     let saved_sql = db.session.pager.sql

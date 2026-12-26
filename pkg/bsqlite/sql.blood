@@ -226,6 +226,7 @@ pub struct CommonTable {
     pub name: str, pub columns: Vec<str>, pub sql: str, pub base: Option<u64> = .None,
     pub definition: str = "",
     pub body_at: u32 = 0,
+    priv materialized: bool = false,
 }
 
 @derive(Copy)

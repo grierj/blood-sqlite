@@ -1,0 +1,167 @@
+namespace bsqlite
+
+/// A single consumer can discard projections and push a deterministic
+/// predicate across a simple SELECT. Keep its original result description:
+/// the outer binder must still see every name, type and collation.
+priv struct DerivedUse {
+    priv depth: u64,
+    priv names: Vec<str>,
+    priv source: u32,
+    priv consumer: Query,
+}
+
+priv fn derived_use(q: Query, s: Schema, env: Scope, i: u64, depth: u64) -> Option<DerivedUse> {
+    if env.describe_only || env.pass is .Describe || env.tracking ||
+        !q.arms.is_empty() || !q.subqueries.is_empty() || q.outer is .Some || !q.sets.is_empty() { return .None }
+    let src = q.sources[i]
+    let main = false
+    let names: Vec<str> = []
+    if src.sql.is_empty() {
+        if !src.in_main && lookup_cte(env, src.name) is .Some(id) {
+            let binding = env.bindings[id.raw]
+            if !binding.single_use { return .None }
+            if binding.state is .Pending(body) { names = body.columns.clone() } else { return .None }
+        } else if s.view_index(src.name) is .Some(vi) {
+            names = s.views[vi].columns.clone()
+            main = true
+        } else { return .None }
+    }
+    let consumer = q.clone()
+    consumer.sources[i].is_main_table = main
+    .Some(DerivedUse { depth, names, source: i.to_u32(), consumer: move consumer })
+}
+
+priv fn derived_source_data(mut p: Pager, s: Schema, mut env: Scope, q: Query, i: u64, depth: u64) -> (u64, bool) needs { std.sys.Fs } fails { Error } {
+    let saved = env.consumers.len()
+    if derived_use(q, s, env, i, depth) is .Some(demand) { env.consumers.push(move demand) }
+    defer { env.consumers.truncate(saved) }
+    source_data(mut p, s, mut env, q.sources[i], i, depth)?
+}
+
+priv fn derived_node(mut q: Query, t: TableRef, node: ExprNode) -> ExprId fails { Error } {
+    let facts = expression_facts(q, t, node)?
+    let id = expr_id(q.exprs.len())
+    q.exprs.push(node)
+    q.facts.push(facts)
+    id
+}
+
+/// Copy only reachable predicate nodes in dependency order. The two
+/// expression arenas have independent argument lists and literal pools.
+priv fn push_derived_filter(mut q: Query, t: TableRef, parent: Query, filter: ExprId, cols: [ColSpec]) fails { Error } {
+    let seen = Vec.filled(parent.exprs.len(), false)
+    if !mark_expr_reach(parent, filter, 0, mut seen) { return }
+    for i in 0..seen.len() {
+        if !seen[i] { continue }
+        let kind = parent.exprs[i].kind
+        if kind is .Agg | .Win | .SetTest | .Extension | .Name | .Rowid | .Star | .CmpCol { return }
+        // Keep potentially failing BETWEEN bounds in the original scope so
+        // indexed comparisons still receive the normal risk checks.
+        if kind is .Between(x) && (between_bound_may_fail(parent, x.lo, cols, 0) ||
+            between_bound_may_fail(parent, x.hi, cols, 0)) { return }
+        if kind is .Col(ci) && expr_has_nondet(q, q.cols[ci].expr, 0) { return }
+    }
+    if expr_has_nondet(parent, filter, 0) { return }
+    let ids = Vec.filled(seen.len(), expr_id(0))
+    for i in 0..seen.len() {
+        if !seen[i] { continue }
+        let node = parent.exprs[i]
+        node.kind = match node.kind {
+            .Col(ci) => {
+                // A derived column inherits declared collation, not an
+                // explicit COLLATE operator in the surrounding expression.
+                node.hint |= EXPR_HINT_STRIP_DECL_COLL
+                node.register_coll = .Some(cols[ci].coll)
+                ExprKind.Alias(q.cols[ci].expr)
+            }
+            .Lit(.LitText { off, len }) | .Lit(.LitBlob { off, len }) => {
+                let at = q.lits.len()
+                if at + len.to_u64() > MAX_RETAINED { fail Error.ResourceLimit }
+                q.lits.push_bytes(parent.lits.view_of()[off.to_u64()..(off.to_u64() + len.to_u64())])
+                if node.kind is .Lit(.LitText) { ExprKind.Lit(.LitText { off: at.to_u32(), len }) }
+                else { ExprKind.Lit(.LitBlob { off: at.to_u32(), len }) }
+            }
+            .Lit(_) | .Truth(_) => node.kind
+            .Alias(e) => .Alias(ids[e.raw])
+            .Positive(e) => .Positive(ids[e.raw])
+            .Neg(e) => .Neg(ids[e.raw])
+            .Not(e) => .Not(ids[e.raw])
+            .And(a,b) => .And(ids[a.raw], ids[b.raw])
+            .Or(a,b) => .Or(ids[a.raw], ids[b.raw])
+            .Bin(b) => .Bin(ExprBin { op: b.op, lhs: ids[b.lhs.raw], rhs: ids[b.rhs.raw] })
+            .IsNull(x) => .IsNull(BoolArg { operand: ids[x.operand.raw], negated: x.negated })
+            .Between(x) => .Between(BetweenArg { operand: ids[x.operand.raw], lo: ids[x.lo.raw], hi: ids[x.hi.raw], negated: x.negated })
+            .Like(x) => {
+                let esc: Option<ExprId> = if x.escape is .Some(e) { .Some(ids[e.raw]) } else { .None }
+                ExprKind.Like(LikeArg { operand: ids[x.operand.raw], pattern: ids[x.pattern.raw], escape: esc, negated: x.negated })
+            }
+            .Call(c) => {
+                let first = q.args.len().to_u32()
+                for k in 0..c.count { q.args.push(ids[parent.args[c.first + k].raw]) }
+                ExprKind.Call(Call { func: c.func, first, count: c.count })
+            }
+            .InList(x) => {
+                let first = q.args.len().to_u32()
+                for k in 0..x.count { q.args.push(ids[parent.args[x.first + k].raw]) }
+                ExprKind.InList(InList { operand: ids[x.operand.raw], first, count: x.count, negated: x.negated })
+            }
+            _ => fail Error.Corrupt
+        }
+        ids[i] = derived_node(mut q, t, node)?
+    }
+    let pushed = ids[filter.raw]
+    if q.filter is .Some(inner) { pushed = derived_node(mut q, t, ExprNode { kind: .And(inner, pushed) })? }
+    q.filter = .Some(pushed)
+    mark_cond_expr(mut q, pushed, .CondTrue, true, 0)
+    record_need(mut q, pushed, false)
+}
+
+priv fn apply_derived_use(mut q: Query, t: TableRef, rel: Relation, move demand: DerivedUse, hash_key: std.crypto.SipKey) fails { Error } {
+    if q.distinct || q.has_agg || has_win_syntax(q) ||
+        !q.arms.is_empty() || !q.value_rows.is_empty() || !q.subqueries.is_empty() ||
+        q.sources.len() > 1 || q.uses_outer || q.defer_key_err || !q.sets.is_empty() { return }
+    let shape = relation()
+    shape.cols = rel.cols.clone()
+    name_relation(mut shape, demand.names.view_of(), hash_key)?
+    let used = Vec.filled(q.cols.len(), false)
+    let DerivedUse { consumer: parent, source, .. } = move demand
+    if parent.sources.len() == 1 {
+        let tab = TableRef { cols: shape.cols.view_of(), root: 0, rowid_alias: .None }
+        expand_stars(mut parent, tab)?
+        bind_names(mut parent, tab)?
+        for node in parent.exprs {
+            if node.kind is .Col(ci) { used[ci] = true }
+        }
+        if !q.has_limit && !q.has_offset {
+            if parent.filter is .Some(filter) {
+                push_derived_filter(mut q, t, parent, filter, shape.cols.view_of())?
+            } else if parent.limit is .Some(n) && parent.offset == 0 && !parent.distinct &&
+                parent.order.is_empty() && parent.group_by.is_empty() && parent.agg_args.is_empty() &&
+                !has_win_syntax(parent) && q.order.is_empty() {
+                q.limit = .Some(n)
+            }
+        }
+    } else {
+        // Never move a predicate across a join. Retain all possible matches
+        // for unqualified names until the full join schema can be bound.
+        for src in parent.sources { if !src.using_cols.is_empty() { return } }
+        for col in parent.cols {
+            if col.is_star && in_scope(parent, source, parent.exprs[col.expr.raw].qualifier, false) { return }
+        }
+        for node in parent.exprs {
+            if node.kind is .Col | .CmpCol { return }
+            if node.kind is .Name(span) && in_scope(parent, source, node.qualifier, false) {
+                let name = span_str(parent.lits.view_of(), span)
+                for i in 0..shape.cols.len() {
+                    if name_eq(shape.cols[i].name, name) { used[i] = true }
+                }
+            }
+        }
+    }
+    // Keep the row width for the existing join and result paths. The old
+    // expressions remain available to the inner WHERE and ORDER BY.
+    if used.contains(false) {
+        let blank = derived_node(mut q, t, ExprNode { kind: .Lit(.Null) })?
+        for i in 0..used.len() { if !used[i] { q.cols[i].expr = blank } }
+    }
+}

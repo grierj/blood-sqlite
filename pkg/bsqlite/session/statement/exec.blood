@@ -785,6 +785,7 @@ priv fn step_checked(mut s: Session, mut st: Statement, kind: ActiveKind, maps: 
             }
         }
         ensure_fresh_session_in(mut s, maps)?
+        if s.facts.repair_only && !(st.plan.body is .Command(.Reindex | .Rollback | .RollbackTo)) { fail Error.Corrupt }
         let skip_fast_dml = skip_fast_dml_in
         let stale = if is_trusted_schema_plan(st.plan) {
             st.plan.expire != s.expire
@@ -848,7 +849,7 @@ priv fn step_owned(mut st: Statement, mut db: Database) -> StepResult needs { st
 
 priv fn step_owned_in(mut st: Statement, mut db: Database, skip_fast_dml: bool) -> StepResult needs { std.sys.Fs } fails { Error } {
     errdefer signal_poison(mut db)
-    clear_pager_err(mut db.session.pager)
+    clear_statement_error(mut db.session)
     flush_range_buf(mut db.session, mut st)
     if st.state is .Failed(e) {
         if e is .Constraint { db.session.pager.err_ext = st.failed_ext }

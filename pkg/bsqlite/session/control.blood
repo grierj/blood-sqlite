@@ -153,7 +153,7 @@ priv fn write_session_trusted(path: str, scratch: str) -> Session needs { std.sy
 /// Only trusted and empty snapshots need a separate catalog load.
 priv fn admit_catalog(mut p: Pager, mut facts: Evidence, trusted: bool, hash_key: std.crypto.SipKey) -> Catalog needs { std.sys.Fs } fails { Error } {
     if page_count(p) != 0 && !is_virtual(p) {
-        if !trusted { return admit_writer_with_key(mut p, mut facts, hash_key)? }
+        if !trusted { return admit_writer_mode(mut p, mut facts, hash_key, true)? }
         admit_writer_trusted(mut p, mut facts)?
     }
     ss_writer_catalog_with_key(mut p, hash_key)?
@@ -212,6 +212,7 @@ priv fn refresh_session_state(mut s: Session, access: Access, changed: bool) nee
     let need_admit = s.pager.proof is .Needed &&
         (access is .SharedWriter || (is_writer && !is_virtual(s.pager) && page_count(s.pager) != 0))
     if !changed && !need_admit { return }
+    let was_repairing = s.facts.repair_only
     s.pager.max_page_count = std.num.max(page_count(s.pager), s.pager.max_page_count)
     s.rollback_coverage.slots.clear()
     if is_writer && (access is .SharedWriter || s.pager.proof is .Needed) {
@@ -227,6 +228,9 @@ priv fn refresh_session_state(mut s: Session, access: Access, changed: bool) nee
             s.catalog = .Some(admit_catalog(mut s.pager, mut facts, s.trusted, s.hash_key)?)
             facts.trusted = s.trusted
             s.facts = move facts
+            // A lock upgrade can discover a different snapshot after the
+            // statement gate. Stop that statement before it touches any page.
+            if s.facts.repair_only && !was_repairing { fail Error.Corrupt }
         } else {
             s.catalog = .Some(ss_writer_catalog_with_key(mut s.pager, s.hash_key)?)
         }
@@ -436,6 +440,7 @@ priv fn ensure_fresh_session_in(mut s: Session, maps: [ShmMap]) needs { std.sys.
 }
 
 priv fn begin_session(mut s: Session, kind: Transaction) fails { Error } {
+    if s.facts.repair_only { fail Error.Corrupt }
     begin(mut s.pager, kind)?
     s.rollback_coverage.slots.clear()
     if !(kind is .Auto) && vs_proven(s.pager) {
