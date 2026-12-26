@@ -627,6 +627,12 @@ priv fn arith(op: u8, a: Val, b: Val, buf: Buf) -> Val {
     number_result(fa * fb)
 }
 
+// Arithmetic negation subtracts from +0, so either zero must produce +0.
+@inline
+priv fn stored_negation_bits(input: u64) -> u64 ensures { bits => (input << 1) != 0 || bits == 0 } {
+    (0.0 - std.f64.from_bits(input)).to_bits()
+}
+
 /// Unary minus with the same overflow promotion.
 priv fn arith_neg(a: Val, buf: Buf) -> Val {
     let x: Val = numeric(a, buf)
@@ -636,7 +642,7 @@ priv fn arith_neg(a: Val, buf: Buf) -> Val {
             .None => return Val.Real(-i.to_f64())
         }
     }
-    if x is .Real(f) { return Val.Real(0.0 - f) }
+    if x is .Real(f) { return Val.Real(std.f64.from_bits(stored_negation_bits(f.to_bits()))) }
     Val.Null
 }
 

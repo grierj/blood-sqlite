@@ -50,54 +50,6 @@ test "rejects a file that is not sqlite" {
     })
 }
 
-test "varints round trip the format's boundaries" {
-    let one: Vec<u8> = b"\x00"
-    let r1: (u64, u64) = varint(one, 0)?
-    assert r1.0 == 0
-    assert r1.1 == 1
-    let two: Vec<u8> = b"\x81\x00"
-    let r2: (u64, u64) = varint(two, 0)?
-    assert r2.0 == 128
-    assert r2.1 == 2
-    let three: Vec<u8> = b"\x81\x80\x00"
-    let r3: (u64, u64) = varint(three, 0)?
-    assert r3.0 == 16384
-    let nine: Vec<u8> = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff"
-    let r9: (u64, u64) = varint(nine, 0)?
-    assert r9.0 == 0xffff_ffff_ffff_ffff
-    assert r9.1 == 9
-}
-
-test "truncated varints stay Truncated in varint and Corrupt in cell_varint" {
-    let cont: [u8] = b"\xff\xff\xff\xff\xff\xff\xff\xff"
-    for k in 0..9u64 {
-        assert (try varint(cont[0..k], 0)) is .Err(.Truncated)
-        assert (try cell_varint(cont[0..k], 0)) is .Err(.Corrupt)
-    }
-    assert (try varint(b"\x01", 1)) is .Err(.Truncated)
-    assert (try varint(b"\x01", std.u64.MAX)) is .Err(.Truncated)
-    assert (try cell_varint(b"\x01", std.u64.MAX)) is .Err(.Corrupt)
-}
-
-test "serial types size and classify" {
-    assert serial_len(0)? == 0
-    assert serial_len(1)? == 1
-    assert serial_len(4)? == 4
-    assert serial_len(5)? == 6
-    assert serial_len(6)? == 8
-    assert serial_len(7)? == 8
-    assert serial_len(8)? == 0
-    assert serial_len(12)? == 0
-    assert serial_len(14)? == 1
-    assert serial_len(15)? == 1
-    assert serial_len(23)? == 5
-    assert serial_is_int(3)
-    assert !serial_is_int(7)
-    assert serial_is_text(15)
-    assert serial_is_blob(14)
-    assert !serial_is_text(14)
-}
-
 test "the local payload split matches the spec" {
     assert local_payload_size(.Table, 100, 512) == 100
     assert local_payload_size(.Table, 477, 512) == 477

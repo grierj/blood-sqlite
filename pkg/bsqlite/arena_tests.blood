@@ -1,26 +1,5 @@
 namespace bsqlite;
 
-test "varint_len matches all 8 SQLite threshold boundaries" {
-    assert varint_len(0u64) == 1u64
-    assert varint_len(0x7fu64) == 1u64
-    assert varint_len(0x80u64) == 2u64
-    assert varint_len(0x3fffu64) == 2u64
-    assert varint_len(0x4000u64) == 3u64
-    assert varint_len(0x1f_ffffu64) == 3u64
-    assert varint_len(0x20_0000u64) == 4u64
-    assert varint_len(0x0fff_ffffu64) == 4u64
-    assert varint_len(0x1000_0000u64) == 5u64
-    assert varint_len(0x07_ffff_ffffu64) == 5u64
-    assert varint_len(0x08_0000_0000u64) == 6u64
-    assert varint_len(0x03ff_ffff_ffffu64) == 6u64
-    assert varint_len(0x0400_0000_0000u64) == 7u64
-    assert varint_len(0x01_ffff_ffff_ffffu64) == 7u64
-    assert varint_len(0x02_0000_0000_0000u64) == 8u64
-    assert varint_len(0x00ff_ffff_ffff_ffffu64) == 8u64
-    assert varint_len(0x0100_0000_0000_0000u64) == 9u64
-    assert varint_len(0xffff_ffff_ffff_ffffu64) == 9u64
-}
-
 test "rtrim_len SIMD boundaries 0..=300 and tab retention" {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.resize(300u64, 32u8)

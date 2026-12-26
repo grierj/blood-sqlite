@@ -1,0 +1,295 @@
+namespace bsqlite
+
+// One reader and one INSERT RETURNING. Spent represents a consumed linear
+// handle. A failed reader overflows on its second row, after entering activity.
+@derive(Copy, Eq, Hash, Show)
+priv enum LifePhase { Ready, Pull, SingleRow, BoundRow, Done, Failed, Spent }
+
+@derive(Copy, Eq, Show)
+priv enum ReadShape { Scan, Overflow, Point, Parameter }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct LifeState {
+    priv read: LifePhase = .Ready, priv write: LifePhase = .Ready,
+    priv readers: u32 = 0, priv writer: bool = false,
+    // Reset may hide the last RAISE by clearing the pager code. Finalizing
+    // a failed INSERT can report that failure again until another SQL runs.
+    priv reported: bool = false, priv message: bool = false,
+    priv ddl_accepted: bool = false, priv invalid: bool = false,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum LifeAction {
+    Step(bool), StepRaise, Reset(bool), FinishOwned(bool), CancelOwned(bool),
+    ExecDdl, ExecRaise, ExecQuery,
+}
+
+@derive(Copy, Eq)
+priv enum LifeFault { Sound, LeakCancel, StickyMessage, AdmitDdl }
+
+@derive(Copy)
+priv struct LifeSpec { priv shape: ReadShape, priv fault: LifeFault = .Sound }
+
+priv fn parked(p: LifePhase) -> bool { p is .Pull | .SingleRow | .BoundRow }
+
+priv fn targets_writer(a: LifeAction) -> bool {
+    match a {
+        .Step(w) | .Reset(w) | .FinishOwned(w) | .CancelOwned(w) => w,
+        .StepRaise => true,
+        _ => false,
+    }
+}
+
+impl verify.Named<LifeAction> for LifeSpec {
+    fn action_name(_m: Self, a: LifeAction) -> str { "$a" }
+}
+
+impl verify.Model<LifeState, LifeAction> for LifeSpec {
+    fn init(_m: Self, mut out: Vec<LifeState>) { out.push(LifeState {}) }
+
+    fn actions(_m: Self, _s: LifeState, mut out: Vec<LifeAction>) {
+        for w in [false, true] {
+            out.push(.Step(w))
+            out.push(.Reset(w))
+            out.push(.FinishOwned(w))
+            out.push(.CancelOwned(w))
+        }
+        out.push(.StepRaise)
+        out.push(.ExecDdl)
+        out.push(.ExecRaise)
+        out.push(.ExecQuery)
+    }
+
+    fn step(m: Self, s: LifeState, a: LifeAction) -> Option<LifeState> {
+        let t = LifeState { ..s }
+        let w = targets_writer(a)
+        let prev = if w { s.write } else { s.read }
+        if a is .Step | .StepRaise | .ExecDdl | .ExecRaise | .ExecQuery {
+            t.reported = false
+            t.message = m.fault == .StickyMessage && s.message && a == .ExecQuery
+        }
+        // Busy with a pending message is an observable transition: entering
+        // SQL clears the diagnostic even when execution is then refused.
+        if a == .ExecDdl {
+            if s.readers != 0 || s.writer {
+                if m.fault == .AdmitDdl && s.readers != 0 { t.ddl_accepted = true }
+                else if !s.reported { return .None }
+            }
+            return .Some(t)
+        }
+        if a == .ExecRaise {
+            if s.writer && !s.reported { return .None }
+            t.reported = !s.writer
+            t.message = !s.writer
+            return .Some(t)
+        }
+        if a == .ExecQuery { return .Some(t) }
+        if prev == .Spent { return .None }
+        let next = prev
+        if a == .StepRaise {
+            if prev != .Ready { return .None } // rebind refused
+            next = .Failed
+            t.reported = true
+            t.message = true
+        } else if a is .Step {
+            if prev == .Ready {
+                next = if w { .Pull } else {
+                    match m.shape { .Scan | .Overflow => .Pull, .Point => .SingleRow, .Parameter => .BoundRow }
+                }
+            } else if parked(prev) {
+                next = if !w && m.shape == .Overflow { .Failed } else { .Done }
+            }
+        } else {
+            next = if a is .Reset { .Ready } else { .Spent }
+            if a is .Reset || parked(prev) || prev == .Failed {
+                t.message = w && prev == .Failed && s.reported
+            }
+        }
+        if w { t.write = next } else { t.read = next }
+        if !parked(prev) && parked(next) {
+            if w { t.writer = true } else { t.readers += 1 }
+        }
+        if parked(prev) && !parked(next) {
+            if w { t.writer = false } else { t.readers -= 1 }
+        }
+        if m.fault == .LeakCancel && !w && prev == .Failed && a is .CancelOwned { t.readers += 1 }
+        .Some(t)
+    }
+
+    fn check(_m: Self, s: LifeState, mut broken: Vec<verify.FailureId>) {
+        if s.readers != (if parked(s.read) { 1u32 } else { 0u32 }) || s.writer != parked(s.write) {
+            broken.push(verify.FailureId.invariant("statement", .Custom("activity")))
+        }
+        if s.ddl_accepted && (parked(s.read) || parked(s.write)) {
+            broken.push(verify.FailureId.invariant("statement", .Custom("DDL")))
+        }
+        if s.message && !s.reported { broken.push(verify.FailureId.invariant("statement", .Custom("RAISE"))) }
+    }
+}
+
+// verify.Sut has no Fs effect and cannot own linear values. Recreate the
+// prefix on a fresh MemFs per observation, keeping both handles alive through
+// the entire trace. Empty slots refuse use after finish/cancel by construction.
+priv struct LifeSut {
+    priv shape: ReadShape,
+    priv trace: Vec<LifeAction> = [],
+    priv state: LifeState = LifeState {},
+    // conform reuses each BFS prefix for every outgoing action. Cache only
+    // identical, successful traces. Each distinct edge still runs end to end.
+    priv observed: Map<Vec<LifeAction>, LifeState> = Map.new(),
+}
+
+priv fn life_phase(slot: [Statement]) -> LifePhase {
+    if slot.len == 0 { return .Spent }
+    match slot[0].state {
+        .Ready => .Ready, .Pull => .Pull, .SingleRow => .SingleRow, .BoundRow(_) => .BoundRow,
+        .Done => .Done, .Failed(_) => .Failed, .Spent => .Spent,
+    }
+}
+
+priv fn observe_life(db: Database, read: [Statement], write: [Statement]) -> LifeState {
+    let msg = db.last_error_message()
+    let reported = db.session.rules.flow is .Reported
+    let invalid = !(db.family is .Some(f) && f.children == read.len + write.len) ||
+        (msg is .Some(text) && text != "blocked") ||
+        db.active_readers != db.session.active_readers || db.active_writer != db.session.active_writer ||
+        (db.active_writer != 0 && (write.len == 0 || write[0].serial != db.active_writer)) ||
+        (db.active_serial != 0) != (db.active_writer != 0 || db.active_readers != 0) ||
+        (read.len != 0 && read[0].active_kind != (if parked(life_phase(read)) { ActiveKind.Reader } else { .None })) ||
+        (write.len != 0 && write[0].active_kind != (if parked(life_phase(write)) { ActiveKind.Writer } else { .None }))
+    LifeState { read: life_phase(read), write: life_phase(write), readers: db.active_readers,
+        writer: db.active_writer != 0, reported, message: msg is .Some, invalid }
+}
+
+priv fn close_life(move slot: Vec<Statement>, mut db: Database) needs { std.sys.Fs } {
+    for st in move slot {
+        // Discard only the replay fixture after observing the transition.
+        let _ = (try Statement.cancel_owned(move st, mut db)).ok()
+    }
+}
+
+priv fn life_handle(mut slot: Vec<Statement>, mut db: Database, a: LifeAction) -> bool needs { std.sys.Fs } fails { Error } {
+    let st = slot.pop_linear() catch { std.NotFound {} => return false }
+    let failed = st.state is .Failed
+    let result = if a is .FinishOwned { try Statement.finish_owned(move st, mut db) }
+        else if a is .CancelOwned { try Statement.cancel_owned(move st, mut db) }
+        else {
+            let run = try {
+                if a is .Reset { st.reset(mut db)? }
+                else {
+                    if a == .StepRaise { st.bind(1, .Int(-1))? }
+                    else if targets_writer(a) && st.state is .Ready { st.bind(1, .Int(1))? }
+                    let row = st.step(mut db)?
+                    if (row == .Row) != (st.state is .Pull | .SingleRow | .BoundRow) { fail Error.Corrupt }
+                }
+            }
+            slot.push_linear(move st)
+            run
+        }
+    if result is .Err(.Usage) && a == .StepRaise { return false }
+    let must_fail = failed || (a is .Step | .StepRaise && life_phase(slot.view_linear()) == .Failed)
+    if must_fail {
+        let expected = if targets_writer(a) { Error.Constraint } else { Error.IntegerOverflow }
+        if result is .Err(e) && e == expected { return true }
+        fail Error.Corrupt
+    }
+    if result is .Err(e) { fail e }
+    true
+}
+
+priv fn life_sql(mut db: Database, a: LifeAction) -> bool needs { std.sys.Fs } fails { Error } {
+    if a == .ExecQuery { let _ = db.query("SELECT 42")?; return true }
+    let busy = if a == .ExecDdl { db_has_active(db) } else { db.active_writer != 0 }
+    let reported = db.session.rules.flow is .Reported
+    let sql = if a == .ExecDdl { "CREATE TABLE IF NOT EXISTS extra(z)" } else { "INSERT INTO dst VALUES(-1)" }
+    let result = try db.exec(sql)
+    if busy {
+        if !(result is .Err(.Busy)) { fail Error.Corrupt }
+        return reported
+    }
+    if a == .ExecRaise {
+        if !(result is .Err(.Constraint)) { fail Error.Corrupt }
+    } else if result is .Err(e) { fail e }
+    true
+}
+
+priv fn replay_life(shape: ReadShape, trace: [LifeAction]) -> (LifeState, bool) needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_writer("/life", "/")?
+    defer Database.close(move db)
+    let _ = db.exec("CREATE TABLE src(k INTEGER PRIMARY KEY, v INTEGER);
+        INSERT INTO src VALUES(1,7),(2,-9223372036854775808);
+        CREATE TABLE dst(v INTEGER);
+        CREATE TRIGGER reject BEFORE INSERT ON dst WHEN new.v<0 BEGIN SELECT RAISE(ABORT,'blocked'); END")?
+    let read = Vec.new_linear<Statement>()
+    defer close_life(move read, mut db)
+    let write = Vec.new_linear<Statement>()
+    defer close_life(move write, mut db)
+    let sql = match shape {
+        .Scan => "SELECT v FROM src LIMIT 1", .Overflow => "SELECT abs(v) FROM src",
+        .Point => "SELECT v FROM src WHERE k=?1", .Parameter => "SELECT ?1",
+    }
+    let st = db.prepare(sql)?
+    let bound = try { if shape is .Point | .Parameter { st.bind(1, .Int(1))? } }
+    read.push_linear(move st)
+    if bound is .Err(e) { fail e }
+    write.push_linear(db.prepare("INSERT INTO dst VALUES(?1) RETURNING v")?)
+    let accepted = true
+    for a in trace {
+        if !accepted { fail Error.Corrupt }
+        accepted = if a is .ExecQuery | .ExecDdl | .ExecRaise { life_sql(mut db, a)? }
+            else if targets_writer(a) { life_handle(mut write, mut db, a)? }
+            else { life_handle(mut read, mut db, a)? }
+    }
+    (observe_life(db, read.view_linear(), write.view_linear()), accepted)
+}
+
+priv fn replay_observation(mut sut: LifeSut) -> bool {
+    if sut.observed.lookup(sut.trace) is .Some(state) { sut.state = state; return true }
+    provide { std.sys.MemFs } {
+        match try replay_life(sut.shape, sut.trace) {
+            .Ok(pair) => {
+                sut.state = pair.0
+                if pair.1 { sut.observed.insert(sut.trace.clone(), pair.0) }
+                pair.1
+            },
+            .Err(_) => { sut.state = LifeState { invalid: true }; true },
+        }
+    }
+}
+
+impl verify.Sut<LifeState, LifeAction> for LifeSut {
+    fn reset(mut sut: Self) {
+        sut.trace.clear()
+        let _ = replay_observation(mut sut)
+    }
+
+    fn apply(mut sut: Self, a: LifeAction) fails { verify.Refused } {
+        sut.trace.push(a)
+        if !replay_observation(mut sut) { fail verify.Refused {} }
+    }
+
+    fn observe(sut: Self) -> LifeState { sut.state }
+}
+
+priv fn prove_lifecycle(shape: ReadShape) needs { std.test.Asserts } {
+    let sp = verify.spec<LifeSpec, LifeState, LifeAction>(LifeSpec { shape })
+    let found = sp.try_explore(.{ name: "statement", deadlock: true })
+    found.verdict.assert_proved()
+    assert found.verdict is .Proved { stats: .Graph { states: 48, edges: 428, depth: 6, .. } }
+    let sut = LifeSut { shape }
+    sp.conform(found.space, mut sut, .{ name: "statement $shape" })
+}
+
+test "statement lifecycle conforms on MemFs with a scan" { prove_lifecycle(.Scan) }
+test "statement lifecycle conforms on MemFs with a mid-scan failure" { prove_lifecycle(.Overflow) }
+test "statement lifecycle conforms on MemFs with a point lookup" { prove_lifecycle(.Point) }
+test "statement lifecycle conforms on MemFs with a bound parameter" { prove_lifecycle(.Parameter) }
+
+priv fn life_gate(fault: LifeFault, invariant: str) -> verify.BreakVerdict {
+    let sp = verify.spec<LifeSpec, LifeState, LifeAction>(LifeSpec { shape: .Overflow, fault })
+    verify.breaks(invariant, sp.try_explore(.{}).verdict, op: .Some("statement"), kind: .Some(.Custom(invariant.clone())))
+}
+
+test "statement gates catch failed-reader cancel leak, stale RAISE and DDL during a read" {
+    verify.assert_all_break([life_gate(.LeakCancel, "activity"), life_gate(.StickyMessage, "RAISE"), life_gate(.AdmitDdl, "DDL")])
+}

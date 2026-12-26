@@ -1,0 +1,261 @@
+namespace bsqlite
+
+// Generate digits least significant first, without the production width
+// formula. Only the ninth byte has radix 256.
+priv fn oracle_varint(v: u64) -> Vec<u8> {
+    let wide = v >= (1u64 << 56)
+    let radix = if wide { 256u64 } else { 128u64 }
+    let digits: Vec<u8> = [(v % radix).to_u8()]
+    let left = v / radix
+    while left != 0 || (wide && digits.len() < 9) {
+        digits.push((128 + left % 128).to_u8())
+        left /= 128
+    }
+    let out: Vec<u8> = []
+    for i in 0..digits.len() { out.push(digits[digits.len() - 1 - i]) }
+    out
+}
+
+priv fn oracle_read(b: [u8]) -> Option<(u64, u64)> {
+    let v = 0u64
+    for i in 0..b.len {
+        let d = b[i].to_u64()
+        if i == 8 { return .Some((v * 256 + d, 9)) }
+        v = v * 128 + d % 128
+        if d < 128 { return .Some((v, i + 1)) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum CodecFault { Sound, NinthBit, AcceptShort, ShortWidth, RoundUp, ZeroSign, CoerceZero, CompareRounded, Continuation }
+
+priv fn check_varint(v: u64, fault: CodecFault) -> bool fails { Error } {
+    let want = oracle_varint(v)
+    let raw: Vec<u8> = []
+    push_varint(mut raw, v)
+    if raw != want || raw.len() != varint_len(v) { return false }
+    let (got, end) = varint(raw, 0)?
+    if got != v || got.to_i64() != v.to_i64() || end != raw.len() { return false }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(42)
+    put_varint(mut out, v)
+    if fault == .NinthBit && out.len() == 10 { out.set(9, out.byte(9) ^ 128) }
+    if out.byte(0) != 42 || out.len() != end + 1 || std.slice.cmp<u8>(out.view_range(1, end + 1), want) != .Equal { return false }
+    for k in 0..end {
+        let prefix = raw.view_of()[0..k]
+        if !((try varint(prefix, 0)) is .Err(.Truncated)) || !((try cell_varint(prefix, 0)) is .Err(.Corrupt)) { return false }
+    }
+    out.push_byte(255)
+    varint(out.view_of(), 1)? == (v, end + 1)
+}
+
+// Every possible final byte at every length. A continuation at the
+// end is truncated except at length nine, where all eight bits are data.
+// Nonminimal encodings must remain readable.
+priv fn check_tail(b: u8, fault: CodecFault) -> bool {
+    let raw = [128u8; 9]
+    for k in 0..9u64 {
+        raw[k] = b
+        let input = raw[0..(k + 1)]
+        let decoded = (try varint(input, 0)).ok()
+        if fault == .AcceptShort && b == 128 && k == 7 { decoded = .Some((0, 8)) }
+        if decoded != oracle_read(input) { return false }
+        raw[k] = 128
+    }
+    true
+}
+
+priv fn serial_example(t: u64, width: u64) -> OwnedVal {
+    match t {
+        0 => .Null, 1 => .Int(-128), 2 => .Int(128), 3 => .Int(-32769),
+        4 => .Int(8388608), 5 => .Int(-2147483649), 6 => .Int(std.i64.MIN),
+        7 => .Real(-1.25), 8 => .Int(0), 9 => .Int(1),
+        _ => {
+            let bytes: Vec<u8> = []
+            for i in 0..width { bytes.push((i % 256).to_u8()) }
+            if t % 2 == 0 { .Blob(bytes) } else { .Text(bytes) }
+        }
+    }
+}
+
+priv fn check_serial(t: u64, fault: CodecFault) -> bool fails { Error } {
+    let widths = [0u64, 1, 2, 3, 4, 6, 8, 8, 0, 0]
+    if t == 10 || t == 11 {
+        return (try serial_len(t)) is .Err(.Unsupported) && (try val_from_serial(b"", t, 0)) is .Err(.Unsupported)
+    }
+    let n = if t < 10 { widths[t] } else { t / 2 - 6 }
+    let width = serial_len(t)?
+    if fault == .ShortWidth && t == 5 { width = 5 }
+    if width != n || (t < 128 && serial_width_1b(t.to_u8()) != n) { return false }
+    if serial_is_int(t) != ((t >= 1 && t <= 6) || t == 8 || t == 9) ||
+        serial_is_text(t) != (t >= 13 && t % 2 == 1) || serial_is_blob(t) != (t >= 12 && t % 2 == 0) { return false }
+    let vals = [serial_example(t, n)]
+    let bytes = std.bytes.Bytes.new()
+    put_record(vals, 0, [], mut bytes)?
+    let header = 1 + oracle_varint(t).len()
+    if bytes.len() != header + n || bytes.byte(0).to_u64() != header { return false }
+    let rec = rec_new()
+    let decoded: Vec<OwnedVal> = []
+    decode_tuple(bytes.view_of(), 1, mut rec, mut decoded)?
+    if rec.types != [t] || rec.offs[0] != header || decoded.len() != 1 || tr_serial(decoded[0])? != t ||
+        owned_cmp(vals[0], decoded[0]) != .Equal { return false }
+    if n > 0 {
+        let short = bytes.view_range(0, bytes.len() - 1)
+        if !((try val_from_serial(short, t, header)) is .Err(.Corrupt)) || !((try rec_fill(short, 1, mut rec)) is .Err(.Corrupt)) { return false }
+    }
+    true
+}
+
+// Interpret IEEE-754 as an integer significand times a power of two.
+// No float-to-int conversion, truncation or rounded round-trip in this oracle.
+priv fn oracle_integer(bits: u64) -> Option<i64> {
+    let mag = bits & ~std.f64.SIGN
+    if mag == 0 { return .Some(0) }
+    if bits == 0xc3e0_0000_0000_0000 { return .Some(std.i64.MIN) }
+    let exp = mag >> 52
+    if exp < 1023 || exp >= 1086 { return .None }
+    let significand = (1u64 << 52) | (mag & ((1u64 << 52) - 1))
+    let value = if exp < 1075 {
+        let unit = 1u64 << (1075 - exp)
+        if significand % unit != 0 { return .None }
+        significand / unit
+    } else { significand << (exp - 1075) }
+    if bits == mag { .Some(value.to_i64()) } else { .Some(-value.to_i64()) }
+}
+
+@derive(Copy, Show)
+priv struct NumericInput { priv bits: u64, priv integer: i64 }
+
+@derive(Eq, Show)
+priv struct NumericResult {
+    priv exact: Option<i64>, priv real: Option<i64>, priv text: Option<i64>,
+    priv order: Option<Ordering>, priv neg: Option<u64>,
+}
+
+priv fn oracle_numeric(x: NumericInput) -> NumericResult {
+    let f = std.f64.from_bits(x.bits)
+    let exact = oracle_integer(x.bits)
+    let real: Option<i64> = if x.bits == std.f64.SIGN { .None } else { exact }
+    let text: Option<i64> = if exact == .Some(std.i64.MIN) { .None } else { real }
+    // A nonintegral double has magnitude below 2^52. Any integer whose
+    // conversion rounds is therefore strictly outside its range.
+    let order: Option<Ordering> = if exact is .Some(i) { .Some(x.integer.cmp(i)) }
+        else if f != f { .None }
+        else if f >= 9223372036854775808.0 || x.integer.to_f64() < f { .Some(.Less) }
+        else { .Some(.Greater) }
+    let neg: Option<u64> = if f != f { .None } else if f == 0.0 { .Some(0) } else { .Some(x.bits ^ std.f64.SIGN) }
+    NumericResult { exact, real, text, order, neg }
+}
+
+priv fn codec_numeric(x: NumericInput, fault: CodecFault) -> NumericResult {
+    let f = std.f64.from_bits(x.bits)
+    let buf = Buf { row: b"", lits: b"", agg: b"" }
+    let neg: Option<u64> = if arith_neg(.Real(f), buf) is .Real(n) && n == n { .Some(n.to_bits()) } else { .None }
+    if fault == .ZeroSign && f == 0.0 { neg = .Some((-f).to_bits()) }
+    let exact = real_as_exact_int(f)
+    if fault == .RoundUp && f == 9223372036854775808.0 { exact = .Some(std.i64.MAX) }
+    let real = affinity_integer(f, .Real)
+    if fault == .CoerceZero && f == 0.0 { real = .Some(0) }
+    let lhs: Val = if fault == .CompareRounded { .Real(x.integer.to_f64()) } else { .Int(x.integer) }
+    NumericResult { exact, real, text: affinity_integer(f, .Text),
+        order: compare(lhs, .Numeric, .Real(f), .Real, .Binary, buf), neg }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CodecCase { Start, Varint(u64), Serial(u64), Number(u64), Byte(u8) }
+
+@derive(Copy)
+priv struct CodecSpec { priv fault: CodecFault }
+
+impl verify.Model<CodecCase, CodecCase> for CodecSpec {
+    fn init(_m: Self, mut out: Vec<CodecCase>) { out.push(.Start) }
+
+    fn actions(_m: Self, s: CodecCase, mut out: Vec<CodecCase>) {
+        if s != .Start { return }
+        for k in 0..64u64 {
+            let bit = 1u64 << k
+            for v in [bit - 1, bit, bit + 1, std.u64.MAX ^ bit] { out.push(.Varint(v)) }
+        }
+        out.push(.Varint(std.u64.MAX))
+        for t in 0..=255u64 { out.push(.Serial(t)); out.push(.Byte(t.to_u8())) }
+        for t in [16383u64, 16384, 16385] { out.push(.Serial(t)) }
+        // Both signs, every exponent, exact powers and adjacent significands.
+        for exp in 0..2048u64 {
+            for sign in [0u64, std.f64.SIGN] {
+                let base = sign | (exp << 52)
+                out.push(.Number(base))
+                out.push(.Number(base + 1))
+                out.push(.Number(base | ((1u64 << 52) - 1)))
+            }
+        }
+    }
+
+    fn step(_m: Self, _s: CodecCase, a: CodecCase) -> Option<CodecCase> { .Some(a) }
+
+    fn check(m: Self, s: CodecCase, mut broken: Vec<verify.FailureId>) {
+        let ok = match s {
+            .Start => (try varint(b"\x01", 1)) is .Err(.Truncated) &&
+                (try varint(b"\x01", std.u64.MAX)) is .Err(.Truncated) &&
+                (try cell_varint(b"\x01", std.u64.MAX)) is .Err(.Corrupt),
+            .Varint(v) => check_varint(v, m.fault) ?? false,
+            .Serial(t) => check_serial(t, m.fault) ?? false,
+            .Number(bits) => {
+                let pass = true
+                for integer in [std.i64.MIN, -9007199254740993, -1, 0, 1, 9007199254740993, std.i64.MAX] {
+                    let x = NumericInput { bits, integer }
+                    if codec_numeric(x, m.fault) != oracle_numeric(x) { pass = false; break }
+                }
+                pass
+            },
+            .Byte(b) => {
+                let pos = j_error_position([b], 1)
+                if m.fault == .Continuation && b == 128 { pos += 1 }
+                check_tail(b, m.fault) && pos == (if b >= 128 && b < 192 { 1 } else { 2 })
+            },
+        }
+        if !ok {
+            let op = match s {
+                .Start | .Varint(_) => "varint", .Serial(_) => "record",
+                .Number(_) => "numeric", .Byte(_) => "byte",
+            }
+            broken.push(verify.FailureId.invariant(op, .Custom("$s")))
+        }
+    }
+}
+
+test "codec boundaries exhaust widths, serial tags, binary64 exponents and UTF-8 byte classes" {
+    let sp = verify.spec<CodecSpec, CodecCase, CodecCase>(CodecSpec { fault: .Sound })
+    let found = sp.try_explore(.{ name: "codec" })
+    found.verdict.assert_proved()
+    assert found.verdict is .Proved { stats: .Graph { states: 13057, edges: 13060, depth: 1, .. } }
+}
+
+test "codec differential against radix and significand oracles" {
+    verify.compare<u64, Vec<u8>>(.{ seed: 23, trials: 512 },
+        { mut t: std.Tape => t.draw<u64>() >> t.pick(64) },
+        { v: u64 => let out = std.bytes.Bytes.new(); put_varint(mut out, v); out.into_vec() },
+        { v: u64 => oracle_varint(v) })
+    verify.compare<Vec<u8>, Option<(u64, u64)>>(.{ seed: 24, trials: 1024 },
+        { mut t: std.Tape => t.bytes(12) },
+        { b: Vec<u8> => (try varint(b, 0)).ok() },
+        { b: Vec<u8> => oracle_read(b) })
+    verify.compare<NumericInput, NumericResult>(.{ seed: 25, trials: 2048 },
+        { mut t: std.Tape => NumericInput { bits: t.draw<u64>(), integer: t.draw<i64>() } },
+        { x: NumericInput => codec_numeric(x, .Sound) },
+        { x: NumericInput => oracle_numeric(x) })
+}
+
+priv fn codec_gate(fault: CodecFault, op: str) -> verify.BreakVerdict {
+    let sp = verify.spec<CodecSpec, CodecCase, CodecCase>(CodecSpec { fault })
+    verify.breaks("$fault", sp.try_explore(.{}).verdict, op: .Some(op.clone()))
+}
+
+test "codec gates catch encoding, truncation, width, rounding, affinity and UTF-8 faults" {
+    verify.assert_all_break([
+        codec_gate(.NinthBit, "varint"), codec_gate(.AcceptShort, "byte"),
+        codec_gate(.ShortWidth, "record"), codec_gate(.RoundUp, "numeric"),
+        codec_gate(.ZeroSign, "numeric"), codec_gate(.CoerceZero, "numeric"),
+        codec_gate(.CompareRounded, "numeric"), codec_gate(.Continuation, "byte"),
+    ])
+}

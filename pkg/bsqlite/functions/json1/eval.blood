@@ -1,6 +1,18 @@
 /// `bsqlite` JSON1 value construction, mutation helpers, and `eval_json_*` entry points.
 namespace bsqlite
 
+// Parser coordinates are bytes. SQLite counts character starts, including
+// malformed leading bytes, before the offending byte.
+priv fn j_error_position(src: [u8], at: u64) -> i64
+    requires at <= src.len && at < std.i64.MAX.to_u64()
+    ensures { pos => pos >= 1 && pos.to_u64() <= at + 1 } {
+    let pos = 1i64
+    for i in 0..at {
+        if (src[i] & 0xc0) != 0x80 { pos += 1 }
+    }
+    pos
+}
+
 priv fn j_value_node(mut doc: JDoc, v: Val, buf: Buf, inf_spell: JInfSpell) -> u64 fails { Error } {
     if v is .JsonText {
         let src: Vec<u8> = j_arg_owned(v, buf)
@@ -332,13 +344,7 @@ priv fn eval_json(q: Query, row: RowView, f: JsonFn, args: [ExprId], mut tmp: st
         match result {
             .Ok(_) => return Val.Int(0),
             .Err(.Sql { at }) => {
-                // Parser coordinates are bytes. SQLite counts character starts,
-                // including malformed leading bytes, before the offending byte.
-                let pos = 1i64
-                for i in 0..std.num.min(at, src.len()) {
-                    if (src[i] & 0xc0) != 0x80 { pos += 1 }
-                }
-                return Val.Int(pos)
+                return Val.Int(j_error_position(src.view_of(), std.num.min(at, src.len())))
             },
             .Err(_) => return Val.Int(1),
         }

@@ -155,14 +155,16 @@ priv fn tree_work() -> TreeWork {
 /// Bytes the SQLite varint for v occupies: 1..8 groups of seven bits, then a ninth byte
 /// carrying all eight remaining bits for the full 64-bit range.
 @inline
-priv fn varint_len(v: u64) -> u64 {
+priv fn varint_len(v: u64) -> u64 ensures { n => n >= 1 && n <= 9 } {
     // Z3-proved equivalent across all 2^64 u64 values: b is MSB index of (v | 1) in 0..=63.
     let b: u64 = 63u64 - (v | 1u64).leading_zeros()
     1u64 + (((b * 9u64) + 8u64) >> 6u64)
 }
 
 /// Out-of-line encoder for 3..9-byte SQLite varints (`v >= 0x4000`).
-priv fn encode_varint_wide(v: u64) -> ([u8; 9], u64) {
+priv fn encode_varint_wide(v: u64) -> ([u8; 9], u64)
+    requires v >= 0x4000
+    ensures { r => r.1 >= 3 && r.1 <= 9 } {
     let out: [u8; 9] = [0u8; 9]
     let n: u64 = varint_len(v)
     let (hi, tail) = if n == 9 { (v >> 8, (v & 0xff).to_u8()) } else { (v >> 7, (v & 0x7f).to_u8()) }
@@ -174,7 +176,7 @@ priv fn encode_varint_wide(v: u64) -> ([u8; 9], u64) {
 
 /// Encodes v as a SQLite varint into a 9-byte stack buffer, returning (bytes, len).
 @inline
-priv fn encode_varint(v: u64) -> ([u8; 9], u64) {
+priv fn encode_varint(v: u64) -> ([u8; 9], u64) ensures { r => r.1 >= 1 && r.1 <= 9 } {
     let out: [u8; 9] = [0u8; 9]
     if v < 0x80 { out[0] = v.to_u8(); return (out, 1) }
     if v < 0x4000 { out[0] = ((v >> 7) | 0x80).to_u8(); out[1] = (v & 0x7f).to_u8(); return (out, 2) }
@@ -190,7 +192,7 @@ priv fn push_varint(mut out: Vec<u8>, v: u64) {
 
 /// push_varint into a byte buffer.
 @inline
-priv fn put_varint(mut out: std.bytes.Bytes, v: u64) {
+priv fn put_varint(mut out: std.bytes.Bytes, v: u64) requires out.len() <= std.u64.MAX - 9 {
     if v < 0x80 { out.push_byte(v.to_u8()); return }
     if v < 0x4000 { out.push_byte(((v >> 7) | 0x80).to_u8()); out.push_byte((v & 0x7f).to_u8()); return }
     let (buf, n) = encode_varint_wide(v)

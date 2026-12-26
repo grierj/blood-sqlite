@@ -1,0 +1,254 @@
+namespace bsqlite
+
+// Two connections, two committed frame slots and at most one power loss.
+// Frames are an ordered prefix of distinct updates. base counts updates
+// installed by previous resets, so renumbering cannot hide a lost FULL ack.
+@derive(Copy, Eq, Hash, Show)
+priv enum ProtocolTx {
+    Idle,
+    Deferred(u8), // logical version at BEGIN, for the early-pin mutant only
+    Read(u8),     // aReadMark in the current WAL generation
+    Write(u8),    // owns WRITE and pins its starting snapshot
+    Reindex,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ProtocolLock { Free, Passive, Full, Restart, Truncate }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ProtocolState {
+    priv c0: ProtocolTx = .Idle, priv c1: ProtocolTx = .Idle,
+    priv ckpt: ProtocolLock = .Free,
+    priv base: u8 = 0, priv mx: u8 = 0, priv backfill: u8 = 0,
+    priv synced: u8 = 0, priv acknowledged: u8 = 0,
+    priv repair_only: bool = false, priv certified: bool = false,
+    priv crashed: bool = false, priv recovered: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ProtocolAction {
+    Begin(u8), Read(u8), Write(u8), Release(u8), Commit(u8, bool),
+    Acquire(ProtocolLock), Backfill, Reindex(u8), Certify, Crash, Recover,
+}
+
+@derive(Copy, Eq)
+priv enum ProtocolFault { Sound, SkipMark, BypassRepair, TrustIndex, CertifyEarly, PinBegin, IgnoreStale, LoseSync }
+
+@derive(Copy)
+priv struct ProtocolSpec { priv fault: ProtocolFault }
+
+priv fn protocol_tx(s: ProtocolState, c: u8) -> ProtocolTx { if c == 0 { s.c0 } else { s.c1 } }
+
+priv fn protocol_set(s: ProtocolState, c: u8, tx: ProtocolTx) -> ProtocolState {
+    if c == 0 { ProtocolState { c0: tx, ..s } } else { ProtocolState { c1: tx, ..s } }
+}
+
+priv fn owns_write(tx: ProtocolTx) -> bool { tx is .Write | .Reindex }
+
+priv fn protocol_locked(s: ProtocolState) -> bool {
+    owns_write(s.c0) || owns_write(s.c1) || !(s.ckpt is .Free | .Passive)
+}
+
+priv fn reader_mark(tx: ProtocolTx) -> Option<u8> {
+    match tx { .Read(n) | .Write(n) => .Some(n), _ => .None }
+}
+
+// The requested upgrade is either refused with Busy and leaves the prior
+// snapshot intact, or takes WRITE before observing the current end mark.
+priv fn protocol_upgrade(s: ProtocolState, c: u8, fault: ProtocolFault) -> ProtocolState fails { Error } {
+    if protocol_locked(s) { fail Error.Busy }
+    if s.repair_only && fault != .BypassRepair { fail Error.Corrupt }
+    let tx = protocol_tx(s, c)
+    if tx is .Deferred(begin) && fault == .PinBegin && begin != s.base + s.mx { fail Error.Busy }
+    if tx is .Read(mark) && mark != s.mx && fault != .IgnoreStale { fail Error.Busy }
+    protocol_set(s, c, .Write(s.mx))
+}
+
+priv fn protocol_backfill(s: ProtocolState, fault: ProtocolFault) -> ProtocolState {
+    let safe = s.mx
+    let pinned = false
+    for tx in [s.c0, s.c1] {
+        if reader_mark(tx) is .Some(mark) {
+            pinned = true
+            if fault != .SkipMark { safe = std.num.min(safe, mark) }
+        }
+    }
+    // Blocking modes hold WRITE. RESTART and TRUNCATE also need the
+    // entire read-lock span before the next generation may replace this one.
+    if s.ckpt is .Restart | .Truncate && !pinned && safe == s.mx {
+        return ProtocolState { base: s.base + safe, mx: 0, synced: 0, backfill: 0, ckpt: .Free, ..s }
+    }
+    ProtocolState { backfill: safe, synced: std.num.max(s.synced, safe), ckpt: .Free, ..s }
+}
+
+impl verify.Model<ProtocolState, ProtocolAction> for ProtocolSpec {
+    fn init(_m: Self, mut out: Vec<ProtocolState>) {
+        out.push(ProtocolState {})
+        out.push(ProtocolState { repair_only: true })
+    }
+
+    fn actions(_m: Self, s: ProtocolState, mut out: Vec<ProtocolAction>) {
+        if s.crashed { out.push(.Recover); return }
+        if !s.recovered { out.push(.Crash) }
+        out.push(.Certify)
+        for c in 0u8..2u8 {
+            let tx = protocol_tx(s, c)
+            if tx is .Idle { out.push(.Begin(c)) }
+            if tx is .Deferred | .Idle { out.push(.Read(c)) }
+            if tx is .Deferred | .Idle | .Read { out.push(.Write(c)) }
+            if s.repair_only && tx is .Idle && !protocol_locked(s) { out.push(.Reindex(c)) }
+            if tx is .Write | .Reindex {
+                out.push(.Commit(c, true))
+                if tx is .Write { out.push(.Commit(c, false)) }
+            }
+            if !(tx is .Idle | .Reindex) { out.push(.Release(c)) }
+        }
+        if s.ckpt != .Free { out.push(.Backfill) }
+        else if s.mx > 0 {
+            out.push(.Acquire(.Passive))
+            if !protocol_locked(s) {
+                out.push(.Acquire(.Full))
+                out.push(.Acquire(.Restart))
+                out.push(.Acquire(.Truncate))
+            }
+        }
+    }
+
+    fn step(m: Self, s: ProtocolState, a: ProtocolAction) -> Option<ProtocolState> {
+        let next = match a {
+            .Begin(c) => {
+                if s.repair_only { return .None }
+                protocol_set(s, c, .Deferred(s.base + s.mx))
+            },
+            .Read(c) => {
+                if s.repair_only && m.fault != .TrustIndex { return .None }
+                protocol_set(s, c, .Read(s.mx))
+            },
+            .Write(c) => {
+                if s.base + s.mx == 2 { return .None }
+                match try protocol_upgrade(s, c, m.fault) {
+                    .Ok(t) => t,
+                    .Err(.Busy) => s,
+                    .Err(_) => return .None,
+                }
+            },
+            .Release(c) => protocol_set(s, c, .Idle),
+            .Reindex(c) => protocol_set(s, c, .Reindex),
+            .Certify => {
+                if s.repair_only && m.fault != .CertifyEarly { return .None }
+                ProtocolState { certified: true, ..s }
+            },
+            .Commit(c, full) => {
+                let n = s.mx + 1
+                let done = protocol_set(s, c, .Idle)
+                ProtocolState { mx: n, synced: if full { n } else { s.synced },
+                    acknowledged: if full { s.base + n } else { s.acknowledged },
+                    repair_only: s.repair_only && !(protocol_tx(s, c) is .Reindex), ..done }
+            },
+            .Acquire(mode) => ProtocolState { ckpt: mode, ..s },
+            .Backfill => protocol_backfill(s, m.fault),
+            .Crash => {
+                // Discard locks, unsynced suffix, and in-flight REINDEX.
+                let keep = if m.fault == .LoseSync { s.backfill } else { s.synced }
+                ProtocolState { crashed: true, base: s.base, backfill: s.backfill, mx: keep,
+                    synced: keep, acknowledged: s.acknowledged, repair_only: s.repair_only }
+            },
+            .Recover => ProtocolState { crashed: false, recovered: true, ..s },
+        }
+        .Some(next)
+    }
+
+    fn check(m: Self, s: ProtocolState, mut broken: Vec<verify.FailureId>) {
+        if s.base + s.mx > 2 || s.backfill > s.synced || s.synced > s.mx ||
+            (owns_write(s.c0) && owns_write(s.c1)) ||
+            (!(s.ckpt is .Free | .Passive) && (owns_write(s.c0) || owns_write(s.c1))) {
+            broken.push(verify.FailureId.invariant("wal", .Custom("locks or prefix")))
+        }
+        if s.base + s.synced < s.acknowledged {
+            broken.push(verify.FailureId.invariant("wal", .Custom("FULL durability")))
+        }
+        for c in 0u8..2u8 {
+            let tx = protocol_tx(s, c)
+            if reader_mark(tx) is .Some(mark) && (s.backfill > mark || mark > s.mx) {
+                broken.push(verify.FailureId.invariant("wal", .Custom("read mark")))
+            }
+            if s.repair_only && (s.certified || tx is .Read | .Write) {
+                broken.push(verify.FailureId.invariant("wal", .Custom("repair admission")))
+            }
+            if tx is .Write(mark) && mark != s.mx {
+                broken.push(verify.FailureId.invariant("wal", .Custom("stale writer")))
+            }
+            // Check the outcome itself. Merely forbidding stale commits would
+            // also pass an implementation that rejected every upgrade.
+            if tx is .Deferred | .Read && s.base + s.mx < 2 && !s.repair_only {
+                let result = try protocol_upgrade(s, c, m.fault)
+                if protocol_locked(s) || (tx is .Read(n) && n < s.mx) {
+                    if !(result is .Err(.Busy)) { broken.push(verify.FailureId.invariant("wal", .Custom("snapshot busy"))) }
+                } else if !(result is .Ok(next) && protocol_tx(next, c) == .Write(s.mx)) {
+                    broken.push(verify.FailureId.invariant("wal", .Custom("lazy upgrade")))
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum ProtocolPred { Released, Installed, Repair, Healthy }
+
+@derive(Copy, Eq)
+priv enum ProtocolLaw { Checkpoint, Release0, Release1, Repair, Recover }
+
+impl verify.Temporal<ProtocolState, ProtocolAction, ProtocolPred, ProtocolLaw> for ProtocolSpec {
+    fn holds(_m: Self, p: ProtocolPred, s: ProtocolState) -> bool {
+        match p {
+            .Released => s.mx > s.backfill && reader_mark(s.c0) is .None && reader_mark(s.c1) is .None,
+            .Installed => !s.crashed && s.backfill == s.mx,
+            .Repair => s.repair_only,
+            .Healthy => !s.crashed && !s.repair_only,
+        }
+    }
+
+    fn law(_m: Self, a: ProtocolAction) -> Option<ProtocolLaw> {
+        match a {
+            .Acquire(_) | .Backfill => .Some(.Checkpoint),
+            .Release(c) => if c == 0 { .Some(.Release0) } else { .Some(.Release1) },
+            .Reindex(_) | .Commit(_, true) => .Some(.Repair),
+            .Recover => .Some(.Recover),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: ProtocolLaw) -> u8 {
+        match law { .Checkpoint => 0, .Release0 => 1, .Release1 => 2, .Repair => 3, .Recover => 4 }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<ProtocolPred>>, mut fair: Vec<verify.Fairness<ProtocolLaw>>) {
+        props.push(.LeadsTo { trigger: .Released, response: .Installed })
+        props.push(.LeadsTo { trigger: .Repair, response: .Healthy })
+        for law in [ProtocolLaw.Checkpoint, .Release0, .Release1, .Repair, .Recover] {
+            fair.push(.Weak { law })
+        }
+    }
+}
+
+test "WAL protocol proves snapshot guards, lazy upgrade, repair, FULL recovery and fair progress" {
+    let sp = verify.spec<ProtocolSpec, ProtocolState, ProtocolAction>(ProtocolSpec { fault: .Sound })
+    let found = sp.try_explore(.{ name: "wal", deadlock: true })
+    found.verdict.assert_proved()
+    assert found.verdict is .Proved { stats: .Graph { states: 9989, edges: 67548, depth: 15, .. } }
+    sp.liveness(found.space, .{ name: "wal progress" })
+}
+
+priv fn wal_gate(fault: ProtocolFault, invariant: str) -> verify.BreakVerdict {
+    let sp = verify.spec<ProtocolSpec, ProtocolState, ProtocolAction>(ProtocolSpec { fault })
+    verify.breaks(invariant, sp.try_explore(.{}).verdict, op: .Some("wal"), kind: .Some(.Custom(invariant.clone())))
+}
+
+test "WAL protocol rejects unsafe checkpoint, admission, upgrade and crash mutants" {
+    verify.assert_all_break([
+        wal_gate(.SkipMark, "read mark"), wal_gate(.BypassRepair, "repair admission"),
+        wal_gate(.TrustIndex, "repair admission"), wal_gate(.CertifyEarly, "repair admission"),
+        wal_gate(.PinBegin, "lazy upgrade"), wal_gate(.IgnoreStale, "snapshot busy"),
+        wal_gate(.LoseSync, "FULL durability"),
+    ])
+}
