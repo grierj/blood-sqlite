@@ -1,0 +1,152 @@
+namespace bsqlite
+
+priv fn wse_int(mut db: Database, sql: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let result = db.query(sql)?
+    if result.cell(0, 0) is .Some && result.rows[0].vals[0] is .Int(n) { return n }
+    fail Error.Corrupt
+}
+
+priv shareable service WalReadCount {
+    fn reset()
+    fn reads() -> u64
+    fn inc()
+}
+
+priv layer WalReadCountMem: WalReadCount {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn reset() {
+        std.sync.Shared.with_mutex<u64, ()>(count, |mut c: u64| { c = 0u64 })
+    }
+    fn reads() -> u64 {
+        std.sync.Shared.with_mutex<u64, u64>(count, |mut c: u64| -> u64 { c })
+    }
+    fn inc() {
+        std.sync.Shared.with_mutex<u64, ()>(count, |mut c: u64| { c += 1u64 })
+    }
+}
+
+priv layer WalReadCountFs: std.sys.Fs needs { std.sys.Fs, WalReadCount } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        WalReadCount.inc()
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "wal shm map: Database.exec uses live ShmMap without shm preads and stays consistent across peers, busy, mode switch, and crashes" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, WalReadCountMem } {
+        provide { WalReadCountFs } {
+            let tmp = std.r#test.TempDir.with_prefix("bsq-exec-shm")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.r#test.TempDir.path(tmp)
+            let path = "$dir/exec_shm.db"
+            let w1 = Database.open_writer(path, dir)?
+            defer Database.close(move w1)
+            let _ = w1.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 10);")?
+            let w2 = Database.open_writer(path, dir)?
+            defer Database.close(move w2)
+            w1.set_busy_timeout(std.time.millis(0))
+            w2.set_busy_timeout(std.time.millis(0))
+
+            assert w1.shm.len_linear() == 1 && w2.shm.len_linear() == 1
+
+            // 1. Zero descriptor read_at calls during Database.exec when live ShmMap covers the index.
+            WalReadCount.reset()
+            let _ = w1.exec("BEGIN DEFERRED")?
+            assert WalReadCount.reads() == 0u64
+            let _ = w1.exec("ROLLBACK")?
+
+            WalReadCount.reset()
+            let _ = w1.exec("BEGIN IMMEDIATE")?
+            assert WalReadCount.reads() == 0u64
+            let _ = w1.exec("ROLLBACK")?
+
+            WalReadCount.reset()
+            let _ = w1.exec("PRAGMA foreign_keys")?
+            assert WalReadCount.reads() == 0u64
+
+            for sql in ["BEGIN IMMEDIATE", "BEGIN EXCLUSIVE", "SAVEPOINT sp"] {
+                let st = w1.prepare(sql)?
+                defer test_close_statement(move st, mut w1)
+                WalReadCount.reset()
+                assert st.step(mut w1)? is .Done
+                assert WalReadCount.reads() == 0
+                let _ = w1.exec("ROLLBACK")?
+            }
+
+            // 2. Two connections in turns via Database.exec.
+            for i in 0i64..10i64 {
+                let k1 = 10i64 + i * 2i64
+                let k2 = k1 + 1i64
+                let _ = w1.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES($k1, ${k1 * 10}); COMMIT")?
+                let _ = w2.exec("BEGIN DEFERRED")?
+                assert wse_int(mut w2, "SELECT v FROM t WHERE k = $k1")? == k1 * 10
+                let _ = w2.exec("COMMIT")?
+                let _ = w2.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES($k2, ${k2 * 10}); COMMIT")?
+                assert wse_int(mut w1, "SELECT v FROM t WHERE k = $k2")? == k2 * 10
+            }
+
+            // 3. Stale writer at BEGIN IMMEDIATE and stale reader at BEGIN DEFERRED see peer's DML + DDL.
+            let _ = w1.exec("BEGIN IMMEDIATE; CREATE TABLE t2(id INTEGER PRIMARY KEY, x INT); INSERT INTO t2 VALUES(1, 77); INSERT INTO t VALUES(99, 990); COMMIT")?
+            let _ = w2.exec("BEGIN DEFERRED")?
+            assert wse_int(mut w2, "SELECT v FROM t WHERE k = 99")? == 990
+            assert wse_int(mut w2, "SELECT x FROM t2 WHERE id = 1")? == 77
+            let _ = w2.exec("COMMIT")?
+            let _ = w1.exec("BEGIN IMMEDIATE; INSERT INTO t2 VALUES(2, 88); COMMIT")?
+            let _ = w2.exec("BEGIN IMMEDIATE")?
+            assert wse_int(mut w2, "SELECT count(*) FROM t2")? == 2
+            let _ = w2.exec("INSERT INTO t2 VALUES(3, 99); COMMIT")?
+            assert wse_int(mut w1, "SELECT count(*) FROM t2")? == 3
+
+            // 4. Busy when write lock is held; succeeds cleanly once peer commits.
+            let _ = w1.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(100, 1000);")?
+            assert (try w2.exec("BEGIN IMMEDIATE")) is .Err(.Busy)
+            assert !w2.is_in_transaction() && !w2.session.pager.tx_write_lock
+            let _ = w1.exec("COMMIT")?
+            let _ = w2.exec("BEGIN IMMEDIATE")?
+            assert wse_int(mut w2, "SELECT v FROM t WHERE k = 100")? == 1000
+            let _ = w2.exec("COMMIT")?
+        }
+    }
+
+    // 5. Mode round-trip inside one Database.exec script (shm_map_fits rejects stale map, sync_shm_map remaps).
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-exec-shm-mode")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/mode.db"
+        let db = Database.open_writer(path, dir)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 1);")?
+        assert db.shm.len_linear() == 1
+        let _ = db.exec("PRAGMA journal_mode=DELETE; INSERT INTO t VALUES(2, 2); PRAGMA journal_mode=WAL; INSERT INTO t VALUES(3, 3);")?
+        assert db.shm.len_linear() == 1
+        assert wse_int(mut db, "SELECT sum(v) FROM t")? == 6
+    }
+
+    // 6. SimFs crash between steps (unmapped fallback stays consistent across crashes).
+    for seed in 0u64..8u64 {
+        provide { std.sim.SimDisk(), std.sys.SimFs } {
+            {
+                let w1 = Database.open_writer("/crash-shm.db", "/")?
+                defer Database.close(move w1)
+                let _ = w1.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE t(k INTEGER PRIMARY KEY, v INT);")?
+                let _ = w1.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(1, 11); COMMIT")?
+                let w2 = Database.open_writer("/crash-shm.db", "/")?
+                defer Database.close(move w2)
+                let _ = w2.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(2, 22);")?
+                std.sim.Disk.crash(seed)
+                let _ = (try w2.exec("ROLLBACK")).ok()
+            }
+            let w3 = Database.open_writer("/crash-shm.db", "/")?
+            defer Database.close(move w3)
+            let _ = w3.exec("PRAGMA synchronous=FULL;")?
+            assert wse_int(mut w3, "SELECT count(*) FROM t")? == 1
+            assert wse_int(mut w3, "SELECT v FROM t WHERE k = 1")? == 11
+            let _ = w3.exec("BEGIN DEFERRED")?
+            assert wse_int(mut w3, "SELECT v FROM t WHERE k = 1")? == 11
+            let _ = w3.exec("COMMIT")?
+        }
+    }
+}

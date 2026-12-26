@@ -2004,3 +2004,84 @@ test "wal concurrency: passive checkpoint rejects non-commit aReadMark without w
         assert wc_int(mut peer, "SELECT count(*) FROM t")? == rows
     }
 }
+
+test "wal concurrency: fd-only targeted publish handles concurrent reader, checkpoints, WAL reset, and aborted-writer recovery" {
+    provide { std.sys.MemFs } {
+        let path = "/fd_targeted.db"
+        {
+            let init = Database.open_writer(path, "/")?
+            defer Database.close(move init)
+            let _ = init.exec("PRAGMA page_size=1024; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")?
+            let _ = init.exec("CREATE TABLE kv(k INTEGER PRIMARY KEY, v INT, pad TEXT)")?
+            for k in 1i64..41i64 {
+                let _ = init.exec("INSERT INTO kv VALUES(${k}, 0, hex(zeroblob(80)))")?
+            }
+        }
+        let writer = Database.open_writer(path, "/")?
+        defer Database.close(move writer)
+        let reader = Database.open_writer(path, "/")?
+        defer Database.close(move reader)
+        let _ = writer.exec("PRAGMA wal_autocheckpoint=0")?
+        // Reader pins snapshot at v=0 while writer executes 60 targeted fd commits + mid-stream PASSIVE checkpoint.
+        let _ = reader.exec("BEGIN DEFERRED")?
+        assert wc_int(mut reader, "SELECT sum(v) FROM kv")? == 0
+        for step in 1i64..61i64 {
+            let k = 1i64 + ((step - 1i64) % 40i64)
+            let _ = writer.exec("UPDATE kv SET v = v + 1 WHERE k = ${k}")?
+            if step == 20i64 || step == 40i64 {
+                let (busy, logn, installed) = wc_checkpoint(mut writer, "PRAGMA wal_checkpoint(PASSIVE)")?
+                assert busy == 0 && installed < logn
+            }
+            if step % 15i64 == 0i64 {
+                assert wc_int(mut reader, "SELECT sum(v) FROM kv")? == 0
+            }
+        }
+        // Release reader: reader now sees all 60 committed increments; PASSIVE + TRUNCATE reset WAL cleanly.
+        assert wc_int(mut reader, "SELECT sum(v) FROM kv")? == 0
+        let _ = reader.exec("ROLLBACK")?
+        assert wc_int(mut reader, "SELECT sum(v) FROM kv")? == 60
+        let (busy1, log1, inst1) = wc_checkpoint(mut writer, "PRAGMA wal_checkpoint(PASSIVE)")?
+        assert busy1 == 0 && log1 > 0 && inst1 == log1
+        let (busy2, log2, inst2) = wc_checkpoint(mut writer, "PRAGMA wal_checkpoint(RESTART)")?
+        assert busy2 == 0 && inst2 == log2
+        // Commit across WAL restart (idx == 1 full-region zeroed path) + subsequent targeted commits.
+        let _ = reader.exec("BEGIN DEFERRED")?
+        assert wc_int(mut reader, "SELECT sum(v) FROM kv")? == 60
+        for step in 1i64..26i64 {
+            let k = 1i64 + ((step - 1i64) % 40i64)
+            let _ = writer.exec("UPDATE kv SET v = v + 2 WHERE k = ${k}")?
+            if step == 12i64 {
+                let (b, l, ins) = wc_checkpoint(mut writer, "PRAGMA wal_checkpoint(PASSIVE)")?
+                assert b == 0 && ins < l
+            }
+        }
+        assert wc_int(mut reader, "SELECT sum(v) FROM kv")? == 60
+        let _ = reader.exec("ROLLBACK")?
+        assert wc_int(mut reader, "SELECT sum(v) FROM kv")? == 110
+        // Simulate an aborted writer leaving stale non-zero aPgno and aHash entries past mxFrame.
+        let .Wal(log_now) = writer.session.pager.snap.base else { fail Error.Corrupt }
+        let next_frame = log_now.committed.frames.to_u64() + 1u64
+        let reg = shm_region(next_frame)
+        let idx = shm_slot_idx(reg, next_frame)?
+        assert reg == 0u64 && idx > 1u64
+        let pgno_at = shm_pgnos(0u64) + (idx - 1u64) * 4u64
+        let stale_key = shm_hash(9u32)
+        let hash_at = SHM_HASH_AT + stale_key * 2u64
+        {
+            let shm_fd = std.sys.Fs.open("${path}-shm", .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move shm_fd)
+            // Write stale non-zero aPgno[idx - 1] and trailing aPgno[idx], plus a stale aHash entry >= idx.
+            let stale_pgnos: [u8; 8] = [9u8, 0u8, 0u8, 0u8, 7u8, 0u8, 0u8, 0u8]
+            let _ = std.sys.Fs.write_at(shm_fd, pgno_at, stale_pgnos[0..8])?
+            let stale_slot: [u8; 2] = [(idx & 0xffu64).to_u8(), ((idx >> 8u64) & 0xffu64).to_u8()]
+            let _ = std.sys.Fs.write_at(shm_fd, hash_at, stale_slot[0..2])?
+        }
+        // Next commit must detect stale aPgno, rebuild hash, zero trailing aPgno, and stay readable.
+        let _ = writer.exec("UPDATE kv SET v = v + 5 WHERE k = 1")?
+        let _ = writer.exec("UPDATE kv SET v = v + 5 WHERE k = 2")?
+        assert wc_int(mut reader, "SELECT sum(v) FROM kv")? == 120
+        let (busy3, log3, inst3) = wc_checkpoint(mut writer, "PRAGMA wal_checkpoint(TRUNCATE)")?
+        assert busy3 == 0 && inst3 == log3
+        assert wc_int(mut reader, "SELECT sum(v) FROM kv")? == 120
+    }
+}

@@ -384,6 +384,34 @@ priv struct LimitTerm {
 struct LimitPlan { first: LimitTerm, second: Option<LimitTerm>, swap: bool }
 
 priv fn limit_eval_val(term: LimitTerm, values: [OwnedVal]) -> LimitVal fails { Error } {
+    if term.sites.len() == 1 && term.root.raw.to_u64() < term.exprs.len() {
+        let node = term.exprs[term.root.raw]
+        if node.kind is .Extension(0) && node.affinity is .None && node.collate is .None {
+            let slot = term.sites[0].slot.raw.to_u64()
+            if slot >= values.len { fail Error.Corrupt }
+            let n = binding_bytes(values[slot])
+            if n > MAX_BUFFERED_RECORD - std.num.min(term.literals.len(), MAX_BUFFERED_RECORD) { fail Error.ResourceLimit }
+            match values[slot] {
+                .Null => fail Error.Sql { at: term.at },
+                .Int(i) => return .Int(i),
+                .Real(f) => {
+                    if std.f64.is_nan(f) { fail Error.Sql { at: term.at } }
+                    if real_as_exact_int(f) is .Some(i) { return .Int(i) }
+                    return .NonInt(term.at)
+                }
+                .Text(bs) => {
+                    let parsed: Val = parse_numeric(bs.view_of(), true) ?? Val.Null
+                    if parsed is .Int(i) { return .Int(i) }
+                    if parsed is .Real(f) {
+                        if affinity_integer(f, .Text) is .Some(i) { return .Int(i) }
+                        if f == 0.0 { return .NegZero(term.at) }
+                    }
+                    return .NonInt(term.at)
+                }
+                .Blob(_) => return .NonInt(term.at),
+            }
+        }
+    }
     let lq = empty_query()
     lq.exprs = term.exprs.clone()
     lq.args = term.args.clone()

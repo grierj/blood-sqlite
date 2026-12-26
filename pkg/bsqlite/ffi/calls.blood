@@ -195,7 +195,7 @@ priv fn try_step_resident_in(mut db: Database, mut st: Statement, allow_live_tx:
         if end is .Row { st.state = .Pull }
         return end
     }
-    if st.plan.range_sum.root != 0 && st.plan.body is .Data {
+    if st.plan.range_sum.root != 0 && st.plan.body is .Data | .BoundRead {
         let cell: OwnedVal = .Null
         if resident_range_sum(mut db.session, st.plan.range_sum, st.values.view_of(), mut cell) is .NeedFs {
             return .NeedFs

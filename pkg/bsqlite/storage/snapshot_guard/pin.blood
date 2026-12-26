@@ -43,7 +43,7 @@ priv fn guard_pin_sample(
 /// Acquire a missing or crashed index and rebuild it from the log under the
 /// exclusive DMS and all eight index locks, then leave it live with a shared
 /// DMS and read mark. A racing creator's live index is joined instead.
-priv fn attach_recover_shm(mut p: Pager, shm: FileRef, size: u64, owns_locks: bool) needs { std.sys.Fs } fails { Error } {
+priv fn attach_recover_shm(mut p: Pager, shm: FileRef, size: u64, owns_locks: bool) -> Option<RecoveredWal> needs { std.sys.Fs } fails { Error } {
     let raw = shm.raw
     let span: u64 = GUARD_SQLITE_SHM_DMS - GUARD_WAL_WRITE_LOCK
     if !owns_locks {
@@ -53,15 +53,17 @@ priv fn attach_recover_shm(mut p: Pager, shm: FileRef, size: u64, owns_locks: bo
             fail Error.Busy
         }
     }
-    let prepared = try {
+    let prepared: Result<Option<RecoveredWal>, Error> = try {
         guard_verify_names(p.files, input_links(p.lease.access))?
         guard_recover(mut p, shm, size)?
-        true
     }
-    if prepared is .Err(e) {
-        guard_unlock_raw(raw, GUARD_WAL_WRITE_LOCK, span)
-        guard_unlock_raw(raw, GUARD_SQLITE_SHM_DMS, 1)
-        fail e
+    let recovered = match move prepared {
+        .Ok(value) => move value,
+        .Err(e) => {
+            guard_unlock_raw(raw, GUARD_WAL_WRITE_LOCK, span)
+            guard_unlock_raw(raw, GUARD_SQLITE_SHM_DMS, 1)
+            fail e
+        }
     }
     p.files.recovered = true
     // Release the write/recovery span first, then downgrade the exclusive DMS
@@ -81,6 +83,7 @@ priv fn attach_recover_shm(mut p: Pager, shm: FileRef, size: u64, owns_locks: bo
     p.lease.guard = .Live(pin)
     p.read_lock_held = true
     p.shm_needs_sole_owner = .None
+    recovered
 }
 
 /// A reader of a WAL database joins the SQLite 3.55.0 index protocol
@@ -90,25 +93,29 @@ priv fn attach_recover_shm(mut p: Pager, shm: FileRef, size: u64, owns_locks: bo
 /// joined. Every path ends in a live read mark. A directory that cannot hold an
 /// index keeps the unlocked watch and creates nothing.
 priv fn attach_index(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    let _ = attach_index_recovered(mut p)?
+}
+
+priv fn attach_index_recovered(mut p: Pager) -> Option<RecoveredWal> needs { std.sys.Fs } fails { Error } {
     let shared_writer = p.lease.access is .SharedWriter
     if !(p.lease.access is .Reader || shared_writer) || !shared_wal_supported() {
         if shared_writer { fail Error.Busy }
-        return
+        return .None
     }
     let idle: bool = p.lease.guard is .IdleLocked
     if !idle && !(p.lease.guard is .Watch) {
         if p.lease.guard is .Live { p.shm_needs_sole_owner = .None }
-        return
+        return .None
     }
-    let .Some(main) = p.files.main else { if shared_writer { fail Error.Busy }; return }
-    if p.files.journal is .Some && slot_len(p.files.journal)? != 0 { if shared_writer { fail Error.Busy }; return }
-    if slot_len(p.files.main)? < DB_HEADER_LEN { if shared_writer { fail Error.Busy }; return }
+    let .Some(main) = p.files.main else { if shared_writer { fail Error.Busy }; return .None }
+    if p.files.journal is .Some && slot_len(p.files.journal)? != 0 { if shared_writer { fail Error.Busy }; return .None }
+    if slot_len(p.files.main)? < DB_HEADER_LEN { if shared_writer { fail Error.Busy }; return .None }
     read_slot(main, 0, DB_HEADER_LEN, mut p.io.read)?
     let head = p.io.read.view_of()
-    if head[18] != 2 || head[19] != 2 { if shared_writer { fail Error.Busy }; return }
+    if head[18] != 2 || head[19] != 2 { if shared_writer { fail Error.Busy }; return .None }
     let raw_size = be16(head, 16)?.to_u64()
     let size = if raw_size == 1 { MAX_PAGE_SIZE } else { raw_size }
-    if !page_size_valid(size) { if shared_writer { fail Error.Busy }; return }
+    if !page_size_valid(size) { if shared_writer { fail Error.Busy }; return .None }
     if idle {
         if !p.files.shm_rw { fail Error.Busy }
         let .Some(shm) = p.files.shm else { fail Error.Io }
@@ -122,8 +129,7 @@ priv fn attach_index(mut p: Pager) needs { std.sys.Fs } fails { Error } {
             if e is .Busy { p.files.contended = true }
             fail e
         }
-        attach_recover_shm(mut p, shm, size, true)?
-        return
+        return attach_recover_shm(mut p, shm, size, true)?
     }
     if p.files.shm is .Some { fail Error.Busy }
     let shm_made = try { guard_create_shm(p.files.shm_name, shared_writer)? } catch {
@@ -147,7 +153,7 @@ priv fn attach_index(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     }
     let .Some(made) = shm_made else {
         if shared_writer { fail Error.Busy }
-        return
+        return .None
     }
     if (try guard_shm_distinct(p.files, made.0.id)) is .Err(e) {
         let slot: Option<FileRef> = .Some(made.0)
@@ -168,6 +174,7 @@ priv fn attach_index(mut p: Pager) needs { std.sys.Fs } fails { Error } {
             p.lease.guard = .Live(pin)
             p.read_lock_held = true
             p.shm_needs_sole_owner = .None
+            .None
         }
     }
 }
@@ -251,8 +258,10 @@ priv fn guard_truncate(raw: i32, len: u64) needs { std.sys.Fs } fails { Error } 
 /// walIndexRecover under the exclusive DMS and all eight index locks: truncate,
 /// one checked pass over the log hashing committed frames region by region,
 /// then the checkpoint block and both header copies last. A log Blood refuses
-/// fails here exactly as the unlocked scan would have refused it.
-priv fn guard_recover(mut p: Pager, shm: FileRef, size: u64) needs { std.sys.Fs } fails { Error } {
+/// fails here exactly as the unlocked scan would have refused it. Returns the
+/// proven committed prefix so the immediately following `open_base` can build
+/// its WAL directory without reading and checksumming the log a second time.
+priv fn guard_recover(mut p: Pager, shm: FileRef, size: u64) -> Option<RecoveredWal> needs { std.sys.Fs } fails { Error } {
     guard_shm_distinct(p.files, shm.id)?
     check_name(p.files.shm_name, shm, .Single)?
     let raw = shm.raw
@@ -264,6 +273,7 @@ priv fn guard_recover(mut p: Pager, shm: FileRef, size: u64) needs { std.sys.Fs 
     let salt2 = 0u32
     let big = false
     let committed = EMPTY_FRONTIER
+    let committed_pages: Vec<u32> = []
     let header: Option<WalHeader> = if length >= WAL_HEADER_LEN {
         let .Some(wal) = p.files.wal else { fail Error.Io }
         read_slot(wal, 0, WAL_HEADER_LEN, mut p.io.batch)?
@@ -309,7 +319,11 @@ priv fn guard_recover(mut p: Pager, shm: FileRef, size: u64) needs { std.sys.Fs 
                 pending.push(f.page.raw)
                 if f.pages == 0 { continue }
                 let base = r.checked.to_u64() - pending.len()
+                // Limit optional reuse to the same budget as a pending transaction.
+                let retain = r.checked.to_u64() <= PENDING_LIMIT
+                if !retain { committed_pages.clear() }
                 for i in 0..pending.len() {
+                    if retain { committed_pages.push(pending[i]) }
                     let frame = base + i + 1
                     let want = shm_region(frame)
                     if want != at_region {
@@ -346,6 +360,15 @@ priv fn guard_recover(mut p: Pager, shm: FileRef, size: u64) needs { std.sys.Fs 
     if head.len() != GUARD_SHM_PREFIX { fail Error.Corrupt }
     guard_write(raw, 96, head.view_range(96, GUARD_SHM_PREFIX))?
     guard_write_index_header(raw, head.view_range(0, 48))?
+    if frames != 0 && header is .Some(h) && p.files.wal is .Some(wal) &&
+        committed_pages.len() == frames.to_u64() {
+        return .Some(RecoveredWal {
+            wal_id: wal.id,
+            rolling: Rolling { header: h, checked: frames, sum: committed.sum, committed },
+            pages: move committed_pages,
+        })
+    }
+    .None
 }
 
 /// The opener that made the index name removes it again when no other
@@ -571,6 +594,14 @@ priv fn sample_published_pin(pin: std.SharedRwPin, mut bytes: std.bytes.Bytes) -
 /// or a concurrent header update produces `Error.Busy`, and propagating
 /// genuine I/O failures (such as `EIO`).
 priv fn sample_published(mut p: Pager) -> Option<Published> needs { std.sys.Fs } fails { Error } {
+    let none = no_shm_maps()
+    defer drop_shm_maps(move none)
+    sample_published_mapped(mut p, none.view_linear())?
+}
+
+/// The pager's writable handle checks the file identity as it pins. If it
+/// cannot pin, sample a matching connection map or fall back to the descriptor.
+priv fn sample_published_mapped(mut p: Pager, maps: [ShmMap]) -> Option<Published> needs { std.sys.Fs } fails { Error } {
     if !(p.lease.guard is .Live) { return .None }
     let .Some(shm) = p.files.shm else { return .None }
     match move rw_pin(p, shm) {
@@ -581,32 +612,7 @@ priv fn sample_published(mut p: Pager) -> Option<Published> needs { std.sys.Fs }
         }
         .None => (),
     }
-    let none = no_shm_maps()
-    defer drop_shm_maps(move none)
-    sample_published_in(mut p, none.view_linear())?
-}
-
-/// Sample the published header through `maps` when it is a live view of this
-/// pager's index, else through the pager's own writable map, else the descriptor,
-/// propagating non-`Busy` errors. Returns `.None` without a live index pin.
-priv fn sample_published_mapped(mut p: Pager, maps: [ShmMap]) -> Option<Published> needs { std.sys.Fs } fails { Error } {
-    if !(p.lease.guard is .Live) { return .None }
-    if shm_map_fits(maps, p) {
-        if maps[0] is .ReadWrite { .. } {
-            if p.files.shm is .Some(shm) {
-                match move rw_pin(p, shm) {
-                    .Some(pin) => {
-                        let res = try sample_published_pin(pin, mut p.io.index)
-                        std.SharedRwPin.release(move pin)
-                        match res { .Ok(v) => return v, .Err(e) => fail e }
-                    }
-                    .None => (),
-                }
-            }
-        }
-        return sample_published_in(mut p, maps)?
-    }
-    sample_published(mut p)?
+    sample_published_in(mut p, maps)?
 }
 
 /// Sample the published header through `maps` when it is a live view of this

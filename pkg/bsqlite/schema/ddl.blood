@@ -42,6 +42,9 @@ priv struct WriteDef {
     /// Automatic indexes in sqlite_autoindex_<table>_<n> order; SQL text is empty.
     pub autos: Vec<DbIndex>,
     priv has_references: bool = false,
+    /// Parsed `REFERENCES` clauses collected during DDL validation so catalog
+    /// admission resolves foreign keys without re-parsing the table SQL.
+    priv references: Vec<ReferenceSite> = [],
 }
 
 /// A parsed name with its optional schema qualifier (both raw tokens).
@@ -51,12 +54,19 @@ priv struct DdlName {
     priv name: Token,
 }
 
-/// One column's facts that the write layer must know before the physical ColSpec.
+/// One column's facts collected during the single CREATE TABLE DDL pass.
 priv struct ColDdl {
     priv name: str,
+    priv decl: str = "",
     priv at: u64,
     priv not_null: bool = false,
     priv coll: Collation = .Binary,
+    priv dflt: Dflt = .None,
+    priv dflt_text: Option<str> = .None,
+    priv generated: bool = false,
+    priv generated_expr: str = "",
+    priv generated_virtual: bool = false,
+    priv autoincrement: bool = false,
 }
 
 /// One PRIMARY KEY or UNIQUE constraint in statement order.
@@ -259,8 +269,9 @@ priv fn ddl_type_args(b: [u8], open: u64, close: u64) -> bool {
     true
 }
 
-/// Consumes a declared type: name+ [(signed-number [, signed-number])].
-priv fn ddl_type(b: [u8], from: u64, to: u64) -> u64 fails { Error } {
+/// Consumes a declared type: name+ [(signed-number [, signed-number])], appending
+/// the normalized declared type string into `decl` to match `parse_column_def`.
+priv fn ddl_type(b: [u8], from: u64, to: u64, mut decl: str) -> u64 fails { Error } {
     let p: u64 = from
     let names: u64 = 0
     while p < to {
@@ -272,6 +283,8 @@ priv fn ddl_type(b: [u8], from: u64, to: u64) -> u64 fails { Error } {
             if t.kind == TK_IDENT && ddl_word_in(b, t, DDL_TYPE_WORDS) {
                 fail Error.Sql { at: t.off }
             }
+            if decl.len > 0 { decl.push(" ") }
+            decl.push(span_text(b, t))
             names += 1
             p = tok_after(t)
             if p > to { fail Error.Sql { at: t.off } }
@@ -282,6 +295,7 @@ priv fn ddl_type(b: [u8], from: u64, to: u64) -> u64 fails { Error } {
             let close: u64 = find_close_paren(b, t.off)
             if close >= to || close >= b.len() { fail Error.Sql { at: t.off } }
             if !ddl_type_args(b, t.off, close) { fail Error.Sql { at: t.off } }
+            decl.push(raw_text(b, Token { kind: TK_IDENT, off: t.off, len: close + 1 - t.off }))
             p = close + 1
             if p < to {
                 let nx: Token = lex_at(b, p)
@@ -361,7 +375,7 @@ priv fn ddl_column(b: [u8], from: u64, to: u64, column: u64, mode: DefaultExprMo
         if t.kind == TK_END || t.off >= to { break }
         if t.kind == TK_BAD || tok_after(t) > to { fail Error.Sql { at: t.off } }
         if !seen && !ddl_col_constraint_start(b, t) {
-            d.at = ddl_type(b, d.at, to)?
+            d.at = ddl_type(b, d.at, to, mut col.decl)?
             continue
         }
         if named is .None { start = d.at }
@@ -392,6 +406,7 @@ priv fn ddl_column(b: [u8], from: u64, to: u64, column: u64, mode: DefaultExprMo
             ddl_conflict(mut d, to)?
             if d.is_word("AUTOINCREMENT") {
                 if desc { fail Error.Sql { at: d.peek().off } }
+                col.autoincrement = true
                 d.take()
             }
             let part: KeyPart = KeyPart { column, coll: .None, desc }
@@ -413,6 +428,7 @@ priv fn ddl_column(b: [u8], from: u64, to: u64, column: u64, mode: DefaultExprMo
             checks.push(text)
             d.at = next
         } else if tok_is(b, t, "DEFAULT") {
+            let start_at: u64 = d.at
             let first = d.peek()
             let paren: bool = tok_punct(b, first, '(')
             if !paren && (tok_punct(b, first, '+') || tok_punct(b, first, '-')) {
@@ -438,6 +454,8 @@ priv fn ddl_column(b: [u8], from: u64, to: u64, column: u64, mode: DefaultExprMo
                 if paren { fail Error.Sql { at: first.off } }
                 fail Error.Unsupported
             }
+            col.dflt = move value
+            col.dflt_text = .Some(raw_text(b, Token { kind: TK_IDENT, off: start_at, len: next - start_at }).trim())
             d.at = next
             let nx: Token = d.peek()
             if nx.kind != TK_END && nx.off < to && !ddl_col_constraint_start(b, nx) {
@@ -458,9 +476,13 @@ priv fn ddl_column(b: [u8], from: u64, to: u64, column: u64, mode: DefaultExprMo
             }
             let open: Token = d.peek()
             if !tok_punct(b, open, '(') || tok_after(open) > to { fail Error.Sql { at: open.off } }
-            let (_, next) = ddl_check(b, open, to)?
+            let (gen_expr, next) = ddl_check(b, open, to)?
+            col.generated = true
+            col.generated_expr = gen_expr
+            col.generated_virtual = true
             d.at = next
-            if d.is_word("STORED") || d.is_word("VIRTUAL") { let _ = d.take(); }
+            if d.is_word("STORED") { col.generated_virtual = false; let _ = d.take(); }
+            else if d.is_word("VIRTUAL") { let _ = d.take(); }
         } else if tok_is(b, t, "FOREIGN") {
             fail Error.Sql { at: t.off }
         } else {
@@ -810,10 +832,36 @@ priv fn table_definition_with_key_mode(sql: str, mut sites: DefinitionSites, has
         }
     }
     let canonical: str = ddl_canonical("CREATE TABLE ", raw_text(b, q.name), b[after_name..rest_end])?
-    let specs: Vec<ColSpec> = parse_create_table(canonical)
-    if specs.len() != cols.len() { fail Error.Sql { at: open } }
-    for si in 0..specs.len() {
-        if !name_eq(specs[si].name, cols[si].name) { fail Error.Sql { at: cols[si].at } }
+    let ncols: u64 = cols.len()
+    let col_ats: Vec<u64> = Vec.with_capacity(ncols)
+    let specs: Vec<ColSpec> = Vec.with_capacity(ncols)
+    let stored: i64 = 0
+    for c in move cols {
+        col_ats.push(c.at)
+        let slot: i64 = if c.generated_virtual { -1 } else { let s = stored; stored += 1; s }
+        let aff: Affinity = affinity_of(c.decl)
+        specs.push(ColSpec {
+            name: move c.name,
+            decl: move c.decl,
+            affinity: aff,
+            coll: c.coll,
+            pk: false,
+            integer_pk: false,
+            not_null: c.not_null,
+            slot,
+            dflt: move c.dflt,
+            dflt_text: move c.dflt_text,
+            generated: c.generated,
+            generated_expr: move c.generated_expr,
+            generated_virtual: c.generated_virtual,
+            autoincrement: c.autoincrement,
+        })
+    }
+    if pk is .Some(p) {
+        for part in keys[p].parts {
+            if specs[part.column].generated { fail Error.Sql { at: open } }
+            if part.autoincrement { specs[part.column].autoincrement = true }
+        }
     }
     let alias: Option<u64> = .None
     if pk is .Some(p) {
@@ -831,10 +879,25 @@ priv fn table_definition_with_key_mode(sql: str, mut sites: DefinitionSites, has
             }
         }
     }
-    let is_pk: Vec<bool> = Vec.filled(cols.len(), false)
+    let is_pk: Vec<bool> = Vec.filled(ncols, false)
     for kd in keys {
         if kd.primary {
             for part in kd.parts { is_pk[part.column] = true }
+        }
+    }
+    let autos: Vec<DbIndex> = []
+    let (primary, primary_index) = ddl_autos(keys, specs, name, alias, without_rowid, hash_key, mut autos)
+    if without_rowid {
+        let slot: i64 = 0
+        for key in primary {
+            specs[key.column].slot = slot
+            slot += 1
+        }
+        for si in 0..ncols {
+            if !is_pk[si] && !specs[si].generated_virtual {
+                specs[si].slot = slot
+                slot += 1
+            }
         }
     }
     let classes: Vec<StrictClass> = []
@@ -846,17 +909,17 @@ priv fn table_definition_with_key_mode(sql: str, mut sites: DefinitionSites, has
             if a == member { specs[si].integer_pk = true }
         }
         if strict {
-            let class = ddl_strict_type(specs[si].decl, cols[si].at)?
+            let class = ddl_strict_type(specs[si].decl, col_ats[si])?
             if class is .Any { specs[si].affinity = .Blob }
             classes.push(class)
         }
     }
     let required: Vec<bool> = []
-    for si in 0..cols.len() {
+    for si in 0..ncols {
         let member: u64 = si
         let is_alias: bool = false
         if alias is .Some(a) { if a == member { is_alias = true } }
-        let req: bool = cols[si].not_null ||
+        let req: bool = specs[si].not_null ||
             (is_pk[member] && !is_alias && (without_rowid || strict))
         required.push(req)
     }
@@ -870,25 +933,25 @@ priv fn table_definition_with_key_mode(sql: str, mut sites: DefinitionSites, has
     if plain_cols == 0 { fail Error.Sql { at: open } }
     for si in 0..specs.len() {
         if specs[si].generated {
-            if !(specs[si].dflt is .None) { fail Error.Sql { at: cols[si].at } }
-            if specs[si].pk { fail Error.Sql { at: cols[si].at } }
-            if specs[si].generated_expr.len == 0 { fail Error.Sql { at: cols[si].at } }
+            if !(specs[si].dflt is .None) { fail Error.Sql { at: col_ats[si] } }
+            if specs[si].pk { fail Error.Sql { at: col_ats[si] } }
+            if specs[si].generated_expr.len == 0 { fail Error.Sql { at: col_ats[si] } }
         }
         if specs[si].autoincrement {
             if without_rowid || specs[si].generated || !(specs[si].pk && alias == .Some(si) && decl_eq_integer(specs[si].decl)) {
-                fail Error.Sql { at: cols[si].at }
+                fail Error.Sql { at: col_ats[si] }
             }
-            if autoinc is .Some { fail Error.Sql { at: cols[si].at } }
+            if autoinc is .Some { fail Error.Sql { at: col_ats[si] } }
             autoinc = .Some(si.to_u32())
         }
     }
-    let autos: Vec<DbIndex> = []
-    let (primary, primary_index) = ddl_autos(keys, specs, name, alias, without_rowid, hash_key, mut autos)
     let table: Table = Table {
         name, root: 0, sql: canonical, cols: specs, rowid_alias, without_rowid, autoincrement: autoinc,
     }
     populate_generated(mut table)?
-    WriteDef { table, required, strict: classes, checks, primary, primary_index, autos, has_references: sites.references.len() != 0 }
+    let has_references: bool = sites.references.len() != 0
+    let references: Vec<ReferenceSite> = if sites.collect { [] } else { std.mem.replace(mut sites.references, []) }
+    WriteDef { table, required, strict: classes, checks, primary, primary_index, autos, has_references, references }
 }
 
 /// Parses and validates CREATE [UNIQUE] INDEX [IF NOT EXISTS] [main.]name ON table (...) [WHERE predicate].

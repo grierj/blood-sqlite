@@ -59,6 +59,14 @@ priv struct WalState {
 pub struct Rolling {
     pub header: WalHeader, pub checked: u32, pub sum: Pair, pub committed: Frontier,
 }
+
+/// Committed WAL prefix proven during `guard_recover` and handed directly to
+/// `open_base` so a recovering opener does not read and checksum the log twice.
+priv struct RecoveredWal {
+    priv wal_id: std.sys.FileId,
+    priv rolling: Rolling,
+    priv pages: Vec<u32>,
+}
 @derive(Copy)
 pub struct FrameHeader { pub page: PageId, pub pages: u32, pub sum: Pair }
 
@@ -791,9 +799,9 @@ priv fn finish_projection(mut p: Pager, h: WalHeader, through: Frontier, mut b: 
     .Indexed(b.dir)
 }
 
-/// The bounded fallback for an uncommitted tail past PENDING_LIMIT: a second
-/// pass over headers through the proven frontier.
-priv fn wal_directory(mut p: Pager, h: WalHeader, through: Frontier) -> PageLookup needs { std.sys.Fs } fails { Error } {
+/// Build the directory from a proven prefix. Without recovered page numbers,
+/// read frame headers in bounded batches through the same frontier.
+priv fn wal_directory(mut p: Pager, h: WalHeader, through: Frontier, pages: Option<[u32]> = .None) -> PageLookup needs { std.sys.Fs } fails { Error } {
     let .Some(wal) = p.files.wal else { fail Error.Io }
     let stride = wal_stride(h)?
     let per_batch = wal_batch(h)?
@@ -803,9 +811,14 @@ priv fn wal_directory(mut p: Pager, h: WalHeader, through: Frontier) -> PageLook
     let base = 0u64
     while base < through.frames.to_u64() {
         let count = std.num.min(through.frames.to_u64() - base, per_batch)
-        read_slot(wal, WAL_HEADER_LEN + base * stride, count * stride, mut p.io.batch)?
+        if pages is .None {
+            read_slot(wal, WAL_HEADER_LEN + base * stride, count * stride, mut p.io.batch)?
+        }
         for k in 0..count {
-            let n = be32(p.io.batch.view_of(), k * stride)?
+            let n = match pages {
+                .Some(ids) => ids[base + k],
+                .None => be32(p.io.batch.view_of(), k * stride)?,
+            }
             if n > through.pages { continue }
             if n > observed { observed = n }
             if replay { continue }
@@ -834,11 +847,35 @@ priv fn read_map_full(w: Workspace, d: Directory) -> bool {
 /// Opening: no resolve, fetch, current_head or page_into, and nothing is
 /// allocated to an untrusted count.
 priv fn scan_wal(mut p: Pager, length: u64, pin: Option<LivePin>) -> WalState needs { std.sys.Fs } fails { Error } {
+    scan_wal_with_recovered(mut p, length, pin, .None)?
+}
+
+priv fn scan_wal_with_recovered(mut p: Pager, length: u64, pin: Option<LivePin>, move recovered: Option<RecoveredWal>) -> WalState needs { std.sys.Fs } fails { Error } {
     let .Some(wal) = p.files.wal else { fail Error.Io }
     let g = p.pool.geometry
     if length < WAL_HEADER_LEN {
         if pin is .Some { fail Error.Busy }
         return empty_log()
+    }
+    // Only the winning open attempt can supply this prefix. A peer may
+    // have appended or checkpointed while we downgraded the recovery locks.
+    if p.files.recovered && pin is .Some(live) && recovered is .Some(rec) &&
+        rec.wal_id == wal.id && rec.rolling.header.page_size == g.size &&
+        live.backfill == 0 && (live.attempted == 0 || live.attempted == live.published.end) &&
+        live.slot is .Positive(_, mark) && mark == live.published.end &&
+        rec.pages.len() == mark.to_u64() && (try validate_pin(live, rec.rolling)) is .Ok {
+        let h = rec.rolling.header
+        if length >= WAL_HEADER_LEN + rec.pages.len() * wal_stride(h)? {
+            if p.lease.access is .Reader {
+                if shared_view(mut p, h, live)? is .Some(state) { return state }
+            }
+            let state = empty_log()
+            state.handoff = .Adopted
+            state.generation = .Some(Generation { id: tick(mut p.clock)?, header: h })
+            state.committed = rec.rolling.committed
+            state.map = wal_directory(mut p, h, state.committed, .Some(rec.pages.view_of()))?
+            return state
+        }
     }
     let parsed: Result<WalHeader, Error> = try {
         read_slot(wal, 0, WAL_HEADER_LEN, mut p.io.batch)?

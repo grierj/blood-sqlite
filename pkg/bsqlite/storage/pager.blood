@@ -899,9 +899,9 @@ priv fn read_head(mut p: Pager, file: FileRef, offset: u64) -> Head needs { std.
     decode_head(p.io.read.view_of(), p.snap.main_bytes)?
 }
 
-priv fn install_log(mut p: Pager, bytes: u64, pin: Option<LivePin>) needs { std.sys.Fs } fails { Error } {
+priv fn install_log(mut p: Pager, bytes: u64, pin: Option<LivePin>, move recovered: Option<RecoveredWal>) needs { std.sys.Fs } fails { Error } {
     let g = p.pool.geometry
-    let log = scan_wal(mut p, bytes, pin)?
+    let log = scan_wal_with_recovered(mut p, bytes, pin, move recovered)?
     let n = log.committed.pages
     // A rollback main never adopts a log as its base: with no commit a
     // reader keeps main and a writer refuses the leftover (P10); a commit
@@ -932,6 +932,10 @@ priv fn install_log(mut p: Pager, bytes: u64, pin: Option<LivePin>) needs { std.
 /// The main lock and any WAL mark precede both length samples. A virtual
 /// root is selected only by absence or a genuine zero-length main.
 priv fn open_base(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    open_base_with_recovered(mut p, .None)?
+}
+
+priv fn open_base_with_recovered(mut p: Pager, move recovered: Option<RecoveredWal>) needs { std.sys.Fs } fails { Error } {
     p.snap.main_bytes = slot_len(p.files.main)?
     let bytes = p.snap.main_bytes
     let wal_bytes = slot_len(p.files.wal)?
@@ -981,9 +985,9 @@ priv fn open_base(mut p: Pager) needs { std.sys.Fs } fails { Error } {
         if !(journal_mode(h) is .Wal) || (pubhead.size != 0 && pubhead.size != g.size) ||
             (pubhead.end == 0 && pubhead.pages != 0 && pubhead.pages.to_u64() != bytes / g.size) { fail Error.Busy }
     }
-    if header_only { install_log(mut p, WAL_HEADER_LEN, .None)? }
+    if header_only { install_log(mut p, WAL_HEADER_LEN, .None, .None)? }
     if wal_bytes >= WAL_HEADER_LEN {
-        try { install_log(mut p, wal_bytes, pin)? } catch {
+        try { install_log(mut p, wal_bytes, pin, move recovered)? } catch {
             e => {
                 // A foreign index may race its writer; one this lease rebuilt
                 // from the log reports the log's own refusal.
@@ -997,8 +1001,8 @@ priv fn open_base(mut p: Pager) needs { std.sys.Fs } fails { Error } {
 
 priv fn finish_open(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     check_lease_names(p)?
-    attach_index(mut p)?
-    open_base(mut p)?
+    let recovered = attach_index_recovered(mut p)?
+    open_base_with_recovered(mut p, move recovered)?
     check_lease_names(p)?
     if p.lease.access is .SharedWriter && !(p.lease.guard is .Live) { fail Error.Busy }
     p.io.read.clear()

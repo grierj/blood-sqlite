@@ -165,10 +165,12 @@ priv fn reference_rules(cat: Catalog, table: TableId, sql: str) -> Vec<Reference
 
 /// Introspection only needs the declarations, even if a parent is missing.
 priv fn declared_references(schema: Schema, table: TableId, sql: str) -> Vec<ReferenceRule> fails { Error } {
-    let sites = DefinitionSites {}
-    let _ = table_definition_with_key_mode(sql, mut sites, schema.hash_key, .DeferUnsupported)?
+    let def = write_table_with_key_mode(sql, schema.hash_key, .DeferUnsupported)?
+    declarations_from_sites(table, sql, move def.references)
+}
+
+priv fn declarations_from_sites(table: TableId, sql: str, move entries: Vec<ReferenceSite>) -> Vec<ReferenceRule> {
     let rules: Vec<ReferenceRule> = []
-    let entries = move sites.references
     entries.reverse()
     for site in move entries {
         let parent_columns: Vec<str> = []
@@ -188,7 +190,10 @@ priv fn charge_reference(rule: ReferenceRule, mut retained: u64) fails { Error }
     for name in rule.parent_columns { charge(mut retained, name.len)? }
 }
 
-priv fn catalog_references(cat: Catalog) -> Vec<ReferenceRule> fails { Error } {
+/// Resolve all foreign-key rules using the `ReferenceSite`s already collected
+/// while binding each table's DDL in `writer_catalog_with_key_refs`.
+priv fn catalog_references_from_sites(cat: Catalog, mut table_refs: Vec<Vec<ReferenceSite>>) -> Vec<ReferenceRule> fails { Error } {
+    if table_refs.len() != cat.tables.len() { fail Error.Corrupt }
     let rules: Vec<ReferenceRule> = []
     let retained = 0u64
     let i = cat.tables.len()
@@ -196,7 +201,9 @@ priv fn catalog_references(cat: Catalog) -> Vec<ReferenceRule> fails { Error } {
         i -= 1
         if !cat.tables[i].has_references { continue }
         let table = TableId { raw: i.to_u32() }
-        for rule in move reference_rules(cat, table, cat.schema.tables[i].sql)? {
+        let sites = std.mem.replace(mut table_refs[i], [])
+        for rule in move declarations_from_sites(table, cat.schema.tables[i].sql, move sites) {
+            rule.resolved = resolve_parent(cat, rule)
             charge_reference(rule, mut retained)?
             rules.push(move rule)
         }

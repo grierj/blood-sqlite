@@ -90,7 +90,7 @@ priv struct SchemaStamp { priv layout: Epoch, priv semantics: Epoch }
 // the tag directly and borrow only the selected payload. A read the
 // frame can serve is bound once as a `Select`; others rebind per execution.
 priv enum PreparedBody {
-    Single(FastSelect), Point(Box<FastPoint>), Select(Box<SelectPlan>), Join(Vec<JoinPlan>), Data(Box<Program>), Command(Control), Schema(Box<SchemaEdit>),
+    Single(FastSelect), Point(Box<FastPoint>), Select(Box<SelectPlan>), BoundRead(Vec<BoundReadPlan>), Join(Vec<JoinPlan>), Data(Box<Program>), Command(Control), Schema(Box<SchemaEdit>),
 }
 priv const EXPIRED_EPOCH: Epoch = Epoch { raw: 0 }
 priv const EXPIRED_STAMP: SchemaStamp = SchemaStamp { layout: EXPIRED_EPOCH, semantics: EXPIRED_EPOCH }
@@ -575,7 +575,7 @@ priv fn prepare_sql_next(mut s: Session, text: str, form: ReadForm) -> PreparedN
 priv fn has_fast_plan(plan: PreparedSql) -> bool {
     if plan.fast is .Some || plan.range_sum.root != 0 { return true }
     match plan.body {
-        .Single(_) | .Point(_) | .Join(_) => true,
+        .Single(_) | .Point(_) | .BoundRead(_) | .Join(_) => true,
         .Select(rp) => rp.view().range.count != 0,
         _ => false,
     }
@@ -661,6 +661,14 @@ priv fn prepare_sql_checked(mut s: Session, text: str, form: ReadForm) -> Prepar
                     .Some(jp) => .Join([move jp]),
                     .None => select_program_body(cat.epoch, arity, parse_read(sql, [], .Some(slots))?),
                 }
+            } else if s.pager.fast_paths && may_bound_read_plan(q, cat.schema) {
+                let CompiledBoundRead { columns: described, plan, range_sum: rs } = compile_bound_read(s.pager, cat.schema, move q, form, s.hash_key)?
+                columns = move described
+                range_sum = rs
+                match move plan {
+                    .Some(bp) => .BoundRead([move bp]),
+                    .None => select_program_body(cat.epoch, arity, parse_read(sql, [], .Some(slots))?),
+                }
             } else {
                 if s.pager.fast_paths && form is .Compact && q.agg_args.len() == 1 && q.cols.len() == 1 && q.sources.len() == 1 {
                     let bq = q.clone()
@@ -696,7 +704,18 @@ priv fn prepare_sql_checked(mut s: Session, text: str, form: ReadForm) -> Prepar
                         }))
                     }
                 }
-                .None => select_program_body(cat.epoch, arity, parse_read(sql, [], .Some(slots))?),
+                .None => {
+                    let fresh = parse_read(sql, [], .Some(slots))?
+                    if s.pager.fast_paths && fragments.len() == 0 && may_bound_read_plan(fresh, cat.schema) {
+                        let CompiledBoundRead { columns: _, plan: bplan, range_sum: _ } = compile_bound_read(s.pager, cat.schema, move fresh, form, s.hash_key)?
+                        match move bplan {
+                            .Some(bp) => .BoundRead([move bp]),
+                            .None => select_program_body(cat.epoch, arity, parse_read(sql, [], .Some(slots))?),
+                        }
+                    } else {
+                        select_program_body(cat.epoch, arity, move fresh)
+                    }
+                }
             }
         }
         // The compact projection exposes a name and decltype, not a full schema column.

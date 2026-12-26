@@ -302,6 +302,11 @@ priv fn parse_column_def(b: [u8], from: u64, to: u64, mut desc: bool) -> Option<
         } else if in_decl {
             if decl.len > 0 { decl.push(" ") }
             decl.push(span_text(b, t))
+        } else if tok_is(b, t, "CONSTRAINT") || tok_is(b, t, "REFERENCES") || tok_is(b, t, "MATCH") {
+            // A name such as GENERATED here does not start a column constraint.
+            let name_tok = lex_at(b, at)
+            if tok_after(name_tok) > to { return .None }
+            at = tok_after(name_tok)
         } else if tok_is(b, t, "SET") && tok_is(b, lex_at(b, at), "DEFAULT") {
             // The action is not a DEFAULT constraint on the child column.
             at = tok_after(lex_at(b, at))

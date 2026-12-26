@@ -422,13 +422,66 @@ priv fn pin_mark_usable(pin: std.SharedRwPin, end: u32) -> bool {
     false
 }
 
+priv fn guard_read_raw(raw: i32, at: u64, n: u64, mut dst: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    match fd_io(raw, |fd: std.os.Fd| -> Result<(), Error> {
+        try guard_read_fd(fd, at, n, mut dst)
+    }) {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+/// Append a small contiguous run of frames in an existing `-shm` region via targeted
+/// `aPgno` and `aHash` reads/writes instead of copying the full 32 KiB region.
+/// Returns `false` if any target `aPgno` slot is non-zero (aborted writer), telling
+/// the caller to fall back to the full-region rebuild path.
+priv fn publish_index_fd_targeted(raw: i32, reg: u64, idx: u64, pages: [u32], mut scratch: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
+    let reg_base = reg * GUARD_SHM_REGION
+    let pgno_off = reg_base + shm_pgnos(reg) + (idx - 1) * 4
+    let nbytes = pages.len * 4
+    guard_read_raw(raw, pgno_off, nbytes, mut scratch)?
+    for j in 0..pages.len {
+        if std.bytes.load_u32_le(scratch.view_of(), j * 4) != 0u32 { return false }
+    }
+    for j in 0..pages.len { scratch.put_u32_le(j * 4, pages[j]) }
+    // Write aPgno before aHash (matching walIndexAppend / shm_pin_append): a crash or I/O
+    // error before the header leaves aPgno non-zero so the next writer takes full recovery.
+    guard_write(raw, pgno_off, scratch.view_of())?
+    for j in 0..pages.len {
+        let slot_val = (idx + j).to_u16()
+        let key = shm_hash(pages[j])
+        let rem = SHM_SLOTS
+        let step = 32u64
+        let placed = false
+        while rem > 0 && !placed {
+            let probe = std.num.min(rem, std.num.min(step, SHM_SLOTS - key))
+            let hash_off = reg_base + SHM_HASH_AT + key * 2
+            guard_read_raw(raw, hash_off, probe * 2, mut scratch)?
+            for s in 0..probe {
+                if std.bytes.load_u16_le(scratch.view_of(), s * 2) == 0u16 {
+                    scratch.put_u16_le(0, slot_val)
+                    guard_write(raw, hash_off + s * 2, scratch.view_range(0, 2))?
+                    placed = true
+                    break
+                }
+            }
+            if !placed {
+                key = (key + probe) & (SHM_SLOTS - 1)
+                rem -= probe
+                if step < 2048u64 { step = step * 2u64 }
+            }
+        }
+        if !placed { fail Error.Corrupt }
+    }
+    true
+}
+
 priv fn publish_index_fd(mut p: Pager, shm: FileRef, start: u32, gen: Generation, committed: Frontier, frame_pages: [u32]) needs { std.sys.Fs } fails { Error } {
     let raw = shm.raw
-    let before = std.bytes.Bytes.new()
     let prev = match fd_io(raw, |fd: std.os.Fd| -> Result<Published, Error> {
         let none = no_shm_maps()
         defer drop_shm_maps(move none)
-        match (try { guard_read_index(fd, none.view_linear(), mut before)? }) {
+        match (try { guard_read_index(fd, none.view_linear(), mut p.io.index)? }) {
             .Ok(idx) => Result.Ok(idx.published),
             .Err(e) => Result.Err(e),
         }
@@ -438,49 +491,43 @@ priv fn publish_index_fd(mut p: Pager, shm: FileRef, start: u32, gen: Generation
     }
     if prev.end != start { fail Error.Busy }
     let shm_len = slot_len(p.files.shm)?
-    let buf = std.bytes.Bytes.zeroed(GUARD_SHM_REGION)
+    let buf = std.bytes.Bytes.new()
     let part = std.bytes.Bytes.new()
-    let current: Option<u64> = .None
     let i = 0u64
     while i < frame_pages.len {
-        let frame = start.to_u64() + i + 1
-        let reg = shm_region(frame)
-        match current {
-            .Some(cur) => if cur != reg {
-                guard_flush_index_region(raw, cur, buf)?
-                current = .None
-            },
-            .None => ()
-        }
-        if current is .None {
-            buf.clear()
-            buf.resize(GUARD_SHM_REGION, 0)
-            if (reg + 1) * GUARD_SHM_REGION <= shm_len {
-                if reg == 0 {
-                    match fd_io(raw, |fd: std.os.Fd| -> Result<(), Error> {
-                        try guard_read_fd(fd, GUARD_SHM_PREFIX, GUARD_SHM_REGION - GUARD_SHM_PREFIX, mut part)
-                    }) {
-                        .Ok(_) => (),
-                        .Err(e) => fail e,
-                    }
-                    buf.copy_from_slice(GUARD_SHM_PREFIX, part.view_of(), 0, GUARD_SHM_REGION - GUARD_SHM_PREFIX)
-                } else {
-                    match fd_io(raw, |fd: std.os.Fd| -> Result<(), Error> {
-                        try guard_read_fd(fd, reg * GUARD_SHM_REGION, GUARD_SHM_REGION, mut buf)
-                    }) {
-                        .Ok(_) => (),
-                        .Err(e) => fail e,
-                    }
-                }
+        let first_frame = start.to_u64() + i + 1
+        let reg = shm_region(first_frame)
+        let idx = shm_slot_idx(reg, first_frame)?
+        let cap = if reg == 0 { SHM_FIRST } else { SHM_PAGES }
+        let run = std.num.min(frame_pages.len - i, cap - idx + 1)
+        let reg_exists = (reg + 1) * GUARD_SHM_REGION <= shm_len
+        if idx > 1 && run <= 32 && reg_exists {
+            if publish_index_fd_targeted(raw, reg, idx, frame_pages[i..i + run], mut p.io.index)? {
+                i += run
+                continue
             }
-            shm_region_prepare(mut buf, reg, frame)?
-            current = .Some(reg)
         }
-        shm_append_prepared(mut buf, reg, frame, frame_pages[i])?
-        i += 1
-    }
-    if current is .Some(cur) {
-        guard_flush_index_region(raw, cur, buf)?
+        buf.clear()
+        buf.resize(GUARD_SHM_REGION, 0u8)
+        if idx > 1 && reg_exists {
+            if reg == 0 {
+                guard_read_raw(raw, GUARD_SHM_PREFIX, GUARD_SHM_REGION - GUARD_SHM_PREFIX, mut part)?
+                buf.copy_from_slice(GUARD_SHM_PREFIX, part.view_of(), 0, GUARD_SHM_REGION - GUARD_SHM_PREFIX)
+            } else {
+                guard_read_raw(raw, reg * GUARD_SHM_REGION, GUARD_SHM_REGION, mut buf)?
+            }
+            let zero_from = shm_pgnos(reg) + (idx - 1) * 4
+            if zero_from < SHM_HASH_AT {
+                let tail: [u8] = buf.slice_mut(zero_from, SHM_HASH_AT)
+                for byte in mut tail { byte = 0 }
+            }
+            shm_region_prepare(mut buf, reg, first_frame)?
+        }
+        for j in 0..run {
+            shm_append_prepared(mut buf, reg, first_frame + j, frame_pages[i + j])?
+        }
+        guard_flush_index_region(raw, reg, buf)?
+        i += run
     }
     index_header(prev, gen, committed, mut p.io.confirm)
     guard_write_index_header(raw, p.io.confirm.view_of())?
@@ -748,7 +795,7 @@ priv fn claim_wal_index(mut p: Pager) -> i32 needs { std.sys.Fs } fails { Error 
     }
     let recovered = try {
         guard_verify_names(p.files, .Single)?
-        guard_recover(mut p, shm, size)?
+        let _ = guard_recover(mut p, shm, size)?
         true
     }
     if recovered is .Err(e) {

@@ -624,14 +624,16 @@ priv fn transaction_control(sql: [u8], first: Token) -> bool {
 /// Run one statement of a script in order. Reads see the live head.
 priv fn execute_one(mut s: Session, sql: str, header: bool, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
     clear_statement_error(mut s)
-    let done = ss_execute(mut s, sql, header, mut out, .None)?
+    let none = no_shm_maps()
+    defer drop_shm_maps(move none)
+    let done = ss_execute_in(mut s, sql, header, mut out, .None, none.view_linear())?
     clear_statement_error(mut s)
     done
 }
 
 /// A script already found the top-level RETURNING boundary. Pass it to
 /// the INSERT compiler so it need not lex the entire VALUES list again.
-priv fn ss_execute(mut s: Session, sql: str, header: bool, mut out: Output, scanned: Option<InsertTail>) -> Outcome needs { std.sys.Fs } fails { Error } {
+priv fn ss_execute_in(mut s: Session, sql: str, header: bool, mut out: Output, scanned: Option<InsertTail>, maps: [ShmMap]) -> Outcome needs { std.sys.Fs } fails { Error } {
     let b: [u8] = sql
     let t = lex_at(b, 0)
     attach_created_main(mut s.pager)?
@@ -665,9 +667,9 @@ priv fn ss_execute(mut s: Session, sql: str, header: bool, mut out: Output, scan
     if !in_transaction(s.pager) && writer_access(s.pager.lease.access) &&
         is_rollback_dynamic(s.pager) && s.pager.files.main is .Some &&
         ss_needs_exclusive_start(sql, b, t) {
-        ensure_rollback_write(mut s)?
+        ensure_rollback_write_in(mut s, maps)?
     } else if !no_snapshot {
-        ensure_fresh_session(mut s, is_dml(b, t))?
+        ensure_fresh_session_in(mut s, maps, is_dml(b, t))?
     }
     check_repair_statement(s, b, t)?
     stamp_sql_clock(mut s.pager)
@@ -691,7 +693,7 @@ priv fn ss_execute(mut s: Session, sql: str, header: bool, mut out: Output, scan
     let op = parse_control(sql)?
     if op is .Schema { fail Error.Corrupt }
     if ss_reads_pages(op, b, t) { ss_page_access(mut s); end_read_rules(mut s) }
-    control(mut s, move op, header, mut out)?
+    control_in(mut s, move op, header, mut out, maps)?
     ss_state(s.pager)
 }
 
@@ -837,6 +839,12 @@ priv fn staged_outcome(move result: Result<Outcome, Error>, mut out: Output) -> 
 }
 
 priv fn run_statements(mut s: Session, sql: str, header: bool, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
+    let none = no_shm_maps()
+    defer drop_shm_maps(move none)
+    run_statements_in(mut s, sql, header, mut out, none.view_linear())?
+}
+
+priv fn run_statements_in(mut s: Session, sql: str, header: bool, mut out: Output, maps: [ShmMap]) -> Outcome needs { std.sys.Fs } fails { Error } {
     clear_statement_error(mut s)
     let b: [u8] = sql
     let res = ss_none()
@@ -850,7 +858,7 @@ priv fn run_statements(mut s: Session, sql: str, header: bool, mut out: Output) 
         let extent = sql_extent(b, start.off)?
         let end = extent.end
         clear_statement_error(mut s)
-        let result = try ss_execute(mut s, sql[start.off..end], header, mut out, .Some(insert_tail(extent, start.off)))
+        let result = try ss_execute_in(mut s, sql[start.off..end], header, mut out, .Some(insert_tail(extent, start.off)), maps)
         res = staged_outcome(move result, mut out)?
         at = end + 1
     }

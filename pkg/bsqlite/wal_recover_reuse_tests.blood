@@ -1,0 +1,197 @@
+namespace bsqlite
+
+// Count first frame batches. Individual page reads start after the frame header.
+priv layer WrrBatchFs: std.sys.Fs needs { std.sys.Fs, WalReadCount } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at == WAL_HEADER_LEN && len >= 512 { WalReadCount.inc() }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+priv fn wrr_int(mut db: Database, sql: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let rs = db.query(sql)?
+    if rs.rows.len() != 1 || rs.rows[0].vals.len() != 1 { fail Error.Corrupt }
+    let .Int(v) = rs.rows[0].vals[0] else { fail Error.Corrupt }
+    v
+}
+
+priv fn wrr_check_wal_dir_parity(mut db: Database) needs { std.sys.Fs } fails { Error } {
+    let .Wal(got) = db.session.pager.snap.base else { fail Error.Corrupt }
+    let .Live(pin) = db.session.pager.lease.guard else { fail Error.Corrupt }
+    let wal_len = slot_len(db.session.pager.files.wal)?
+    let fresh = scan_wal_with_recovered(mut db.session.pager, wal_len, .Some(pin), .None)?
+    assert got.committed.frames == fresh.committed.frames
+    assert got.committed.pages == fresh.committed.pages
+    assert got.committed.sum == fresh.committed.sum
+    let pages = got.committed.pages.to_u64()
+    for pg in 1u64..=pages {
+        let a = committed_frame(mut db.session.pager, PageId { raw: pg.to_u32() })?
+        let b: Option<WalFrame> = match fresh.map {
+            .Indexed(d) => match lookup_entry(mut db.session.pager.work, d, PageId { raw: pg.to_u32() })? {
+                .Some(.Frame(f)) => .Some(f),
+                _ => .None,
+            },
+            .Replay(_) => a,
+        }
+        assert a == b
+    }
+}
+
+test "wal recovery reuses guard_recover prefix without rescanning and matches full scan_wal" {
+    // 1. Multi-commit WAL with repeated page updates, uncommitted/torn tail, and recovery parity on real OS files.
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-rec-reuse")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/src.db"
+        let wal_path = "$path-wal"
+        let rec_path = "$dir/rec.db"
+        let rec_wal = "$rec_path-wal"
+        let rec_shm = "$rec_path-shm"
+
+        {
+            let w = Database.open_writer(path, dir)?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, body TEXT); CREATE INDEX ix_k ON t(k);")?
+            for tx in 0i64..25i64 {
+                let _ = w.exec("BEGIN IMMEDIATE")?
+                for j in 0i64..10i64 {
+                    let id = tx * 10 + j + 1
+                    let _ = w.exec_params("INSERT INTO t VALUES (?1, ?2, ?3)", [.Int(id), .Int(id % 17), .Text(std.bytes.of_str("payload-0123456789abcdef-0123456789abcdef"))])?
+                }
+                if tx > 0 {
+                    let upd = tx * 5
+                    let _ = w.exec_params("UPDATE t SET k = k + 100, body = ?1 WHERE id = ?2", [.Text(std.bytes.of_str("updated-row-payload")), .Int(upd)])?
+                }
+                let _ = w.exec("COMMIT")?
+            }
+            let _ = w.exec("DELETE FROM t WHERE id > 220")?
+            // Snapshot live DB + uncheckpointed WAL (no -shm) to simulate crash recovery.
+            let db_bytes = std.sys.Fs.read(path)?
+            let wal_bytes = std.sys.Fs.read(wal_path)?
+            let with_tail = std.bytes.Bytes.new()
+            with_tail.push_bytes(wal_bytes.view_of())
+            for _ in 0u64..128u64 { with_tail.push_u32_le(0xdead_beefu32) }
+            std.sys.Fs.write(rec_path, db_bytes)?
+            std.sys.Fs.write(rec_wal, std.bytes.Bytes.into_vec(move with_tail))?
+        }
+
+        // Reopen writer (recovers SHM + builds WAL directory from RecoveredWal) and verify exact parity with fresh scan_wal.
+        provide { WalReadCountMem, WrrBatchFs } {
+            let w2 = Database.open_writer(rec_path, dir)?
+            defer Database.close(move w2)
+            assert w2.session.pager.files.recovered
+            assert WalReadCount.reads() == 1
+            wrr_check_wal_dir_parity(mut w2)?
+            assert WalReadCount.reads() == 2
+            assert wrr_int(mut w2, "SELECT count(*) FROM t")? == 220
+            assert wrr_int(mut w2, "SELECT sum(k) FROM t WHERE id <= 20")? > 0
+
+            // Second live connection joins without recovery and sees the exact same data.
+            let w3 = Database.open_writer(rec_path, dir)?
+            defer Database.close(move w3)
+            assert !w3.session.pager.files.recovered
+            assert wrr_int(mut w3, "SELECT count(*) FROM t")? == 220
+
+            // Writing on recovered writer overwrites torn tail cleanly; peer sees the new commit.
+            let _ = w2.exec("INSERT INTO t VALUES (999, 777, 'after-recover')")?
+            assert wrr_int(mut w3, "SELECT count(*) FROM t")? == 221
+            assert wrr_int(mut w3, "SELECT k FROM t WHERE id = 999")? == 777
+
+            // Snapshot again before clean close so w4 also exercises recovery.
+            let db2 = std.sys.Fs.read(rec_path)?
+            let wal2 = std.sys.Fs.read(rec_wal)?
+            std.sys.Fs.write("$dir/rec2.db", db2)?
+            std.sys.Fs.write("$dir/rec2.db-wal", wal2)?
+        }
+
+        // Verify stale/mismatched RecoveredWal safely falls back to full scan_wal.
+        {
+            let w4 = Database.open_writer("$dir/rec2.db", dir)?
+            defer Database.close(move w4)
+            assert w4.session.pager.files.recovered
+            let .Wal(cur) = w4.session.pager.snap.base else { fail Error.Corrupt }
+            let .Live(pin) = w4.session.pager.lease.guard else { fail Error.Corrupt }
+            let .Some(gen) = cur.generation else { fail Error.Corrupt }
+            let .Some(wal_ref) = w4.session.pager.files.wal else { fail Error.Corrupt }
+            let bad_hdr = gen.header
+            bad_hdr.salt1 = bad_hdr.salt1 ^ 1u32
+            let bad = RecoveredWal {
+                wal_id: wal_ref.id,
+                rolling: Rolling { header: bad_hdr, checked: cur.committed.frames, sum: cur.committed.sum, committed: cur.committed },
+                pages: [],
+            }
+            let wal_len = slot_len(w4.session.pager.files.wal)?
+            let fb = scan_wal_with_recovered(mut w4.session.pager, wal_len, .Some(pin), .Some(move bad))?
+            assert fb.committed.frames == cur.committed.frames && fb.committed.pages == cur.committed.pages
+        }
+
+        // WAL -> DELETE -> WAL mode switch + reopen recovery.
+        {
+            let w5 = Database.open_writer(rec_path, dir)?
+            defer Database.close(move w5)
+            let _ = w5.exec("PRAGMA journal_mode=DELETE; INSERT INTO t VALUES (1000, 1, 'del'); PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT INTO t VALUES (1001, 2, 'wal2');")?
+            let db3 = std.sys.Fs.read(rec_path)?
+            let wal3 = std.sys.Fs.read(rec_wal)?
+            std.sys.Fs.write("$dir/rec3.db", db3)?
+            std.sys.Fs.write("$dir/rec3.db-wal", wal3)?
+        }
+        let _ = (try std.sys.Fs.remove(rec_shm)).ok()
+        {
+            let w6 = Database.open_writer("$dir/rec3.db", dir)?
+            defer Database.close(move w6)
+            assert w6.session.pager.files.recovered
+            wrr_check_wal_dir_parity(mut w6)?
+            assert wrr_int(mut w6, "SELECT count(*) FROM t")? == 223
+        }
+    }
+
+    // 2. SimFs crash recovery across 16 seeds: recovered writer always matches fresh scan_wal.
+    for seed in 0u64..16u64 {
+        provide { std.sim.SimDisk(), std.sys.SimFs } {
+            {
+                let w1 = Database.open_writer("/wrr-crash.db", "/")?
+                defer Database.close(move w1)
+                let _ = w1.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(k INTEGER PRIMARY KEY, v INT);")?
+                let _ = w1.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(1, 10), (2, 20); COMMIT")?
+                let _ = w1.exec("BEGIN IMMEDIATE; UPDATE t SET v = 25 WHERE k = 2; INSERT INTO t VALUES(3, 30); COMMIT")?
+                let _ = w1.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(4, 40);")?
+                std.sim.Disk.crash(seed)
+                let _ = (try w1.exec("ROLLBACK")).ok()
+            }
+            let w2 = Database.open_writer("/wrr-crash.db", "/")?
+            defer Database.close(move w2)
+            assert wrr_int(mut w2, "SELECT count(*) FROM t")? == 3
+            assert wrr_int(mut w2, "SELECT sum(v) FROM t")? == 65
+            if w2.session.pager.lease.guard is .Live {
+                wrr_check_wal_dir_parity(mut w2)?
+            }
+        }
+    }
+}
+
+test "open_wait discards the recovered prefix if pinning fails and reuses the successful retry" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs, SgLockCtrlMem, WalReadCountMem } {
+        {
+            let db = Database.open_writer("/src", "/")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(v); INSERT INTO t VALUES(12)")?
+            std.sys.Fs.write("/retry", std.sys.Fs.read("/src")?)?
+            std.sys.Fs.write("/retry-wal", std.sys.Fs.read("/src-wal")?)?
+        }
+        // Exhaust exactly one pin_live sampling window after rebuilding -shm.
+        SgLockCtrl.set(1, 0, 0, 0, 0, 16)
+        provide { SgLockFs } {
+            provide { WrrBatchFs } {
+                let db = Database.open_writer("/retry", "/", std.time.millis(5000))?
+                defer Database.close(move db)
+                assert db.session.pager.files.recovered
+                assert WalReadCount.reads() == 2
+                assert wrr_int(mut db, "SELECT v FROM t")? == 12
+                wrr_check_wal_dir_parity(mut db)?
+            }
+        }
+    }
+}

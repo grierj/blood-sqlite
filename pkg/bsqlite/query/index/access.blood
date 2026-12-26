@@ -228,7 +228,7 @@ priv fn choose_index(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> fail
 
 /// Rank again only after an over-budget probe. Exclude completed probes by
 /// physical root so a retry can never scan the same tree twice.
-priv fn choose_remaining_index(s: Schema, q: Query, t: TableRef, tried: [u32]) -> Option<IndexPlan> fails { Error } {
+priv fn choose_remaining_index(s: Schema, q: Query, t: TableRef, tried: [u32], candidates: Option<[u64]> = .None) -> Option<IndexPlan> fails { Error } {
     if t.root == 0 {
         for src in q.sources { if src.hint is .Force { fail Error.Unsupported } }
         return .None
@@ -239,9 +239,12 @@ priv fn choose_remaining_index(s: Schema, q: Query, t: TableRef, tried: [u32]) -
     if src.hint is .Table || (!forced && q.filter is .None && !order_only) { return .None }
     let best: Option<IndexPlan> = .None
     let best_score: u64 = 0
-    for i in 0..s.indexes.len() {
+    let count = match candidates { .Some(cs) => cs.len, .None => s.indexes.len() }
+    for pos in 0..count {
+        let i = match candidates { .Some(cs) => cs[pos], .None => pos }
+        if i >= s.indexes.len() { fail Error.Corrupt }
         let ix: DbIndex = s.indexes[i]
-        if !name_eq(ix.table, src.name) { continue }
+        if candidates is .None && !name_eq(ix.table, src.name) { continue }
         if src.hint is .Force(name) && !name_eq(ix.name, name) { continue }
         let is_partial: bool = ix.predicate.len > 0
         if (for root in tried { if root == ix.root { break true } } else { false }) { continue }

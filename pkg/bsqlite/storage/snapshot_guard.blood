@@ -511,7 +511,7 @@ priv fn guard_claim_offline_index(raw: i32, name: str, pre: std.sys.Stat, span: 
 /// Enter first-owner recovery while holding GUARD_WAL_RECOVER_LOCK and an
 /// exclusive DMS. Takes the write/recover span and proves main is alone;
 /// failures release all locks, success hands them to attach_recover_shm.
-priv fn guard_attach_first_index(mut p: Pager, shm: FileRef, main: FileRef, size: u64, span: u64) needs { std.sys.Fs } fails { Error } {
+priv fn guard_attach_first_index(mut p: Pager, shm: FileRef, main: FileRef, size: u64, span: u64) -> Option<RecoveredWal> needs { std.sys.Fs } fails { Error } {
     if (try {
         guard_take_write_span(shm.raw, span)?
         p.shm_needs_sole_owner = .Some(shm.id)

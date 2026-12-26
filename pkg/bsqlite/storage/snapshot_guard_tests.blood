@@ -978,3 +978,103 @@ test "guard_read_prefix rejects a torn header through read-only and read-write m
         assert (try guard_read_prefix(fd, ro_maps.view_of(), mut buf)) is .Err(.Busy)
     }
 }
+
+test "wal BEGIN IMMEDIATE skips redundant read-mark pin and stays consistent across peers, busy, and crashes" {
+    if !shared_wal_supported() { return }
+    // 1. Counting proof: BEGIN IMMEDIATE and BEGIN EXCLUSIVE take zero read-mark shared locks.
+    provide { std.sys.MemFs, SgLockCtrlMem } {
+        provide { SgLockFs } {
+            let db = Database.open_writer("/imm-count", "/")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); PRAGMA journal_mode=WAL; INSERT INTO t VALUES(1, 10);")?
+            assert db.session.pager.lease.access is .SharedWriter
+            for slot in 0u64..GUARD_SHM_READERS {
+                SgLockCtrl.set(slot, 0u64, 0i32, 0u64, 0i32, 0u64)
+                let _ = db.exec("BEGIN IMMEDIATE")?
+                let (e1, s1, u1) = SgLockCtrl.counts()
+                SgLockCtrl.reset()
+                assert e1 == 0u64 && s1 == 0u64 && u1 == 0u64
+                assert db.session.pager.tx_write_lock && !db.session.pager.read_lock_held
+                let _ = db.exec("ROLLBACK")?
+
+                SgLockCtrl.set(slot, 0u64, 0i32, 0u64, 0i32, 0u64)
+                let _ = db.exec("BEGIN EXCLUSIVE")?
+                let (e2, s2, u2) = SgLockCtrl.counts()
+                SgLockCtrl.reset()
+                assert e2 == 0u64 && s2 == 0u64 && u2 == 0u64
+                assert db.session.pager.tx_write_lock && !db.session.pager.read_lock_held
+                let _ = db.exec("ROLLBACK")?
+            }
+        }
+    }
+
+    // 2. Real OS Fs: two writers in turns, stale snapshot (DML + DDL), and Busy contention.
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-imm-wal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/imm.db"
+        let w1 = Database.open_writer(path, dir)?
+        defer Database.close(move w1)
+        let _ = w1.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1, 100);")?
+        let w2 = Database.open_writer(path, dir)?
+        defer Database.close(move w2)
+        w1.set_busy_timeout(std.time.millis(0))
+        w2.set_busy_timeout(std.time.millis(0))
+
+        // Alternating turns with BEGIN IMMEDIATE and BEGIN EXCLUSIVE.
+        for i in 0i64..10i64 {
+            let k1 = 10i64 + i * 2i64
+            let k2 = k1 + 1i64
+            let _ = w1.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES($k1, ${k1 * 10}); COMMIT")?
+            let _ = w2.exec(if i % 2 == 0 { "BEGIN IMMEDIATE" } else { "BEGIN EXCLUSIVE" })?
+            assert wr_int(mut w2, "SELECT v FROM t WHERE k = $k1")? == k1 * 10
+            let _ = w2.exec("INSERT INTO t VALUES($k2, ${k2 * 10}); COMMIT")?
+            assert wr_int(mut w1, "SELECT v FROM t WHERE k = $k2")? == k2 * 10
+        }
+
+        // Stale writer sees peer's DML + DDL immediately upon BEGIN IMMEDIATE.
+        let _ = w1.exec("BEGIN IMMEDIATE; CREATE TABLE t2(id INTEGER PRIMARY KEY, note TEXT); INSERT INTO t2 VALUES(1, 'from-w1'); INSERT INTO t VALUES(99, 990); COMMIT")?
+        let _ = w2.exec("BEGIN IMMEDIATE")?
+        assert wr_int(mut w2, "SELECT v FROM t WHERE k = 99")? == 990
+        let _ = w2.exec("INSERT INTO t2 VALUES(2, 'from-w2'); COMMIT")?
+        assert wr_int(mut w1, "SELECT count(*) FROM t2")? == 2
+
+        // Busy when write lock is held by peer; succeeds once peer commits.
+        let _ = w1.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(100, 1000);")?
+        assert (try w2.exec("BEGIN IMMEDIATE")) is .Err(.Busy)
+        assert !w2.is_in_transaction() && !w2.session.pager.tx_write_lock && !w2.session.pager.read_lock_held
+        assert (try w2.exec("BEGIN EXCLUSIVE")) is .Err(.Busy)
+        assert !w2.is_in_transaction() && !w2.session.pager.tx_write_lock && !w2.session.pager.read_lock_held
+        let _ = w1.exec("COMMIT")?
+        let _ = w2.exec("BEGIN IMMEDIATE")?
+        assert wr_int(mut w2, "SELECT v FROM t WHERE k = 100")? == 1000
+        let _ = w2.exec("INSERT INTO t VALUES(101, 1010); COMMIT")?
+        assert wr_int(mut w1, "SELECT v FROM t WHERE k = 101")? == 1010
+    }
+
+    // 3. SimFs crash between steps: committed BEGIN IMMEDIATE survives, uncommitted vanishes.
+    for seed in 0u64..8u64 {
+        provide { std.sim.SimDisk(), std.sys.SimFs } {
+            {
+                let w1 = Database.open_writer("/crash.db", "/")?
+                defer Database.close(move w1)
+                let _ = w1.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE t(k INTEGER PRIMARY KEY, v INT);")?
+                let _ = w1.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(1, 11); COMMIT")?
+                let w2 = Database.open_writer("/crash.db", "/")?
+                defer Database.close(move w2)
+                let _ = w2.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(2, 22);")?
+                std.sim.Disk.crash(seed)
+                // Close handles after simulated crash without checkpointing.
+                let _ = (try w2.exec("ROLLBACK")).ok()
+            }
+            let w3 = Database.open_writer("/crash.db", "/")?
+            defer Database.close(move w3)
+            let _ = w3.exec("PRAGMA synchronous=FULL;")?
+            assert wr_int(mut w3, "SELECT count(*) FROM t")? == 1
+            assert wr_int(mut w3, "SELECT v FROM t WHERE k = 1")? == 11
+            let _ = w3.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(3, 33); COMMIT")?
+            assert wr_int(mut w3, "SELECT count(*) FROM t")? == 2
+        }
+    }
+}

@@ -1,0 +1,337 @@
+namespace bsqlite
+
+priv fn catalog_references(cat: Catalog) -> Vec<ReferenceRule> fails { Error } {
+    let rules: Vec<ReferenceRule> = []
+    let retained = 0u64
+    let i = cat.tables.len()
+    while i > 0 {
+        i -= 1
+        if !cat.tables[i].has_references { continue }
+        let table = TableId { raw: i.to_u32() }
+        for rule in move reference_rules(cat, table, cat.schema.tables[i].sql)? {
+            charge_reference(rule, mut retained)?
+            rules.push(move rule)
+        }
+    }
+    rules
+}
+
+priv fn dsp_next(mut rng: u64) -> u64 {
+    rng = rng ^ (rng << 13)
+    rng = rng ^ (rng >> 7)
+    rng = rng ^ (rng << 17)
+    rng
+}
+
+priv fn dsp_dflt_eq(a: Dflt, b: Dflt) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Null, .Null) => true,
+        (.Int(x), .Int(y)) => x == y,
+        (.Real(x), .Real(y)) => x == y,
+        (.Text(x), .Text(y)) => x == y,
+        (.Blob(x), .Blob(y)) => x == y,
+        (.CurrentDate, .CurrentDate) => true,
+        (.CurrentTime, .CurrentTime) => true,
+        (.CurrentTimestamp, .CurrentTimestamp) => true,
+        (.Expr(x), .Expr(y)) => x == y,
+        (.Unsupported, .Unsupported) => true,
+        _ => false,
+    }
+}
+
+priv fn dsp_type_choice(k: u64, strict: bool) -> str {
+    if strict {
+        match k % 6 {
+            0 => "INT",
+            1 => "INTEGER",
+            2 => "REAL",
+            3 => "TEXT",
+            4 => "BLOB",
+            _ => "ANY",
+        }
+    } else {
+        match k % 12 {
+            0 => "",
+            1 => "INT",
+            2 => "INTEGER",
+            3 => "TEXT",
+            4 => "REAL",
+            5 => "BLOB",
+            6 => "NUMERIC(10, 2)",
+            7 => "VARCHAR(64)",
+            8 => "UNSIGNED BIG INT",
+            9 => "CHARACTER VARYING (32)",
+            10 => "\"INTEGER\"",
+            _ => "DECIMAL(+8, -2)",
+        }
+    }
+}
+
+priv fn dsp_default_choice(k: u64, strict: bool) -> str {
+    if strict {
+        match k % 5 {
+            0 => "NULL",
+            1 => "0",
+            2 => "-42",
+            3 => "'abc'",
+            _ => "(1 + 2)",
+        }
+    } else {
+        match k % 11 {
+            0 => "NULL",
+            1 => "0",
+            2 => "-42",
+            3 => "+7",
+            4 => "3.25",
+            5 => "'hello'",
+            6 => "x'0a0b'",
+            7 => "CURRENT_DATE",
+            8 => "CURRENT_TIME",
+            9 => "CURRENT_TIMESTAMP",
+            _ => "(1 + 2 * 3)",
+        }
+    }
+}
+
+priv fn dsp_coll_choice(k: u64) -> str {
+    match k % 3 {
+        0 => "BINARY",
+        1 => "NOCASE",
+        _ => "RTRIM",
+    }
+}
+
+priv fn dsp_ref_action(k: u64) -> str {
+    match k % 5 {
+        0 => "NO ACTION",
+        1 => "RESTRICT",
+        2 => "CASCADE",
+        3 => "SET NULL",
+        _ => "SET DEFAULT",
+    }
+}
+
+priv fn dsp_col_name(i: u64, style: u64) -> str {
+    let base = "c$i"
+    match style % 4 {
+        0 => base,
+        1 => "\"$base\"",
+        2 => "[$base]",
+        _ => "`$base`",
+    }
+}
+
+priv fn dsp_ref_parent_eq(a: Option<ParentKey>, b: Option<ParentKey>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => {
+            if x.table != y.table || x.tree != y.tree || x.pairs.len() != y.pairs.len() { return false }
+            for i in 0..x.pairs.len() {
+                let pa = x.pairs[i]
+                let pb = y.pairs[i]
+                if pa.child != pb.child || pa.affinity != pb.affinity || pa.coll != pb.coll { return false }
+                let same_parent = match (pa.parent, pb.parent) {
+                    (.Rowid, .Rowid) => true,
+                    (.Column(ca), .Column(cb)) => ca == cb,
+                    _ => false,
+                }
+                if !same_parent { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn dsp_ref_rules_eq(a: [ReferenceRule], b: [ReferenceRule]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        let ra = a[i]
+        let rb = b[i]
+        if ra.owner != rb.owner || ra.ordinal != rb.ordinal || ra.parent_name != rb.parent_name ||
+            ra.remove != rb.remove || ra.update != rb.update || ra.timing != rb.timing ||
+            ra.columns.len() != rb.columns.len() || ra.parent_columns.len() != rb.parent_columns.len() {
+            return false
+        }
+        for j in 0..ra.columns.len() {
+            if ra.columns[j] != rb.columns[j] { return false }
+        }
+        for j in 0..ra.parent_columns.len() {
+            if ra.parent_columns[j] != rb.parent_columns[j] { return false }
+        }
+        if !dsp_ref_parent_eq(ra.resolved, rb.resolved) { return false }
+    }
+    true
+}
+
+test "single-pass CREATE TABLE matches parse_create_table across 2000 random schemas" {
+    let rng: u64 = 0x51a7_beef_cafe_1234
+    for seed in 0u64..2000u64 {
+        let strict = (dsp_next(mut rng) & 3) == 0
+        let without_rowid = (dsp_next(mut rng) & 3) == 0
+        let ncols = 2 + (dsp_next(mut rng) % 6)
+        let pk_mode = if without_rowid { 1 + (dsp_next(mut rng) % 3) } else { dsp_next(mut rng) % 4 }
+        // pk_mode: 0 = none, 1 = col-level on c0, 2 = table-level single, 3 = table-level composite
+        let sql = "CREATE TABLE "
+        if (dsp_next(mut rng) & 7) == 0 { sql.push("IF NOT EXISTS ") }
+        if (dsp_next(mut rng) & 7) == 0 { sql.push("main.") }
+        sql.push("t$seed (")
+        let pk_col = if pk_mode == 1 { 0u64 } else if pk_mode == 2 { dsp_next(mut rng) % ncols } else { ncols }
+        let pk_col2 = if pk_mode == 3 { 1u64 } else { ncols }
+        for ci in 0..ncols {
+            if ci > 0 { sql.push(", ") }
+            sql.push(dsp_col_name(ci, dsp_next(mut rng)))
+            let is_gen = ci > 1 && ci != pk_col && ci != pk_col2 && (dsp_next(mut rng) % 7) == 0
+            let ty = if ci == 0 && pk_mode == 1 && (dsp_next(mut rng) & 1) == 0 {
+                "INTEGER"
+            } else {
+                dsp_type_choice(dsp_next(mut rng), strict)
+            }
+            if ty.len > 0 {
+                sql.push(" ")
+                sql.push(ty)
+            }
+            if (dsp_next(mut rng) & 3) == 0 {
+                sql.push(" COLLATE ")
+                sql.push(dsp_coll_choice(dsp_next(mut rng)))
+            }
+            if (dsp_next(mut rng) & 3) == 0 {
+                sql.push(" NOT NULL")
+            }
+            if ci == 0 && pk_mode == 1 {
+                sql.push(" PRIMARY KEY")
+                let desc = (dsp_next(mut rng) & 3) == 0
+                if desc { sql.push(" DESC") }
+                else if (dsp_next(mut rng) & 3) == 0 { sql.push(" ASC") }
+                if !without_rowid && !desc && decl_eq_integer(ty) && (dsp_next(mut rng) & 3) == 0 {
+                    sql.push(" AUTOINCREMENT")
+                }
+            } else if is_gen {
+                if (dsp_next(mut rng) & 1) == 0 { sql.push(" GENERATED ALWAYS") }
+                sql.push(" AS (c0 + 1)")
+                let gm = dsp_next(mut rng) % 3
+                if gm == 0 { sql.push(" VIRTUAL") }
+                else if gm == 1 { sql.push(" STORED") }
+            } else {
+                if (dsp_next(mut rng) & 1) == 0 {
+                    sql.push(" DEFAULT ")
+                    sql.push(dsp_default_choice(dsp_next(mut rng), strict))
+                    if (dsp_next(mut rng) & 7) == 0 {
+                        sql.push(" DEFAULT ")
+                        sql.push(dsp_default_choice(dsp_next(mut rng), strict))
+                    }
+                }
+                if (dsp_next(mut rng) % 5) == 0 {
+                    sql.push(" UNIQUE")
+                }
+                if (dsp_next(mut rng) % 5) == 0 {
+                    sql.push(" REFERENCES parent(id) ON DELETE ")
+                    sql.push(dsp_ref_action(dsp_next(mut rng)))
+                }
+            }
+            if (dsp_next(mut rng) % 7) == 0 {
+                sql.push(" COLLATE ")
+                sql.push(dsp_coll_choice(dsp_next(mut rng)))
+            }
+        }
+        if pk_mode == 2 {
+            sql.push(", PRIMARY KEY (c$pk_col")
+            if (dsp_next(mut rng) & 3) == 0 {
+                sql.push(" COLLATE ")
+                sql.push(dsp_coll_choice(dsp_next(mut rng)))
+            }
+            if (dsp_next(mut rng) & 3) == 0 { sql.push(" DESC") }
+            sql.push(")")
+        } else if pk_mode == 3 {
+            sql.push(", PRIMARY KEY (c1")
+            if (dsp_next(mut rng) & 1) == 0 { sql.push(" COLLATE NOCASE") }
+            if (dsp_next(mut rng) & 1) == 0 { sql.push(" DESC") }
+            sql.push(", c0")
+            if (dsp_next(mut rng) & 3) == 0 { sql.push(", c1 COLLATE RTRIM") }
+            sql.push(")")
+        }
+        if (dsp_next(mut rng) % 4) == 0 {
+            sql.push(", FOREIGN KEY (c0) REFERENCES parent(id) ON UPDATE ")
+            sql.push(dsp_ref_action(dsp_next(mut rng)))
+            if (dsp_next(mut rng) & 1) == 0 { sql.push(" DEFERRABLE INITIALLY DEFERRED") }
+        }
+        sql.push(")")
+        if without_rowid && strict {
+            if (dsp_next(mut rng) & 1) == 0 { sql.push(" WITHOUT ROWID, STRICT") }
+            else { sql.push(" STRICT, WITHOUT ROWID") }
+        } else if without_rowid {
+            sql.push(" WITHOUT ROWID")
+        } else if strict {
+            sql.push(" STRICT")
+        }
+
+        let def = write_table(sql)?
+        let ref_specs = parse_create_table(def.table.sql)
+        assert def.table.cols.len() == ref_specs.len()
+        for i in 0..ref_specs.len() {
+            let a = def.table.cols[i]
+            let b = ref_specs[i]
+            assert a.name == b.name
+            assert a.decl == b.decl
+            let exp_aff = if strict && name_eq(b.decl.trim(), "ANY") { Affinity.Blob } else { b.affinity }
+            assert a.affinity == exp_aff
+            assert a.coll == b.coll
+            assert a.pk == b.pk
+            assert a.integer_pk == b.integer_pk
+            assert a.not_null == b.not_null
+            assert a.slot == b.slot
+            assert dsp_dflt_eq(a.dflt, b.dflt)
+            assert a.dflt_text == b.dflt_text
+            assert a.generated == b.generated
+            assert a.generated_expr == b.generated_expr
+            assert a.generated_virtual == b.generated_virtual
+            assert a.autoincrement == b.autoincrement
+        }
+    }
+}
+
+test "admit physical_catalog reuses parsed FK ReferenceSites identically to catalog_references" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/dsp-fk.db", "/")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE p1(id INTEGER PRIMARY KEY, code TEXT UNIQUE COLLATE NOCASE);")?
+            let _ = db.exec("CREATE TABLE p2(a INT, b TEXT, PRIMARY KEY(b, a)) WITHOUT ROWID;")?
+            let _ = db.exec("CREATE TABLE c1(id INTEGER PRIMARY KEY, p1_id INT REFERENCES p1 ON DELETE CASCADE, code TEXT REFERENCES p1(code) ON UPDATE RESTRICT DEFERRABLE INITIALLY DEFERRED);")?
+            let _ = db.exec("CREATE TABLE c2(x INT, y TEXT, parent_id INT REFERENCES c2(id), id INTEGER PRIMARY KEY, FOREIGN KEY(x, y) REFERENCES p2(a, b) ON DELETE SET NULL ON UPDATE CASCADE, FOREIGN KEY(x) REFERENCES missing_tbl(z));")?
+            let _ = db.exec("CREATE TABLE c3(k INT PRIMARY KEY, v TEXT NOT NULL DEFAULT 'hi') STRICT, WITHOUT ROWID;")?
+        }
+        let db2 = Database.open_writer("/dsp-fk.db", "/")?
+        defer Database.close(move db2)
+        let .Some(cat) = db2.session.catalog else { fail Error.Corrupt }
+        let .Some(objs) = cat.objects else { fail Error.Corrupt }
+        let expected = catalog_references(cat)?
+        assert objs.references.len() == 5
+        assert objs.references[0].parent_name == "missing_tbl"
+        assert objs.references[1].parent_name == "p2"
+        assert objs.references[2].parent_name == "c2"
+        assert objs.references[3].parent_name == "p1" && objs.references[3].parent_columns.len() == 1
+        assert objs.references[4].parent_name == "p1" && objs.references[4].parent_columns.len() == 0
+        assert dsp_ref_rules_eq(objs.references.view_of(), expected.view_of())
+    }
+}
+
+test "GENERATED is a name in foreign keys, MATCH clauses and named constraints" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/names.db", "/")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE GENERATED(id INTEGER PRIMARY KEY);
+                CREATE TABLE t(a INT REFERENCES GENERATED(id) MATCH GENERATED,
+                    b INT CONSTRAINT GENERATED NOT NULL, c INT GENERATED ALWAYS AS (a+b));
+                INSERT INTO GENERATED VALUES(1); INSERT INTO t(a,b) VALUES(1,2)")?
+        }
+        for writer in [true, false] {
+            let db = if writer { Database.open_writer("/names.db", "/")? } else { Database.open("/names.db")? }
+            defer Database.close(move db)
+            let result = db.query("SELECT c FROM t")?
+            assert result.rows.len() == 1 && result.rows[0].vals[0] is .Int(3)
+        }
+    }
+}

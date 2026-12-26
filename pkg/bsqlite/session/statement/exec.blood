@@ -266,7 +266,7 @@ priv fn plan_is_writer(plan: PreparedSql) -> bool {
 
 priv fn plan_allowed_while_active(plan: PreparedSql, access: ActiveAccess) -> bool {
     match plan.body {
-        .Single(_) | .Point(_) | .Select(_) | .Join(_) => true,
+        .Single(_) | .Point(_) | .Select(_) | .BoundRead(_) | .Join(_) => true,
         .Schema(_) => access is .Idle,
         .Command(op) => control_allowed_while_active(op, access),
         .Data(prog) => if prog.view().body is .Select { true } else { !(access is .Writer) },
@@ -328,6 +328,16 @@ priv fn leave_activity(mut db: Database, mut st: Statement) {
             }
         }
     }
+}
+
+priv fn start_stmt_bound_read(mut s: Session, mut st: Statement) needs { std.sys.Fs } fails { Error } {
+    if st.reading.len() != 0 || !(st.plan.body is .BoundRead) { fail Error.Corrupt }
+    let prev = std.mem.replace(mut st.plan.body, .BoundRead([]))
+    let .BoundRead(plans) = move prev else { fail Error.Corrupt }
+    defer { st.plan.body = .BoundRead(move plans) }
+    if plans.len() != 1 { fail Error.Corrupt }
+    errdefer st.reading.clear()
+    start_bound_read(mut s, mut plans[0], st.values.view_of(), mut st.reading)?
 }
 
 priv fn start_stmt_join(mut s: Session, mut st: Statement) needs { std.sys.Fs } fails { Error } {
@@ -650,13 +660,14 @@ priv fn promote_read(mut s: Session, mut st: Statement) -> StepResult needs { st
 
 /// Keep `.Command`/`.Data`/`.Schema` setup (and its large `Output` stack slot)
 /// out of the per-row resumed pull path.
-priv fn start_on_owner(mut s: Session, mut st: Statement, kind: ActiveKind, skip_fast_dml: bool) -> StepResult needs { std.sys.Fs } fails { Error } {
+priv fn start_on_owner(mut s: Session, mut st: Statement, kind: ActiveKind, maps: [ShmMap], skip_fast_dml: bool) -> StepResult needs { std.sys.Fs } fails { Error } {
     match st.plan.body {
         .Single(_) | .Point(_) => fail Error.Corrupt,
         .Select(_) => {
             let root = start_stmt_plan(mut s, mut st)?
             plan_rules(mut s, root)?
         }
+        .BoundRead(_) => start_stmt_bound_read(mut s, mut st)?,
         .Join(_) => start_stmt_join(mut s, mut st)?,
         .Schema(edit) => { run_schema_edit(mut s, edit.view(), st.plan.source)?; return .Done }
         .Command(op) => {
@@ -677,7 +688,7 @@ priv fn start_on_owner(mut s: Session, mut st: Statement, kind: ActiveKind, skip
             if st.plan.page_access { end_read_rules(mut s) }
             errdefer { if s.reading.len() != 0 { s.reading.clear() } }
             stamp_sql_clock(mut s.pager)
-            control(mut s, op.clone(), false, mut out)?
+            control_in(mut s, op.clone(), false, mut out, maps)?
             if s.reading.len() != 0 {
                 st.reading = std.mem.replace(mut s.reading, [])
                 return resume_read_in(mut s, mut st.reading, mut st.cells)?
@@ -812,7 +823,7 @@ priv fn step_checked(mut s: Session, mut st: Statement, kind: ActiveKind, maps: 
         } else if s.pager.fast_paths && st.plan.body is .Point(point) {
             let direct = start_point(mut s, point.view(), st.values.view_of(), mut st.cells, mut st.state)?
             if direct is .Some(row) { row } else { promote_read(mut s, mut st)? }
-        } else { start_on_owner(mut s, mut st, kind, skip_fast_dml)? }
+        } else { start_on_owner(mut s, mut st, kind, maps, skip_fast_dml)? }
     } else { resume_on_owner(mut s, mut st, was_pull_read)? }
     // A resumed non-draining pull already checked the watch lease at entry;
     // resume_plan_in/resume_read_in never change lease.guard, and every physical

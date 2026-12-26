@@ -1,0 +1,82 @@
+namespace bsqlite
+
+priv fn br_data(mut db: Database, fast: bool) needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec(if fast { "PRAGMA bsqlite_fast_paths=1" } else { "PRAGMA bsqlite_fast_paths=0" })?
+    let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT COLLATE NOCASE, n NUMERIC);
+        INSERT INTO t VALUES (1,'a',3),(2,'A',2),(3,'b',1),(4,'a',1),(5,'C',NULL),(6,NULL,4);
+        CREATE INDEX tn ON t(n,id);
+        CREATE INDEX tk ON t(k,n,id);
+        CREATE INDEX tp ON t(n) WHERE k IS NOT NULL;
+        CREATE TABLE wr(k TEXT COLLATE NOCASE, n INT, PRIMARY KEY(k DESC,n)) WITHOUT ROWID;
+        INSERT INTO wr VALUES ('a',1),('A',2),('b',2),('c',3)")?
+}
+
+priv fn br_compare(mut fast: Database, mut slow: Database, sql: str, bound: bool) needs { std.sys.Fs } fails { Error } {
+    let a = fast.prepare(sql)?
+    defer test_close_statement(move a, mut fast)
+    let b = slow.prepare(sql)?
+    defer test_close_statement(move b, mut slow)
+    assert (a.plan.body is .BoundRead) == bound
+    assert !(b.plan.body is .BoundRead)
+    let cases: Vec<Vec<OwnedVal>> = [
+        [.Int(1), .Int(3), .Int(0)],
+        [.Text(std.bytes.of_str("A")), .Text(std.bytes.of_str("2.0")), .Real(1.0)],
+        [.Null, .Int(0), .Null],
+        [.Text(std.bytes.of_str("a%")), .Int(-1), .Int(-1)],
+        [.Blob([1, 2]), .Int(2), .Int(1)],
+        [.Real(2.0), .Int(1), .Int(0)],
+        [.Int(1), .Int(3), .Int(0)],
+    ]
+    for params in cases {
+        let lhs = jc_run_all(mut fast, mut a, params.view_of())?
+        let rhs = jc_run_all(mut slow, mut b, params.view_of())?
+        assert jc_rows_eq(lhs.view_of(), rhs.view_of())
+    }
+}
+
+test "prepared single-table reads match the general binder across resets and changing types" {
+    provide { std.sys.MemFs } {
+        let fast = Database.open_memory([], .Exclusive)?
+        defer Database.close(move fast)
+        let slow = Database.open_memory([], .Exclusive)?
+        defer Database.close(move slow)
+        br_data(mut fast, true)?
+        br_data(mut slow, false)?
+        for sql in [
+            "SELECT id,k,n FROM t WHERE ?1 < n ORDER BY n,id LIMIT ?2 OFFSET ?3",
+            "SELECT min(n),sum(n),count(*) FROM t WHERE k=?1 LIMIT ?2 OFFSET ?3",
+            "SELECT k,count(*) FROM t GROUP BY k HAVING count(*)>=?1 ORDER BY k LIMIT ?2 OFFSET ?3",
+            "SELECT DISTINCT k COLLATE NOCASE FROM t WHERE n>=?1 ORDER BY 1 LIMIT ?3,?2",
+            "SELECT id FROM t WHERE n=?1 OR k=?1 COLLATE BINARY ORDER BY id LIMIT ?2 OFFSET ?3",
+            "SELECT id FROM t WHERE n BETWEEN ?1 AND 3 ORDER BY id LIMIT ?2 OFFSET ?3",
+            "SELECT id FROM t WHERE k LIKE ?1 ESCAPE '!' ORDER BY id LIMIT ?2 OFFSET ?3",
+            "SELECT k,n FROM wr WHERE k>=?1 ORDER BY k DESC,n LIMIT ?2 OFFSET ?3",
+            "SELECT n FROM t WHERE k IS NOT NULL AND n>=?1 ORDER BY n LIMIT ?2 OFFSET ?3",
+        ] {
+            br_compare(mut fast, mut slow, sql, true)?
+        }
+        // A bare LIKE pattern still needs the binder to inspect its value.
+        br_compare(mut fast, mut slow, "SELECT id FROM t WHERE k LIKE ?1 ORDER BY id LIMIT ?2 OFFSET ?3", false)?
+    }
+}
+
+test "bound read restores operands on bad LIMIT and rebinds after schema and fast path changes" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory([], .Exclusive)?
+        defer Database.close(move db)
+        br_data(mut db, true)?
+        let st = db.prepare("SELECT id FROM t WHERE k=?1 ORDER BY n,id LIMIT ?2")?
+        defer test_close_statement(move st, mut db)
+        assert st.plan.body is .BoundRead
+        assert (try jc_run_all(mut db, mut st, [.Text(std.bytes.of_str("a")), .Real(1.5)])) is .Err(.Sql)
+        assert (try st.reset(mut db)) is .Err(.Sql)
+        let first = jc_run_all(mut db, mut st, [.Text(std.bytes.of_str("A")), .Int(1)])?
+        assert first.len() == 1 && first[0][0] is .Int(4)
+        let _ = db.exec("DROP INDEX tk; INSERT INTO t VALUES (7,'a',0)")?
+        let second = jc_run_all(mut db, mut st, [.Text(std.bytes.of_str("a")), .Int(1)])?
+        assert second.len() == 1 && second[0][0] is .Int(7)
+        let _ = db.exec("PRAGMA bsqlite_fast_paths=0")?
+        let third = jc_run_all(mut db, mut st, [.Text(std.bytes.of_str("a")), .Int(1)])?
+        assert !(st.plan.body is .BoundRead) && jc_rows_eq(second.view_of(), third.view_of())
+    }
+}

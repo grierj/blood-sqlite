@@ -9,7 +9,13 @@ priv fn require_writer(mut s: Session) fails { Error } {
 }
 
 priv fn begin_locked_session(mut s: Session, kind: Transaction, refresh: bool, use_schema: bool, mark_used: bool) needs { std.sys.Fs } fails { Error } {
-    if refresh { ensure_fresh_session(mut s)? }
+    let none = no_shm_maps()
+    defer drop_shm_maps(move none)
+    begin_locked_session_in(mut s, kind, refresh, use_schema, mark_used, none.view_linear())?
+}
+
+priv fn begin_locked_session_in(mut s: Session, kind: Transaction, refresh: bool, use_schema: bool, mark_used: bool, maps: [ShmMap]) needs { std.sys.Fs } fails { Error } {
+    if refresh { ensure_fresh_session_in(mut s, maps)? }
     if use_schema {
         fresh_catalog(mut s)?
         if mark_used { s.rules.schema_used = true }
@@ -30,7 +36,7 @@ priv fn begin_auto_session(mut s: Session, use_schema: bool) needs { std.sys.Fs 
     begin_locked_session(mut s, .Auto, shared, use_schema, true)?
 }
 
-priv fn begin_explicit_session(mut s: Session, mode: BeginMode) needs { std.sys.Fs } fails { Error } {
+priv fn begin_explicit_session(mut s: Session, mode: BeginMode, maps: [ShmMap]) needs { std.sys.Fs } fails { Error } {
     let eager = mode is .Immediate || mode is .Exclusive
     s.pager.tx_eager = eager
     if !eager {
@@ -55,15 +61,15 @@ priv fn begin_explicit_session(mut s: Session, mode: BeginMode) needs { std.sys.
     if access is .SharedWriter {
         acquire_wal_write_lock(mut s.pager)?
         errdefer release_session_locks(mut s)
-        begin_locked_session(mut s, .Explicit, true, true, false)?
+        begin_locked_session_in(mut s, .Explicit, true, true, false, maps)?
         s.pager.tx_snap = .None
     } else if writer_access(access) && is_rollback_dynamic(s.pager) && s.pager.files.main is .Some {
-        ensure_rollback_write(mut s)?
+        ensure_rollback_write_in(mut s, maps)?
         errdefer release_session_locks(mut s)
-        begin_locked_session(mut s, .Explicit, false, true, false)?
+        begin_locked_session_in(mut s, .Explicit, false, true, false, maps)?
         s.pager.tx_snap = .None
     } else {
-        begin_deferred(mut s, .Explicit)?
+        begin_deferred_in(mut s, .Explicit, maps)?
     }
 }
 
@@ -73,19 +79,19 @@ priv fn statement_pinned(p: Pager) -> bool {
     p.read_lock_held && !p.tx_write_lock && p.lease.guard is .Live
 }
 
-priv fn begin_savepoint_session(mut s: Session) needs { std.sys.Fs } fails { Error } {
+priv fn begin_savepoint_session_in(mut s: Session, maps: [ShmMap]) needs { std.sys.Fs } fails { Error } {
     s.pager.tx_eager = false
-    begin_deferred(mut s, .OuterSavepoint)?
+    begin_deferred_in(mut s, .OuterSavepoint, maps)?
 }
 
 /// Begin a transaction that takes no write lock up front. A shared or reader
 /// lease, or a dynamic rollback file, refreshes first and arms the deferred read
 /// snapshot; on failure a begun transaction aborts, else the refresh's locks go.
-priv fn begin_deferred(mut s: Session, kind: Transaction) needs { std.sys.Fs } fails { Error } {
+priv fn begin_deferred_in(mut s: Session, kind: Transaction, maps: [ShmMap]) needs { std.sys.Fs } fails { Error } {
     let access = s.pager.lease.access
     if access is .SharedWriter || access is .Reader || (is_rollback_dynamic(s.pager) && s.pager.files.main is .Some) {
         // The statement's own refresh already pinned a fresh read mark for a shared writer.
-        if !(access is .SharedWriter && statement_pinned(s.pager)) { ensure_fresh_session(mut s)? }
+        if !(access is .SharedWriter && statement_pinned(s.pager)) { ensure_fresh_session_in(mut s, maps)? }
         let started = try {
             begin_session(mut s, kind)?
             arm_deferred_snapshot(mut s.pager)?
@@ -104,6 +110,12 @@ priv fn begin_deferred(mut s: Session, kind: Transaction) needs { std.sys.Fs } f
 /// Execute one control statement. Every mark, release and rollback is the
 /// pager's level stack; only the outermost COMMIT, END or RELEASE seals.
 priv fn control(mut s: Session, move op: Control, header: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    let none = no_shm_maps()
+    defer drop_shm_maps(move none)
+    control_in(mut s, move op, header, mut out, none.view_linear())?
+}
+
+priv fn control_in(mut s: Session, move op: Control, header: bool, mut out: Output, maps: [ShmMap]) needs { std.sys.Fs } fails { Error } {
     if !(s.pager.lease.guard is .Absent && op is .Rollback) { watch_lease(s.pager)? }
     if s.pager.edits.tx is .Deferred && op is .Commit | .Rollback {
         s.pager.edits.tx = .Auto
@@ -115,7 +127,7 @@ priv fn control(mut s: Session, move op: Control, header: bool, mut out: Output)
         .Begin(mode) => {
             if mode is .Immediate || mode is .Exclusive { require_writer(mut s)? }
             if in_transaction(s.pager) { fail Error.Transaction }
-            begin_explicit_session(mut s, mode)?
+            begin_explicit_session(mut s, mode, maps)?
         }
         .Commit => {
             if !in_transaction(s.pager) { fail Error.Transaction }
@@ -128,7 +140,7 @@ priv fn control(mut s: Session, move op: Control, header: bool, mut out: Output)
             abort_session(mut s)?
         }
         .Save(name) => {
-            if !in_transaction(s.pager) { begin_savepoint_session(mut s)? }
+            if !in_transaction(s.pager) { begin_savepoint_session_in(mut s, maps)? }
             let _ = mark_session(mut s, .Named(move name))?
         }
         .Release(name) => {
@@ -165,14 +177,14 @@ priv fn control(mut s: Session, move op: Control, header: bool, mut out: Output)
             let shared = s.pager.lease.access is .SharedWriter
             let rb = !shared && is_rollback_dynamic(s.pager) && s.pager.files.main is .Some(_)
             if shared { acquire_wal_write_lock(mut s.pager)? }
-            else if rb { ensure_rollback_write(mut s)? }
+            else if rb { ensure_rollback_write_in(mut s, maps)? }
             defer {
                 if (shared || rb || s.pager.lease.access is .SharedWriter) &&
                     (s.pager.phase is .Poisoned || !in_transaction(s.pager)) {
                     release_session_locks(mut s)
                 }
             }
-            ensure_fresh_session(mut s)?
+            ensure_fresh_session_in(mut s, maps)?
             fresh_catalog(mut s)?
             let .Some(cat) = s.catalog else { fail Error.Corrupt }
             advance_layout(mut s)?

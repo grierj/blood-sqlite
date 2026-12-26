@@ -392,6 +392,237 @@ priv fn start_join(mut s: Session, mut jp: JoinPlan, values: [OwnedVal], mut rea
     if !(result.plan is .NoTable) { ss_page_access(mut s) }
 }
 
+/// A single-table prepared read that cannot use `SelectPlan` (for example
+/// `ORDER BY`, `LIMIT ?`, aggregates, `GROUP BY`, `DISTINCT`, or `OR` filters),
+/// bound once at prepare time with `.Extension` operand sites restored after
+/// each execution so `bind_query`, `describe`, and `slot_demand` do not rerun.
+priv struct BoundReadPlan {
+    priv query: Query,
+    priv table_idx: u64,
+    priv table_root: u32,
+    priv orig_stream: bool,
+    priv has_clock_default: bool,
+    priv table_indexes: Vec<u64>,
+    priv param_cmps: Vec<(u32, ExprBin)>,
+    priv base_lits_len: u64,
+    priv base_limit: Option<u64>,
+    priv base_offset: u64,
+    priv base_bad_limit: Option<u64>,
+    priv base_bad_limit_zero: bool,
+    priv base_skip_proj: u64,
+}
+
+priv struct CompiledBoundRead {
+    priv columns: Vec<ColSpec>,
+    priv plan: Option<BoundReadPlan>,
+    priv range_sum: FastRangeSum,
+}
+
+priv fn may_bound_read_plan(q: Query, schema: Schema) -> bool {
+    if q.sources.len() != 1 || q.arms.len() > 0 || q.ctes.len() > 0 { return false }
+    if q.subqueries.len() > 0 || q.sets.len() > 0 || q.value_rows.len() > 0 || q.outer is .Some { return false }
+    if q.has_per_row_sub || q.has_empty_in_sub || has_win_syntax(q) { return false }
+    let src = q.sources[0]
+    if src.sql.len > 0 || !(src.tvf_kind is .None) || src.on is .Some || src.hint is .Force { return false }
+    if name_eq(src.name, "sqlite_schema") || name_eq(src.name, "sqlite_master") { return false }
+    schema.table_index(src.name) is .Some
+}
+
+priv fn has_param_like(q: Query) -> bool {
+    for node in q.exprs {
+        if node.kind is .Like(la) && la.escape is .None && q.exprs[la.pattern.raw].kind is .Extension {
+            return true
+        }
+    }
+    false
+}
+
+/// Use the regular binder's comparison folding after substitution. Remember
+/// the original nodes so a reset or a failed step cannot retain a literal.
+priv fn collect_param_cmps(q: Query) -> Vec<(u32, ExprBin)> {
+    let out: Vec<(u32, ExprBin)> = []
+    if q.operands.is_empty() { return out }
+    for i in 0..q.exprs.len() {
+        let .Bin(bn) = q.exprs[i].kind else { continue }
+        if bn.op < CMP_EQ || bn.op > CMP_GE { continue }
+        if q.exprs[bn.lhs.raw].kind is .Extension || q.exprs[bn.rhs.raw].kind is .Extension {
+            out.push((i.to_u32(), bn))
+        }
+    }
+    out
+}
+
+priv fn compile_bound_read(p: Pager, schema: Schema, move q: Query, form: ReadForm, hash_key: std.crypto.SipKey) -> CompiledBoundRead needs { std.sys.Fs } fails { Error } {
+    let .Some(tidx) = schema.table_index(q.sources[0].name) else { fail Error.NotFound }
+    let table: Table = schema.tables[tidx]
+    if table.cols.len() == 0 { fail Error.Unsupported }
+    if table.root < 2 || table.root.to_u64() > page_count(p) { fail Error.Corrupt }
+    q.sources[0].is_main_table = true
+    let t = table_ref_of(table)
+    q.sql = live_sql(p)
+    let env = Scope { tables: [], retained: 0, statements: 0, params: [], pass: .Direct, hash_key }
+    fts_reject_unlowered_pre(q, schema, env)?
+    bind_query(mut q, t)?
+    check_between_bounds(t, q, scan_between_filter(schema, t, q))?
+    let described: Relation = relation()
+    describe(q, t, mut described)
+    watch_lease(p)?
+    let range_sum = if form is .Compact && q.agg_args.len() == 1 && q.cols.len() == 1 && q.sources.len() == 1 {
+        range_sum_projection(q, schema)
+    } else { FastRangeSum {} }
+    if q.defer_key_err || has_risky_param_between(t, q) || has_param_like(q) {
+        return CompiledBoundRead { columns: move described.cols, plan: .None, range_sum }
+    }
+    let orig_stream: bool = q.stream
+    let has_clock_default: bool = has_clock_defaults(q, t)
+    q.stepped = true
+    q.stream = false
+    q.need_cmp = q.need
+    q.resident = resident_slots(q, t)
+    let param_cmps = collect_param_cmps(q)
+    let table_indexes: Vec<u64> = []
+    if !(q.sources[0].hint is .Table) {
+        for i in 0..schema.indexes.len() {
+            let ix = schema.indexes[i]
+            if name_eq(ix.table, q.sources[0].name) {
+                table_indexes.push(i)
+            }
+        }
+    }
+    q.sites = []
+    for col in mut q.cols { col.label = ""; col.alias = .None }
+    q.sources[0].alias = .None
+    q.sources[0].using_cols = []
+    let base_lits_len: u64 = q.lits.len()
+    let base_limit: Option<u64> = q.limit
+    let base_offset: u64 = q.offset
+    let base_bad_limit: Option<u64> = q.bad_limit
+    let base_bad_limit_zero: bool = q.bad_limit_zero
+    let base_skip_proj: u64 = q.skip_proj
+    let bp = BoundReadPlan {
+        query: move q,
+        table_idx: tidx,
+        table_root: table.root,
+        orig_stream,
+        has_clock_default,
+        table_indexes: move table_indexes,
+        param_cmps: move param_cmps,
+        base_lits_len,
+        base_limit,
+        base_offset,
+        base_bad_limit,
+        base_bad_limit_zero,
+        base_skip_proj,
+    }
+    CompiledBoundRead { columns: move described.cols, plan: .Some(move bp), range_sum }
+}
+
+priv fn restore_bound_read(mut bp: BoundReadPlan) {
+    for (i, original) in bp.param_cmps { bp.query.exprs[i].kind = .Bin(original) }
+    let nops: u64 = bp.query.operands.len()
+    for i in 0..nops {
+        bp.query.exprs[bp.query.operands[i].node.raw].kind = .Extension(i.to_u32())
+    }
+    if bp.query.lits.len() != bp.base_lits_len {
+        bp.query.lits.truncate(bp.base_lits_len)
+    }
+    bp.query.skip_proj = bp.base_skip_proj
+    if bp.query.bounds.len() > 0 {
+        bp.query.limit = bp.base_limit
+        bp.query.offset = bp.base_offset
+        bp.query.bad_limit = bp.base_bad_limit
+        bp.query.bad_limit_zero = bp.base_bad_limit_zero
+    }
+}
+
+priv fn start_bound_read(mut s: Session, mut bp: BoundReadPlan, values: [OwnedVal], mut reading: Vec<PendingRead>) needs { std.sys.Fs } fails { Error } {
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    if s.reading.len() != 0 { fail Error.Corrupt }
+    let schema: Schema = cat.schema
+    if bp.table_idx >= schema.tables.len() { fail Error.Corrupt }
+    let table: Table = schema.tables[bp.table_idx]
+    if table.root != bp.table_root || table.root.to_u64() > page_count(s.pager) { fail Error.Corrupt }
+    defer { restore_bound_read(mut bp) }
+    if bp.query.operands.len() > 0 || bp.query.bounds.len() > 0 {
+        resolve_operands(mut bp.query, values)?
+    }
+    let t = table_ref_of(table)
+    for (i, original) in bp.param_cmps {
+        if fold_comparison(bp.query, t, original) is .Some(folded) {
+            bp.query.exprs[i].kind = folded
+        }
+    }
+    stamp_sql_clock(mut s.pager)
+    bp.query.sql = live_sql(s.pager)
+    if bp.query.bad_limit is .Some(at) { fail Error.Sql { at } }
+    if bp.query.limit == .Some(0) {
+        if !(s.pager.stepped && s.pager.lease.access is .Reader) { watch_lease(s.pager)? }
+        finish_read_rules(mut s, Outcome { rows: 0, plan: .LimitZero, peak_rows: 0 })
+        ss_page_access(mut s)
+        return
+    }
+    if bp.has_clock_default {
+        refresh_defaults(mut bp.query, t, bp.query.sql.now_ns)
+    }
+    let index: Option<IndexPlan> = choose_remaining_index(schema, bp.query, t, [], .Some(bp.table_indexes.view_of()))?
+    // As in run_bound, prove the order with the bound LIMIT. The physical
+    // probe owns the adaptive budget and retry policy for all other indexes.
+    let index_order: Option<Direction> = .None
+    if !bp.query.order.is_empty() && index is .Some(ix) && ix.tail is .Rowid &&
+        !query_uses_generated(t, bp.query) &&
+        trim_index_order(schema, bp.query, t, ix, MAX_INDEX_IDS) is .Some((_, reverse)) {
+        index_order = .Some(if reverse { .Desc } else { .Asc })
+    }
+    let can_pull = index_order is .Some || (bp.orig_stream && !(bp.query.row_order is .Some && index is .Some))
+    let rel: Relation = relation()
+    let sink = Output.memory()
+    let result: Outcome = if can_pull {
+        rel.pull = .Some(ScanSpec { root: t.root, table: .Some(bp.table_idx), index, index_order })
+        Outcome { rows: 0, plan: .TableScan, peak_rows: 0 }
+    } else if bp.orig_stream && !t.without_rowid {
+        let probed = probe_physical_index(mut s.pager, bp.query, t, schema, index)?
+        match move probed {
+            .Empty(range) => Outcome { rows: 0, plan: Plan.RowidRange(range), peak_rows: 0 },
+            .Point(key) => {
+                rel.pull = .Some(ScanSpec { root: t.root, table: .Some(bp.table_idx), index: .None })
+                Outcome { rows: 0, plan: Plan.RowidSeek(key), peak_rows: 0 }
+            }
+            .Rowids { ids: probed_ids, plan, .. } => {
+                if probed_ids.len() == 0 {
+                    Outcome { rows: 0, plan, peak_rows: 0 }
+                } else {
+                    rel.pull = .Some(ScanSpec { root: t.root, table: .Some(bp.table_idx), index: .None })
+                    rel.rowids = move probed_ids
+                    Outcome { rows: 0, plan, peak_rows: 0 }
+                }
+            }
+            .Fallback(_) => {
+                rel.pull = .Some(ScanSpec { root: t.root, table: .Some(bp.table_idx), index: .None })
+                Outcome { rows: 0, plan: .TableScan, peak_rows: 0 }
+            }
+        }
+    } else if index is .None && is_count_star(bp.query) {
+        let n = if t.without_rowid { count_index_cells(mut s.pager, t.root)? } else { count_cells(mut s.pager, t.root)? }
+        emit_count_star(bp.query, Run { destination: .Typed, pull: true }, n, mut rel, mut sink)?
+    } else {
+        if bp.query.order.len() == 0 && !bp.query.distinct && bp.query.offset > 0 && bp.query.skip_proj == 0 {
+            bp.query.skip_proj = bp.query.offset
+        }
+        let env = Scope { tables: [], retained: 0, statements: 0, params: values, pass: .Execute([]), hash_key: s.hash_key }
+        run_plan(mut s.pager, mut bp.query, t, schema, mut env, [], index, Run { destination: .Typed, pull: true }, mut rel, mut sink)?
+    }
+    if !(s.pager.stepped && s.pager.lease.access is .Reader) { watch_lease(s.pager)? }
+    if rel.pull is .Some {
+        let read = read_cursor(s.pager, schema, bp.query.clone(), move rel)?
+        reading.push(move read)
+    } else if rel.ordered.pos < rel.ordered.end || rel.rows.len() > 0 {
+        let read = read_cursor(s.pager, schema, empty_query(), move rel)?
+        reading.push(move read)
+    }
+    finish_read_rules(mut s, result)
+    ss_page_access(mut s)
+}
+
 // ---- prepared plans ------------------------------------------------------------
 
 /// Whether an expression can reach an operand. Unknown forms count as yes.
@@ -510,7 +741,7 @@ priv fn operand_shape(mut q: Query, schema: Schema, source: ScanSpec, storage: [
 priv struct PlanHead { priv narrow: Option<ExprId>, priv source: ScanSpec, priv access: PlanAccess }
 
 /// Accept only operand sites the frame can serve without writing the tree.
-/// Every other prepared read keeps the general per-execution binder.
+/// Other single-table reads can still retain a bound query.
 priv fn select_plan(mut q: Query, pull: Option<ScanSpec>, storage: [ColSpec], schema: Schema) -> Option<PlanHead> fails { Error } {
     let .Some(source) = pull else { return .None }
     if q.subqueries.len() > 0 || q.ctes.len() > 0 || q.arms.len() > 0 || q.bounds.len() > 0 { return .None }

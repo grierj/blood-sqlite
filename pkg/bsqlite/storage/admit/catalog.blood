@@ -10,6 +10,11 @@ priv fn catalog_root(p: Pager, n: u32) -> PageId fails { Error } {
 /// IndexId addresses Schema.indexes, not the ordinal of that tree during a
 /// table-grouped proof.
 priv fn writer_catalog_with_key(p: Pager, rows: [Vec<OwnedVal>], hash_key: std.crypto.SipKey) -> Catalog fails { Error } {
+    let refs: Vec<Vec<ReferenceSite>> = []
+    writer_catalog_with_key_refs(p, rows, hash_key, mut refs)?
+}
+
+priv fn writer_catalog_with_key_refs(p: Pager, rows: [Vec<OwnedVal>], hash_key: std.crypto.SipKey, mut table_refs: Vec<Vec<ReferenceSite>>) -> Catalog fails { Error } {
     let defs: Vec<WriteDef> = []
     let fts: Vec<FtsTable> = []
     let indexes = bind_catalog_with_key(rows, header(p).schema_format, mut defs, mut fts, hash_key)?
@@ -39,7 +44,7 @@ priv fn writer_catalog_with_key(p: Pager, rows: [Vec<OwnedVal>], hash_key: std.c
     let tables: Vec<Table> = []
     let retained = 0u64
     for def in move defs {
-        let WriteDef { table, required, strict, checks, primary, primary_index, has_references, .. } = move def
+        let WriteDef { table, required, strict, checks, primary, primary_index, has_references, references, .. } = move def
         if table.without_rowid { table.cluster = .Some(ClusterKey { terms: primary, number: primary_index }) }
         let i = tables.len()
         rules[i].primary_index = primary_index
@@ -48,6 +53,7 @@ priv fn writer_catalog_with_key(p: Pager, rows: [Vec<OwnedVal>], hash_key: std.c
         rules[i].strict = move strict
         rules[i].checks = ss_check_exprs(table, checks.view_of(), mut retained)?
         rules[i].defaults = ss_default_exprs(table, .DeferUnsupported, mut retained)?
+        table_refs.push(move references)
         tables.push(move table)
     }
     let schema = Schema { tables, indexes, views: [], fts, hash_key }
@@ -79,8 +85,9 @@ priv fn writer_catalog(p: Pager, rows: [Vec<OwnedVal>]) -> Catalog fails { Error
 /// (`physical_catalog` in `catalog.blood` delegates here with `default_hash_key()`).
 priv fn physical_catalog_with_key(p: Pager, rows: [Vec<OwnedVal>], ids: [i64], hash_key: std.crypto.SipKey) -> Catalog fails { Error } {
     if rows.len != ids.len { fail Error.Corrupt }
-    let cat = writer_catalog_with_key(p, rows, hash_key)?
-    let refs = catalog_references(cat)?
+    let sites: Vec<Vec<ReferenceSite>> = []
+    let cat = writer_catalog_with_key_refs(p, rows, hash_key, mut sites)?
+    let refs = catalog_references_from_sites(cat, mut sites)?
     bind_objects(move cat, rows, ids, move refs)?
 }
 
