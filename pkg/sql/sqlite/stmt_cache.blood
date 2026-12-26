@@ -124,13 +124,18 @@ priv fn cancel_stmt_err(move st: bsqlite.Statement, mut db: bsqlite.Database, e:
     err
 }
 
-priv fn stmt_cache_bucket_insert(mut cache: StmtCache, stmt_id: u64, slot: u64) {
+priv fn stmt_cache_bucket_insert(mut cache: StmtCache, stmt_id: u64, slot: u64)
+    requires slot < cache.id_next.len()
+{
     let prev_head: u64 = cache.id_heads.get_cloned(stmt_id) ?? NO_SLOT
     cache.id_next[slot] = prev_head
     cache.id_heads.insert(stmt_id, slot)
 }
 
-priv fn stmt_cache_bucket_remove(mut cache: StmtCache, stmt_id: u64, slot: u64) {
+@inline
+priv fn stmt_cache_bucket_remove(mut cache: StmtCache, stmt_id: u64, slot: u64)
+    requires slot < cache.ids.len()
+{
     let .Some(cur) = cache.id_heads.get_cloned(stmt_id) else { return }
     let prev: u64 = NO_SLOT
     while cur != NO_SLOT {
@@ -150,7 +155,9 @@ priv fn stmt_cache_bucket_remove(mut cache: StmtCache, stmt_id: u64, slot: u64) 
     }
 }
 
-priv fn stmt_cache_lru_unlink(mut cache: StmtCache, slot: u64) {
+priv fn stmt_cache_lru_unlink(mut cache: StmtCache, slot: u64)
+    requires slot < cache.lru_prev.len()
+{
     let p: u64 = cache.lru_prev[slot]
     let n: u64 = cache.lru_next[slot]
     if p != NO_SLOT { cache.lru_next[p] = n } else { cache.lru_head = n }
@@ -159,7 +166,10 @@ priv fn stmt_cache_lru_unlink(mut cache: StmtCache, slot: u64) {
     cache.lru_next[slot] = NO_SLOT
 }
 
-priv fn stmt_cache_lru_push_front(mut cache: StmtCache, slot: u64) {
+priv fn stmt_cache_lru_push_front(mut cache: StmtCache, slot: u64)
+    requires slot < cache.lru_prev.len()
+    ensures { _ => cache.lru_head == slot }
+{
     let h: u64 = cache.lru_head
     cache.lru_prev[slot] = NO_SLOT
     cache.lru_next[slot] = h
@@ -201,6 +211,15 @@ priv fn stmt_cache_evict_slot(mut cache: StmtCache, slot: u64) {
     cache.ids[slot] = 0u64
     cache.free.push(slot)
     cache.len -= 1u64
+}
+
+/// Cancel every live handle, retaining allocated slots and lifetime statistics.
+priv fn stmt_cache_clear(mut cache: StmtCache, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    while cache.lru_head != NO_SLOT {
+        let slot = cache.lru_head
+        clear_stmt_slot(mut cache.stmts[slot], mut db)
+        stmt_cache_evict_slot(mut cache, slot)
+    }
 }
 
 /// Insert a reset, idle `st` into `cache`, evicting and closing the LRU entry when full.

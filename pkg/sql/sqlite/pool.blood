@@ -463,8 +463,11 @@ priv fn wake_writer(move waiter: WriterWaiter) {
     std.sync.Shared.release(move ready)
 }
 
-priv fn take_writer_turn(pool: Pool) fails { sql.Error } {
-    let pending = pool.turns.with(|mut q: WriterQueue| -> Option<WriterWaiter> {
+// Registration and timeout resolution are separate mutex operations. The
+// caller can be descheduled at any point between them, including after wake.
+@inline
+priv fn request_writer_turn(pool: Pool) -> Option<WriterWaiter> fails { sql.Error } {
+    pool.turns.with(|mut q: WriterQueue| -> Option<WriterWaiter> {
         if is_poisoned(pool) { fail sql.Error.Transaction }
         if pool.writer.is_closed() { fail sql.Error.Connection }
         if !q.held {
@@ -478,24 +481,33 @@ priv fn take_writer_turn(pool: Pool) fails { sql.Error } {
         q.waiters.push_linear(WriterWaiter { ticket, ready: ready.share() })
         .Some(WriterWaiter { ticket, ready: move ready })
     })
+}
+
+@inline
+priv fn cancel_writer_turn(pool: Pool, ticket: u64) fails { sql.Error } {
+    // A concurrent handoff may have won the race with the timer. Only a
+    // waiter still present in the queue can cancel its turn.
+    pool.turns.with(|mut q: WriterQueue| -> () {
+        for i in 0..q.waiters.len_linear() {
+            if q.waiters.view_linear()[i].ticket == ticket {
+                if (move q.waiters.try_remove(i)) is .Some(w) {
+                    let WriterWaiter { ready: flag, .. } = move w
+                    std.sync.Shared.release(move flag)
+                    fail sql.Error.Busy
+                }
+            }
+        }
+    })
+}
+
+priv fn take_writer_turn(pool: Pool) fails { sql.Error } {
+    let pending = request_writer_turn(pool)?
     let .Some(waiter) = move pending else { return }
     let WriterWaiter { ticket, ready } = move waiter
     defer std.sync.Shared.release(move ready)
     let granted = ready.with(|f: std.sync.WaitFlag| -> bool { f.wait_timeout(pool.busy_ns) })
     if !granted {
-        // A concurrent handoff may have won the race with the timer. Only a
-        // waiter still present in the queue can cancel its turn.
-        pool.turns.with(|mut q: WriterQueue| -> () {
-            for i in 0..q.waiters.len_linear() {
-                if q.waiters.view_linear()[i].ticket == ticket {
-                    if (move q.waiters.try_remove(i)) is .Some(w) {
-                        let WriterWaiter { ready: flag, .. } = move w
-                        std.sync.Shared.release(move flag)
-                        fail sql.Error.Busy
-                    }
-                }
-            }
-        })
+        cancel_writer_turn(pool, ticket)?
     }
     if is_poisoned(pool) { fail sql.Error.Transaction }
 }

@@ -116,10 +116,10 @@ priv fn reject_txn_control(stmt: str, syn: SpanSyntax) fails { Error } {
     }
 }
 
-@derive(Copy)
+@derive(Copy, Eq, Hash)
 priv enum PgPhase { Start, Create, Routine, AfterBegin, Plain }
 
-@derive(Copy)
+@derive(Copy, Eq, Hash)
 priv struct PgSplit {
     priv phase: PgPhase = .Start,
     priv paren: u64 = 0,
@@ -128,7 +128,9 @@ priv struct PgSplit {
 
 // Parentheses protect rule action lists and shield routine parameters and expressions
 // from keyword tracking. Only BEGIN ATOMIC opens a block, since begin can be a name.
-priv fn pg_word(state: PgSplit, word: view str) -> PgSplit {
+priv fn pg_word(state: PgSplit, word: view str) -> PgSplit
+    ensures { next => next.paren == state.paren }
+{
     if state.paren > 0 { return state }
     let next = state
     match state.phase {
@@ -157,13 +159,20 @@ priv fn pg_word(state: PgSplit, word: view str) -> PgSplit {
     next
 }
 
-priv fn pg_punct(state: PgSplit, b: u8) -> PgSplit {
+priv fn pg_punct(state: PgSplit, b: u8) -> PgSplit
+    ensures { next => next.depth == state.depth }
+{
     let next = state
     if state.phase is .Start | .Create { next.phase = .Plain }
     if state.phase is .AfterBegin { next.phase = .Routine }
     if b == '(' { next.paren += 1 }
     if b == ')' && state.paren > 0 { next.paren -= 1 }
     next
+}
+
+@inline
+priv fn pg_can_split(state: PgSplit) -> bool {
+    state.paren == 0 && state.depth == 0
 }
 
 @derive(Copy)
@@ -379,7 +388,7 @@ priv fn split_sql_statements(script: str, syn: SpanSyntax, dialect: Dialect) -> 
                 i += 1u64
                 continue
             }
-            if mode is .Pg(state) && (state.paren > 0 || state.depth > 0) {
+            if mode is .Pg(state) && !pg_can_split(state) {
                 mode = .Pg(pg_punct(state, b))
                 i += 1
                 continue

@@ -3,6 +3,7 @@ Package {
     name: "sql.sqlite"
     caps: [.Clock, .Fs, .Stdio]
     test_caps: [.Env, .Scheduler]
+    test_deps: [Dep { name: "verify", source: .Blood }]
     deps: [
         Dep { name: "sql", caps: [.Clock] },
         Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] },

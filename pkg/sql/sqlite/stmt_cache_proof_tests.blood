@@ -1,0 +1,266 @@
+namespace sql.sqlite
+
+// Keys 1..3 collide. Key 4 shares SQL with key 1 but has a different ID.
+priv fn cache_id(k: u64) -> u64 { if k == 4 { 42 } else { 99 } }
+priv fn cache_sql(k: u64) -> str {
+    if k == 2 { "SELECT 20" } else if k == 3 { "SELECT 30" } else { "SELECT 10" }
+}
+
+@derive(Copy, Eq)
+priv enum CacheOp { Find, Put, Take, EvictSlot, Clear, Execute }
+
+@derive(Copy, Eq)
+priv struct CacheAction {
+    priv op: CacheOp,
+    priv key: u64 = 0,
+}
+
+@derive(Copy)
+priv struct CacheSpec { priv cap: u64 }
+
+// Abstract state is just a sequence, oldest first. Counter deltas are outputs,
+// so unbounded lifetime counters never truncate the graph.
+impl verify.Model<Vec<u64>, CacheAction> for CacheSpec {
+    fn init(_m: Self, mut out: Vec<Vec<u64>>) { out.push([]) }
+    fn actions(_m: Self, s: Vec<u64>, mut out: Vec<CacheAction>) {
+        for k in 1..=4 {
+            for op in [CacheOp.Find, CacheOp.Put, CacheOp.Take, CacheOp.Execute] {
+                out.push(CacheAction { op, key: k })
+            }
+            if s.contains(k) { out.push(CacheAction { op: .EvictSlot, key: k }) }
+        }
+        out.push(CacheAction { op: .Clear })
+    }
+    fn step(m: Self, s: Vec<u64>, a: CacheAction) -> Option<Vec<u64>> {
+        if a.op is .Clear { return .Some([]) }
+        if a.op is .Find || m.cap == 0 { return .Some(s.clone()) }
+        let n: Vec<u64> = []
+        for k in s { if k != a.key { n.push(k) } }
+        if a.op is .Put | .Execute {
+            if n.len() == m.cap { let _ = n.try_remove(0) }
+            n.push(a.key)
+        }
+        .Some(n)
+    }
+    fn check(m: Self, s: Vec<u64>, mut broken: Vec<verify.FailureId>) {
+        let keys = Set.new<u64>()
+        for k in s {
+            if !keys.insert(k) || s.len() > m.cap {
+                broken.push(verify.FailureId.invariant("cache", .Custom("membership")))
+            }
+        }
+    }
+}
+
+impl verify.Named<CacheAction> for CacheSpec {
+    fn action_name(_m: Self, a: CacheAction) -> str {
+        match a.op {
+            .Find => "find", .Put => "put", .Take => "take", .EvictSlot => "evict",
+            .Clear => "clear", .Execute => "execute",
+        }
+    }
+}
+
+// Linear handles cannot be cloned. Replay the representative path to rebuild
+// them. Identity includes placement, bucket order and free stack in addition
+// to the projected LRU. Stale SQL in empty slots cannot be looked up.
+priv struct CacheImage {
+    priv path: Vec<CacheAction> = [],
+    priv lru: Vec<u64> = [],
+    priv slots: Vec<u64> = [],
+    priv links: Vec<u64> = [],
+    priv free: Vec<u64> = [],
+}
+
+impl std.Eq for CacheImage {
+    fn eq(a: Self, b: Self) -> bool {
+        a.lru == b.lru && a.slots == b.slots && a.links == b.links && a.free == b.free
+    }
+}
+
+// Check the list in both directions by requiring the inverse link at each
+// step and the exact tail. Never call find until chains are known acyclic.
+priv fn cache_image(c: StmtCache) -> CacheImage fails { verify.Refused } {
+    let n = c.ids.len()
+    if n > c.cap || c.len + c.free.len() != n || c.stmts.len_linear() != n
+        || c.sqls.len() != n || c.id_next.len() != n || c.lru_prev.len() != n || c.lru_next.len() != n {
+        fail verify.Refused {}
+    }
+    let image = CacheImage { free: c.free.clone(), links: c.id_next.clone() }
+    let live: u64 = 0
+    for i in 0..n {
+        let k: u64 = 0
+        for key in 1..=4 {
+            if c.ids[i] == cache_id(key) && c.sqls[i] == cache_sql(key) { k = key }
+        }
+        image.slots.push(k)
+        if k == 0 {
+            if c.ids[i] != 0 || !c.free.contains(i) || !c.stmts[i].is_empty_linear()
+                || c.lru_next[i] != NO_SLOT || c.lru_prev[i] != NO_SLOT || c.id_next[i] != NO_SLOT {
+                fail verify.Refused {}
+            }
+        } else {
+            live += 1
+            if c.free.contains(i) || c.stmts[i].len_linear() != 1 { fail verify.Refused {} }
+        }
+    }
+    if live != c.len { fail verify.Refused {} }
+    let prev = NO_SLOT
+    let cur = c.lru_head
+    while cur != NO_SLOT {
+        if cur >= n || c.lru_prev[cur] != prev || image.slots[cur] == 0
+            || image.lru.contains(image.slots[cur]) { fail verify.Refused {} }
+        image.lru.push(image.slots[cur])
+        prev = cur
+        cur = c.lru_next[cur]
+    }
+    if prev != c.lru_tail || image.lru.len() != c.len { fail verify.Refused {} }
+    image.lru.reverse()
+    let indexed: Vec<u64> = []
+    for id in c.id_heads.keys_view() {
+        cur = c.id_heads.lookup(id) ?? NO_SLOT
+        if cur == NO_SLOT { fail verify.Refused {} }
+        while cur != NO_SLOT {
+            if cur >= n || c.ids[cur] != id || image.slots[cur] == 0 || indexed.contains(cur) {
+                fail verify.Refused {}
+            }
+            indexed.push(cur)
+            cur = c.id_next[cur]
+        }
+    }
+    if indexed.len() != c.len { fail verify.Refused {} }
+    for k in 1..=4 {
+        let expected = NO_SLOT
+        for i in indexed { if image.slots[i] == k { expected = i } }
+        if stmt_cache_find(c, cache_id(k), cache_sql(k)) != expected { fail verify.Refused {} }
+    }
+    image
+}
+
+@derive(Copy)
+priv enum CacheFault { None, LostTail, LostBucket, WrongVictim }
+
+priv struct CacheSut {
+    priv cap: u64,
+    priv fault: CacheFault = .None,
+    priv image: CacheImage = CacheImage {},
+    priv found: bool = false,
+    priv hits: u64 = 0,
+    priv misses: u64 = 0,
+    priv evictions: u64 = 0,
+}
+
+impl verify.Snapshot<CacheImage> for CacheSut {
+    fn save(sut: Self) -> CacheImage { sut.image.clone() }
+    fn restore(mut sut: Self, move snap: CacheImage) { sut.image = snap }
+}
+
+priv fn cache_apply(mut b: ConnBody, a: CacheAction, fault: CacheFault) -> bool needs { std.sys.Fs } fails { verify.Refused } {
+    let id = cache_id(a.key)
+    let query = cache_sql(a.key)
+    let i = if a.op is .Clear { NO_SLOT } else { stmt_cache_find(b.cache, id, query) }
+    let hit = i != NO_SLOT
+    match a.op {
+        .Find => (),
+        .Put => {
+            let st = b.db.prepare(query) catch { _ => fail verify.Refused {} }
+            if fault is .WrongVictim && !hit && b.cache.len == b.cache.cap && b.cache.len > 1 {
+                let oldest = b.cache.lru_tail
+                stmt_cache_lru_unlink(mut b.cache, oldest)
+                stmt_cache_lru_push_front(mut b.cache, oldest)
+            }
+            stmt_cache_put(mut b.cache, mut b.db, id, query, move st)
+            if fault is .LostTail { b.cache.lru_tail = NO_SLOT }
+        },
+        .Take => {
+            let got = stmt_cache_take(mut b.cache, id, query)
+            let present = got.is_some()
+            close_opt_stmt(move got, mut b.db)
+            if hit && fault is .LostBucket { let _ = b.cache.id_heads.remove(id) }
+            return present
+        },
+        .EvictSlot => {
+            if !hit { fail verify.Refused {} }
+            clear_stmt_slot(mut b.cache.stmts[i], mut b.db)
+            stmt_cache_evict_slot(mut b.cache, i)
+        },
+        .Clear => {
+            stmt_cache_clear(mut b.cache, mut b.db)
+            return false
+        },
+        .Execute => {
+            let _ = run_stmt_cached_body(mut b, false, query, [], .Rows, id) catch { _ => fail verify.Refused {} }
+        },
+    }
+    hit
+}
+
+impl verify.Sut<Vec<u64>, CacheAction> for CacheSut {
+    fn reset(mut sut: Self) { sut.image = CacheImage {} }
+    fn observe(sut: Self) -> Vec<u64> { sut.image.lru.clone() }
+    fn apply(mut sut: Self, a: CacheAction) fails { verify.Refused } {
+        provide { std.sys.MemFs } {
+            let db = bsqlite.Database.open_memory_rw() catch { _ => fail verify.Refused {} }
+            let conn = conn_new(move db, sut.cap)
+            defer conn_close(move conn)
+            for prior in sut.image.path { let _ = cache_apply(mut conn.body[0], prior, .None)? }
+            if cache_image(conn.body[0].cache)? != sut.image { fail verify.Refused {} }
+            let hits = conn.body[0].cache.hits
+            let misses = conn.body[0].cache.misses
+            let evictions = conn.body[0].cache.evictions
+            if sut.image.path.is_empty() && (hits != 0 || misses != 0 || evictions != 0) { fail verify.Refused {} }
+            sut.found = cache_apply(mut conn.body[0], a, sut.fault)?
+            sut.hits = conn.body[0].cache.hits - hits
+            sut.misses = conn.body[0].cache.misses - misses
+            sut.evictions = conn.body[0].cache.evictions - evictions
+            if conn.body[0].cache.cap != sut.cap { fail verify.Refused {} }
+            let next = cache_image(conn.body[0].cache)?
+            let grows = (a.op is .Put | .Execute) && !sut.found && sut.image.free.is_empty() && sut.image.slots.len() < sut.cap
+            if next.slots.len() != sut.image.slots.len() + (if grows { 1 } else { 0 }) { fail verify.Refused {} }
+            if a.op is .Put | .Execute && !sut.found && sut.cap > 0 {
+                let slot = sut.image.free.pop() ?? sut.image.slots.len()
+                if slot < sut.cap && next.slots.get_cloned(slot) != .Some(a.key) { fail verify.Refused {} }
+            }
+            next.path = std.mem.take(mut sut.image.path)
+            next.path.push(a)
+            sut.image = next
+        }
+    }
+}
+
+priv fn cache_output(s: Vec<u64>, a: CacheAction, sut: CacheSut) -> bool {
+    let hit = s.contains(a.key)
+    let executed = a.op is .Execute && sut.cap > 0
+    let evicts = (a.op is .Put | .Execute) && !hit && sut.cap > 0 && s.len() == sut.cap
+    sut.found == hit && sut.hits == (if hit && (executed || a.op is .Take) { 1 } else { 0 })
+        && sut.misses == (if !hit && executed { 1 } else { 0 })
+        && sut.evictions == (if evicts { 1 } else { 0 })
+}
+
+test "StmtCache refines LRU on every reachable layout, counter delta and output" {
+    // Pin both logical coverage and the number of distinct physical layouts.
+    for (cap, orders, layouts, transitions) in [
+        (0u64, 1u64, 1u64, 17u64), (1, 5, 6, 106), (2, 17, 52, 968), (3, 41, 622, 12194),
+    ] {
+        let sp = verify.spec<CacheSpec, Vec<u64>, CacheAction>(CacheSpec { cap })
+        let space = sp.explore(.{ deadlock: true })
+        assert space.states_len() == orders
+        if cap == 2 {
+            let gates: Vec<verify.BreakVerdict> = []
+            for (name, fault, op, kind) in [
+                ("lost tail", CacheFault.LostTail, "put", verify.FailureKind.ConformRefused),
+                ("lost collision chain", .LostBucket, "take", .ConformRefused),
+                ("evicted MRU", .WrongVictim, "put", .ConformDrift),
+            ] {
+                let mutant = CacheSut { cap, fault }
+                let verdict = sp.try_refine_out(space, mut mutant, .{}, { s: Vec<u64> => s.clone() }, cache_output)
+                gates.push(verify.breaks(name, verdict, op: .Some(op.clone()), kind: .Some(kind.clone())))
+            }
+            verify.assert_all_break(gates)
+        }
+        let sut = CacheSut { cap }
+        let refined = sp.try_refine_out(space, mut sut, .{}, { s: Vec<u64> => s.clone() }, cache_output)
+        refined.assert_proved()
+        assert refined is .Proved { stats: .Graph { states, edges, .. } } && states == layouts && edges == transitions
+    }
+}
