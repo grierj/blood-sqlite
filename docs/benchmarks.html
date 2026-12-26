@@ -378,7 +378,7 @@
         <span class="kpi-eng">vs Turso</span>
         <span class="pill pill-win">22 / 22</span>
       </div>
-      <div class="kpi-val">4.67×</div>
+      <div class="kpi-val">5.08×</div>
       <div class="kpi-sub">Pure Rust · 0.9.0-pre.10</div>
     </div>
     <div class="kpi">
@@ -386,7 +386,7 @@
         <span class="kpi-eng">vs FrankenSQLite</span>
         <span class="pill pill-win">27 / 27</span>
       </div>
-      <div class="kpi-val">12.33×</div>
+      <div class="kpi-val">13.97×</div>
       <div class="kpi-sub">Pure Rust · fsqlite 0.6.0</div>
     </div>
     <div class="kpi">
@@ -394,7 +394,7 @@
         <span class="kpi-eng">vs modernc/sqlite</span>
         <span class="pill pill-win">29 / 29</span>
       </div>
-      <div class="kpi-val">5.24×</div>
+      <div class="kpi-val">5.95×</div>
       <div class="kpi-sub">Pure Go (ccgo) · v1.63.0</div>
     </div>
     <div class="kpi">
@@ -402,7 +402,7 @@
         <span class="kpi-eng">vs ncruces/sqlite3</span>
         <span class="pill pill-win">27 / 27</span>
       </div>
-      <div class="kpi-val">8.74×</div>
+      <div class="kpi-val">9.91×</div>
       <div class="kpi-sub">Pure Go (direct) · v0.32.0</div>
     </div>
   </section>
@@ -477,7 +477,7 @@
     </div>
     <div class="footnote">
       <strong>Methodology &amp; Notes:</strong> Every engine ran in release mode pinned to CPU 0 (<code>taskset -c 0</code>) on identical fixtures: a 200k-row <code>items</code> table, 100-row <code>lookup</code> table, 20k-document FTS5 <code>docs</code> table, in-memory bulk-write and JSON1 tables, and an on-disk WAL database with <code>PRAGMA synchronous=NORMAL</code>.
-      Covering secondary-index queries (<code>index_range_*</code>, <code>index_eq_count</code>) compare Blood's <code>Database.open_rw_trusted</code> against Rust/Go engines sharing the same index-trust model; Blood's default untrusted <code>Database.open</code> verifies every matched row against the table B-tree to defend against corrupted indexes (325 / 309 / 685 / 692 µs).
+      Covering secondary-index queries (<code>index_range_*</code>, <code>index_eq_count</code>) compare Blood's <code>Database.open_rw_trusted</code> against Rust/Go engines sharing the same index-trust model; Blood's default untrusted <code>Database.open</code> verifies every matched row against the table B-tree to defend against corrupted indexes (284 / 271 / 518 / 494 µs).
       Turso 0.9.0-pre.10 does not implement SQLite FTS5; FrankenSQLite 0.6.0 ran FTS5 with mismatched BM25/rank checksums against SQLite 3.54.1.
     </div>
   </section>
@@ -491,38 +491,38 @@
 
 <script>
 const DATA = [
-  { name: "index_range_agg",        cat: "index", blood: 35,    turso: 307,    fsqlite: 436,    modernc: 211,    ncruces: 334,     note: "trusted" },
-  { name: "index_range_count",      cat: "index", blood: 12,    turso: 121,    fsqlite: 373,    modernc: 145,    ncruces: 291,     note: "trusted" },
-  { name: "index_eq_count",         cat: "index", blood: 10,    turso: 129,    fsqlite: 56,     modernc: 197,    ncruces: 289,     note: "trusted" },
-  { name: "index_range_proj",       cat: "index", blood: 241,   turso: 513,    fsqlite: 534,    modernc: 575,    ncruces: 925,     note: "trusted" },
-  { name: "idx_eq_order_limit20",   cat: "index", blood: 28,    turso: 182,    fsqlite: 97,     modernc: 48,     ncruces: 83 },
-  { name: "pk_point_5000x",         cat: "index", blood: 16499, turso: 24581,  fsqlite: 234837, modernc: 62161,  ncruces: 49391 },
-  { name: "idx_text_point_2000x",   cat: "index", blood: 18134, turso: 20546,  fsqlite: 138940, modernc: 32513,  ncruces: 32394 },
+  { name: "index_range_agg",        cat: "index", blood: 28,    turso: 307,    fsqlite: 436,    modernc: 211,    ncruces: 334,     note: "trusted" },
+  { name: "index_range_count",      cat: "index", blood: 13,    turso: 121,    fsqlite: 373,    modernc: 145,    ncruces: 291,     note: "trusted" },
+  { name: "index_eq_count",         cat: "index", blood: 12,    turso: 129,    fsqlite: 56,     modernc: 197,    ncruces: 289,     note: "trusted" },
+  { name: "index_range_proj",       cat: "index", blood: 239,   turso: 513,    fsqlite: 534,    modernc: 575,    ncruces: 925,     note: "trusted" },
+  { name: "idx_eq_order_limit20",   cat: "index", blood: 27,    turso: 182,    fsqlite: 97,     modernc: 48,     ncruces: 83 },
+  { name: "pk_point_5000x",         cat: "index", blood: 16783, turso: 24581,  fsqlite: 234837, modernc: 62161,  ncruces: 49391 },
+  { name: "idx_text_point_2000x",   cat: "index", blood: 18474, turso: 20546,  fsqlite: 138940, modernc: 32513,  ncruces: 32394 },
 
-  { name: "scan_filter_sum",        cat: "scan",  blood: 7183,  turso: 13928,  fsqlite: 46280,  modernc: 10449,  ncruces: 25491 },
-  { name: "scan_sum_real",          cat: "scan",  blood: 11068, turso: 44741,  fsqlite: 55241,  modernc: 38071,  ncruces: 73029 },
-  { name: "scan_sum_int",           cat: "scan",  blood: 6041,  turso: 10084,  fsqlite: 38193,  modernc: 18611,  ncruces: 39359 },
-  { name: "order_real_limit20",     cat: "scan",  blood: 5982,  turso: 39668,  fsqlite: 52944,  modernc: 44307,  ncruces: 73479 },
-  { name: "order_int_limit20",      cat: "scan",  blood: 5653,  turso: 31140,  fsqlite: 46488,  modernc: 40200,  ncruces: 69610 },
-  { name: "group_by_100_int",       cat: "scan",  blood: 9139,  turso: 19413,  fsqlite: 70443,  modernc: 30638,  ncruces: 67791 },
-  { name: "group_by_100_real",      cat: "scan",  blood: 12517, turso: 437482, fsqlite: 64269,  modernc: 616215, ncruces: 1008151 },
-  { name: "group_by_text_50",       cat: "scan",  blood: 11227, turso: 262587, fsqlite: 59898,  modernc: 412750, ncruces: 592097 },
-  { name: "join_200k_100",          cat: "scan",  blood: 19689, turso: 139275, fsqlite: 422395, modernc: 138348, ncruces: 337251 },
+  { name: "scan_filter_sum",        cat: "scan",  blood: 5032,  turso: 13928,  fsqlite: 46280,  modernc: 10449,  ncruces: 25491 },
+  { name: "scan_sum_real",          cat: "scan",  blood: 8059, turso: 44741,  fsqlite: 55241,  modernc: 38071,  ncruces: 73029 },
+  { name: "scan_sum_int",           cat: "scan",  blood: 5402,  turso: 10084,  fsqlite: 38193,  modernc: 18611,  ncruces: 39359 },
+  { name: "order_real_limit20",     cat: "scan",  blood: 5841,  turso: 39668,  fsqlite: 52944,  modernc: 44307,  ncruces: 73479 },
+  { name: "order_int_limit20",      cat: "scan",  blood: 5667,  turso: 31140,  fsqlite: 46488,  modernc: 40200,  ncruces: 69610 },
+  { name: "group_by_100_int",       cat: "scan",  blood: 8212,  turso: 19413,  fsqlite: 70443,  modernc: 30638,  ncruces: 67791 },
+  { name: "group_by_100_real",      cat: "scan",  blood: 12037, turso: 437482, fsqlite: 64269,  modernc: 616215, ncruces: 1008151 },
+  { name: "group_by_text_50",       cat: "scan",  blood: 10545, turso: 262587, fsqlite: 59898,  modernc: 412750, ncruces: 592097 },
+  { name: "join_200k_100",          cat: "scan",  blood: 18312, turso: 139275, fsqlite: 422395, modernc: 138348, ncruces: 337251 },
 
-  { name: "fts5_bm25_lim20",        cat: "fts5",  blood: 1924,  turso: null,   fsqlite: 56954,  modernc: 18705,  ncruces: 34242,   fsqWarn: true },
-  { name: "fts5_bm25_title_lim20",  cat: "fts5",  blood: 1994,  turso: null,   fsqlite: 56929,  modernc: 18769,  ncruces: 32031,   fsqWarn: true },
-  { name: "fts5_rank_lim20",        cat: "fts5",  blood: 1974,  turso: null,   fsqlite: 55027,  modernc: 23629,  ncruces: 42409,   fsqWarn: true },
-  { name: "fts5_bm25_weighted",     cat: "fts5",  blood: 1966,  turso: null,   fsqlite: 56378,  modernc: 18960,  ncruces: 30963,   fsqWarn: true },
-  { name: "fts5_match_lim20",       cat: "fts5",  blood: 54,    turso: null,   fsqlite: 22977,  modernc: 205,    ncruces: 229 },
+  { name: "fts5_bm25_lim20",        cat: "fts5",  blood: 1388,  turso: null,   fsqlite: 56954,  modernc: 18705,  ncruces: 34242,   fsqWarn: true },
+  { name: "fts5_bm25_title_lim20",  cat: "fts5",  blood: 1397,  turso: null,   fsqlite: 56929,  modernc: 18769,  ncruces: 32031,   fsqWarn: true },
+  { name: "fts5_rank_lim20",        cat: "fts5",  blood: 1357,  turso: null,   fsqlite: 55027,  modernc: 23629,  ncruces: 42409,   fsqWarn: true },
+  { name: "fts5_bm25_weighted",     cat: "fts5",  blood: 1389,  turso: null,   fsqlite: 56378,  modernc: 18960,  ncruces: 30963,   fsqWarn: true },
+  { name: "fts5_match_lim20",       cat: "fts5",  blood: 48,    turso: null,   fsqlite: 22977,  modernc: 205,    ncruces: 229 },
 
-  { name: "bulk_insert_20k_mem",    cat: "write", blood: 11682, turso: 72356,  fsqlite: 124015, modernc: 61698,  ncruces: 82433 },
-  { name: "bulk_insert_idx_10k",    cat: "write", blood: 24048, turso: 99855,  fsqlite: 322153, modernc: 63372,  ncruces: 90061 },
-  { name: "point_upd_plain_2000x",  cat: "write", blood: 818,   turso: 8953,   fsqlite: 47411,  modernc: 5163,   ncruces: 7260 },
-  { name: "point_upd_indexed_2000x",cat: "write", blood: 5015,  turso: 18413,  fsqlite: 98471,  modernc: 10011,  ncruces: 14557 },
-  { name: "json_extract_20k",       cat: "write", blood: 2654,  turso: 7608,   fsqlite: 10897,  modernc: 20424,  ncruces: 36424 },
-  { name: "wal_autocommit_200x",    cat: "write", blood: 3347,  turso: 3871,   fsqlite: 41412,  modernc: 3963,   ncruces: 4603 },
-  { name: "sql_cached_point_2000x", cat: "write", blood: 5963,  turso: null,   fsqlite: null,   modernc: 20101,  ncruces: null },
-  { name: "sql_cached_ins_2000x",   cat: "write", blood: 1840,  turso: null,   fsqlite: null,   modernc: 4411,   ncruces: null },
+  { name: "bulk_insert_20k_mem",    cat: "write", blood: 7970, turso: 72356,  fsqlite: 124015, modernc: 61698,  ncruces: 82433 },
+  { name: "bulk_insert_idx_10k",    cat: "write", blood: 24741, turso: 99855,  fsqlite: 322153, modernc: 63372,  ncruces: 90061 },
+  { name: "point_upd_plain_2000x",  cat: "write", blood: 843,   turso: 8953,   fsqlite: 47411,  modernc: 5163,   ncruces: 7260 },
+  { name: "point_upd_indexed_2000x",cat: "write", blood: 4934,  turso: 18413,  fsqlite: 98471,  modernc: 10011,  ncruces: 14557 },
+  { name: "json_extract_20k",       cat: "write", blood: 2056,  turso: 7608,   fsqlite: 10897,  modernc: 20424,  ncruces: 36424 },
+  { name: "wal_autocommit_200x",    cat: "write", blood: 2765,  turso: 3871,   fsqlite: 41412,  modernc: 3963,   ncruces: 4603 },
+  { name: "sql_cached_point_2000x", cat: "write", blood: 5735,  turso: null,   fsqlite: null,   modernc: 20101,  ncruces: null },
+  { name: "sql_cached_ins_2000x",   cat: "write", blood: 1393,  turso: null,   fsqlite: null,   modernc: 4411,   ncruces: null },
 ];
 
 const CAT_LABELS = {
