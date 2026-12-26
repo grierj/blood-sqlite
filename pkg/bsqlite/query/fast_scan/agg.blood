@@ -1343,8 +1343,8 @@ priv fn fast_agg(mut p: Pager, q: Query, t: TableRef, mode: Run, mut rel: Relati
 
 /// Ungrouped fast table-leaf aggregate over `COUNT(*)` and
 /// `SUM/COUNT/TOTAL/AVG/MIN/MAX(json_extract(col, '$.lit.path'))` with
-/// pre-parsed RFC-8259 paths. Validates every full JSON document with
-/// `j_fast_scan(..., .Validate, ...)` and bails cleanly to the generic
+/// pre-parsed RFC-8259 paths. Both integer extraction and the general
+/// walker validate the full document. Fall back to the generic
 /// executor on any non-RFC-8259/JSON5/overflow/non-integer/REAL/TEXT row so
 /// SQLite semantics and error reporting stay byte-for-byte identical.
 priv fn try_fast_json_agg(
@@ -1438,6 +1438,10 @@ priv fn try_fast_json_agg(
                 let poff = path_offs[a].to_u64()
                 let ps = lits[poff..(poff + path_lens[a].to_u64())]
                 let ji = term_j[a].to_u64()
+                if j_first_integer(src, ps, j_steps[ji], nsteps_arr[a]) is .Some(iv) {
+                    if !regs[a].step(op, iv) { return .BailToGeneric }
+                    continue
+                }
                 matched = JFastMatch {}
                 if !j_fast_scan(src, ps, j_steps[ji], nsteps_arr[a], .Validate, mut matched) {
                     return .BailToGeneric

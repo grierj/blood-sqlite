@@ -258,7 +258,6 @@ priv fn load_local_fast(payload: [u8], rowid: i64, sscan: SourceScan, start: u64
     if hb == 0u8 || hb >= 0x80u8 { return false }
     let hlen: u64 = hb.to_u64()
     if payload.len > 65535 || hlen > payload.len || hlen <= need { return false }
-    let stypes: [u8; 8] = [0u8; 8]
     let offs: [u16; 8] = [0u16; 8]
     let body: u64 = hlen
     for k in 0..need {
@@ -266,7 +265,6 @@ priv fn load_local_fast(payload: [u8], rowid: i64, sscan: SourceScan, start: u64
         if st >= 0x80u8 || st == 10u8 || st == 11u8 { return false }
         let w: u64 = fast_serial_len(st)
         if w > payload.len - body { return false }
-        stypes[k] = st
         offs[k] = body.to_u16()
         body += w
     }
@@ -280,7 +278,7 @@ priv fn load_local_fast(payload: [u8], rowid: i64, sscan: SourceScan, start: u64
             tuple.values[dst] = Val.Int(rowid)
             continue
         }
-        let st: u8 = stypes[slot.to_u64()]
+        let st: u8 = payload[1 + slot.to_u64()]
         let off: u64 = offs[slot.to_u64()].to_u64()
         if st == 0u8 {
             tuple.values[dst] = Val.Null

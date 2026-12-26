@@ -265,6 +265,32 @@ priv fn bounded_int_eq(aff: Affinity, bounds: Bounds) -> Option<i64> {
     .None
 }
 
+/// Compare a validated pair of integer fields for both endpoint probes
+/// and complete entries. Other bounds use the general affinity rules.
+@inline
+priv fn cmp_int_pair(payload: [u8], body: u64, t0: u8, t1: u8, w0: u64, s: CompositeSpec) -> Option<Ordering> {
+    if s.like_byte != 0 || s.eq_count == 0 || s.eq_affs[0] is .Real { return .None }
+    let .Lit(.Int(eq0)) = s.eq_vals[0] else { return .None }
+    let v0 = read_int_fast(payload, body, t0)
+    if v0 != eq0 { return .Some(apply_desc(v0.cmp(eq0), s.eq_keys[0].desc)) }
+    if s.eq_count == 2 && !s.has_range && !(s.eq_affs[1] is .Real) && s.eq_vals[1] is .Lit(.Int(eq1)) {
+        return .Some(apply_desc(read_int_fast(payload, body + w0, t1).cmp(eq1), s.eq_keys[1].desc))
+    }
+    if s.eq_count != 1 { return .None }
+    if !s.has_range { return .Some(.Equal) }
+    if s.range_aff is .Real { return .None }
+    let v1 = read_int_fast(payload, body + w0, t1)
+    if s.range_lo is .Some(e) {
+        let .Lit(.Int(lo)) = e.value else { return .None }
+        if v1 < lo || (v1 == lo && !e.inclusive) { return .Some(apply_desc(.Less, s.range_key.desc)) }
+    }
+    if s.range_hi is .Some(e) {
+        let .Lit(.Int(hi)) = e.value else { return .None }
+        if v1 > hi || (v1 == hi && !e.inclusive) { return .Some(apply_desc(.Greater, s.range_key.desc)) }
+    }
+    .Some(.Equal)
+}
+
 /// Decode one *complete* index record. Interior dividers are records, too, and
 /// both page kinds carry the same key list and table-specific locator.
 priv fn index_entry(payload: [u8], plan: IndexPlan, lits: [u8], mut rec: Rec) -> (Ordering, Option<i64>) fails { Error } {
@@ -285,37 +311,9 @@ priv fn index_entry(payload: [u8], plan: IndexPlan, lits: [u8], mut rec: Rec) ->
                     let ord = apply_desc(read_int_fast(payload, 4, t0).cmp(eq), key.desc)
                     return (ord, .Some(read_int_fast(payload, 4 + w0 + w1, t2)))
                 }
-                if 4 + w0 + w1 + w2 == plen && plan.access is .Composite(s) && s.like_byte == 0 && s.eq_count >= 1 && !(s.eq_affs[0] is .Real) {
-                    if s.eq_vals[0] is .Lit(.Int(eq0)) {
-                        let rid = read_int_fast(payload, 4 + w0 + w1, t2)
-                        let v0 = read_int_fast(payload, 4, t0)
-                        let o0 = apply_desc(v0.cmp(eq0), s.eq_keys[0].desc)
-                        if !(o0 is .Equal) { return (o0, .Some(rid)) }
-                        if s.eq_count == 1 {
-                            if !s.has_range { return (.Equal, .Some(rid)) }
-                            if !(s.range_aff is .Real) {
-                                let v1 = read_int_fast(payload, 4 + w0, t1)
-                                let desc1 = s.range_key.desc
-                                let ok = true
-                                if s.range_lo is .Some(e) {
-                                    if e.value is .Lit(.Int(lo)) {
-                                        let o = v1.cmp(lo)
-                                        if o is .Less || (o is .Equal && !e.inclusive) { return (apply_desc(.Less, desc1), .Some(rid)) }
-                                    } else { ok = false }
-                                }
-                                if ok && s.range_hi is .Some(e) {
-                                    if e.value is .Lit(.Int(hi)) {
-                                        let o = v1.cmp(hi)
-                                        if o is .Greater || (o is .Equal && !e.inclusive) { return (apply_desc(.Greater, desc1), .Some(rid)) }
-                                    } else { ok = false }
-                                }
-                                if ok { return (.Equal, .Some(rid)) }
-                            }
-                        } else if s.eq_count == 2 && !s.has_range && !(s.eq_affs[1] is .Real) && s.eq_vals[1] is .Lit(.Int(eq1)) {
-                            let v1 = read_int_fast(payload, 4 + w0, t1)
-                            return (apply_desc(v1.cmp(eq1), s.eq_keys[1].desc), .Some(rid))
-                        }
-                    }
+                if 4 + w0 + w1 + w2 == plen && plan.access is .Composite(s) &&
+                    cmp_int_pair(payload, 4, t0, t1, w0, s) is .Some(ord) {
+                    return (ord, .Some(read_int_fast(payload, 4 + w0 + w1, t2)))
                 }
             }
         } else if plan.arity == 1 && plen >= 3 && payload[0] == 3 {
@@ -494,7 +492,7 @@ priv fn index_cmp_local(h: PageLayout, page: [u8], i: u64, access: IndexAccess, 
     let poff = cell.payload_off
     let plen = cell.local
     if poff > page.len || plen > page.len - poff { fail Error.Corrupt }
-    if plen == cell.total && plen >= 2 && need == 1 {
+    if plen == cell.total && plen >= 2 && need <= 2 {
         let hb = page[poff]
         if hb >= 2 && hb < 0x80 && hb.to_u64() <= plen {
             let st = page[poff + 1]
@@ -503,7 +501,19 @@ priv fn index_cmp_local(h: PageLayout, page: [u8], i: u64, access: IndexAccess, 
                 let w: u64 = if st >= 12 { ((st - 12) >> 1).to_u64() } else if st == 0 { 0 } else if st == 7 { 8 } else { int_w(st) }
                 let rem = plen - hlen
                 if w <= rem && (hlen != 2 || w == rem) {
-                    return .Some(access_col_order(page[poff..(poff + plen)], st.to_u64(), hlen, 0, access, lits)?)
+                    let payload = page[poff..(poff + plen)]
+                    if access is .Bounded(key, aff, bounds) && serial_is_int(st.to_u64()) &&
+                        bounded_int_eq(aff, bounds) is .Some(eq) {
+                        return .Some(apply_desc(read_int_fast(payload, hlen, st).cmp(eq), key.desc))
+                    }
+                    if need == 1 { return .Some(access_col_order(payload, st.to_u64(), hlen, 0, access, lits)?) }
+                    if hlen >= 3 && access is .Composite(s) && serial_is_int(st.to_u64()) && serial_is_int(payload[2].to_u64()) {
+                        let width = int_w(payload[2])
+                        if width <= rem - w && (hlen != 3 || width == rem - w) &&
+                            cmp_int_pair(payload, hlen, st, payload[2], w, s) is .Some(ord) {
+                            return .Some(ord)
+                        }
+                    }
                 }
             }
         }

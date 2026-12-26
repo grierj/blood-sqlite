@@ -3413,6 +3413,10 @@ test "fts5: limited scores, multiple weight sets and NULL ordering agree with st
             let got = b8_run(dir, path, sql)?
             std.test.assert_msg(got == want, "ORDER BY $order: $got vs stock $want")
         }
+        for terms in ["x OR a", "title:x OR body:x", "x* OR x*"] {
+            let sql = "SELECT rowid,printf('%.14g',bm25(d,2,1)) FROM d WHERE d MATCH '$terms' ORDER BY bm25(d,2,1),rowid LIMIT 4"
+            assert b8_run(dir, path, sql)? == b8_stock(path, sql)?
+        }
         // Row 12 loses the heap comparison. Its docsize must still be
         // validated, including a malformed record on overflow pages.
         for damage in ["UPDATE d_docsize SET sz=zeroblob(8200) WHERE id=12", "DELETE FROM d_docsize WHERE id=12"] {

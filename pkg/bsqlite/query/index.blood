@@ -594,6 +594,19 @@ priv fn record_col_strip(n: ColNarrow, mut strip: ExprStripSet) {
 priv fn narrow_keys(q: Query, t: TableRef, keys: [IndexKey], fe: ExprId, allow_params: bool,
                     mut strip: ExprStripSet) -> Option<IndexAccess> {
     if keys.len == 0 { return .None }
+    // A lone literal equality can constrain only its own column. Leave
+    // repeated keys to the normal prefix builder so it counts every term.
+    if q.exprs[fe.raw].kind is .CmpCol(x) && x.op == CMP_EQ {
+        let key = keys[0]
+        if key.column != x.col || key.coll != x.coll || key.coll is .Unknown || x.lit is .Null { return .None }
+        if allow_params && is_rowid_col(t, key.column) { return .None }
+        if keys.len == 1 || keys[1].column != x.col {
+            let aff = column_affinity(t, key.column)
+            if x.aff == aff && is_strippable_col(t, key, aff) { add_strip_expr(mut strip, fe) }
+            let edge = Edge { value: x.lit, inclusive: true }
+            return .Some(.Bounded(key, aff, Bounds { lo: .Some(edge), hi: .Some(edge), equal: true }))
+        }
+    }
     let spec = CompositeSpec {}
     let limit = std.num.min(keys.len, MAX_INDEX_EQ + 1)
     let k = 0u64

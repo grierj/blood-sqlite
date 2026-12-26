@@ -538,6 +538,24 @@ priv fn fts_eval_phrase(tokens: [FtsTokenState], phrase: u64, score: bool, mut r
     found
 }
 
+/// A disjunction of individual tokens has no phrase offsets to check or
+/// unsatisfied AND branches to roll back. Prefix expansions still share a
+/// single document frequency, in the same instance order as fts_eval_phrase.
+@inline
+priv fn fts_eval_union(tokens: [FtsTokenState], score: bool, mut ranking: FtsRanking) -> bool {
+    let found = false
+    for i in 0..tokens.len {
+        if !tokens[i].found { continue }
+        if !score { return true }
+        found = true
+        ranking.df[i] += 1
+        for pos in tokens[i].positions {
+            ranking.instances.push((i.to_u32(), (pos >> 32u64).to_u32()))
+        }
+    }
+    found
+}
+
 /// Retain instances only for satisfied branches, but count each phrase's
 /// document frequency independently across the entire index.
 priv fn fts_eval_row(ops: [FtsOp], ends: [u64], tokens: [FtsTokenState], score: bool,
@@ -571,14 +589,13 @@ priv fn fts_eval_row(ops: [FtsOp], ends: [u64], tokens: [FtsTokenState], score: 
 
 priv fn fts_eval_constraints(
     mut p: Pager,
-    s: Schema,
+    sh: FtsShadows,
     ft: FtsTable,
     fp: FtsSourcePlan,
     mut ranking: FtsRanking,
     queries: [Vec<u8>],
     base_retained: u64,
 ) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
-    let sh = fts_open_shadows_read(p, s, ft)?
     let d = decode_new()
     let _ = fts_read_config(mut p, sh, mut d)?
     // Parse every distinct query once under one shared retention budget so syntax/unsupported
@@ -645,6 +662,9 @@ priv fn fts_eval_constraints(
             ends.push(tokens.len())
         }
     }
+    let union_only = tokens.len() == ends.len() && (for op in ops {
+        if !(op is .Phrase | .Or) { break false }
+    } else { true })
     if score { ranking.df = Vec.filled(ends.len(), 0u64) }
     let ids: Vec<i64> = []
     let stack: Vec<(bool, u64)> = []
@@ -656,11 +676,14 @@ priv fn fts_eval_constraints(
     if fp.rowid_slice is .Some((off, lim, false)) {
         skip = off
         cap = lim ?? std.u64.MAX
+        if cap <= 64 { ids.reserve(cap) }
     }
     while score || ids.len() < cap {
         let .Some(id) = fts_next_hit(mut p, sh, mut streams, mut tokens, mut buf, mut retained, mut d)? else { break }
         let before = ranking.instances.len()
-        if !fts_eval_row(ops.view_of(), ends.view_of(), tokens.view_of(), score, mut stack, mut ranking)? { continue }
+        let matched = if union_only { fts_eval_union(tokens.view_of(), score, mut ranking) }
+            else { fts_eval_row(ops.view_of(), ends.view_of(), tokens.view_of(), score, mut stack, mut ranking)? }
+        if !matched { continue }
         if !fts_rowid_matches_preds(id, fp.rowid_preds.view_of()) || ids.len() >= cap {
             ranking.instances.truncate(before)
             continue

@@ -109,7 +109,13 @@ priv fn fts_rank_stats(mut p: Pager, sh: FtsShadows, ft: FtsTable, mut ranking: 
 
 priv fn fts_norm(mut p: Pager, ranking: FtsRanking, doc: u64, ncols: u64, mut d: Decode) -> f64 needs { std.sys.Fs } fails { Error } {
     let payload = fts_shadow_record(mut p, ranking.docsize, ranking.docs[doc].0, mut d.bytes)?
-    let len = fts_sum_lengths(fts_shadow_blob(payload, mut d.left)?, ncols)?
+    // The standard docsize record is (NULL, blob). Check the entire
+    // header and body before bypassing the general serial-type decoder.
+    let bytes = if payload.len >= 3 && payload[0] == 3 && payload[1] == 0 &&
+        payload[2] >= 12 && payload[2] < 128 && (payload[2] - 12).to_u64() == (payload.len - 3) * 2 {
+        payload[3..payload.len]
+    } else { fts_shadow_blob(payload, mut d.left)? }
+    let len = fts_sum_lengths(bytes, ncols)?
     1.2 * (0.25 + 0.75 * len / ranking.avg_len)
 }
 

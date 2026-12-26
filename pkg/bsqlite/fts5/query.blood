@@ -851,8 +851,10 @@ priv fn fts_base_rows(mut p: Pager, s: Schema, env: Scope, ft: FtsTable, plan_id
     let fp = env.fts_plans[pidx]
     // env.retained already includes env.fts_plans[0].query_retained for this query's lifetime.
     let qpool = env.fts_plans[0].queries.view_of()
-    let ids = fts_eval_constraints(mut p, s, ft, fp, mut ranking, qpool, env.retained)?
+    let sh = fts_open_shadows_read(p, s, ft)?
+    let ids = fts_eval_constraints(mut p, sh, ft, fp, mut ranking, qpool, env.retained)?
     if ids.len() == 0 { return rel }
+    rel.rows.reserve(std.num.min(ids.len(), 64u64))
     if !any_col || (ft.content is .Contentless | .ContentlessDelete) {
         for rid in ids {
             let vals: Vec<OwnedVal> = Vec.with_capacity(width)
@@ -864,7 +866,6 @@ priv fn fts_base_rows(mut p: Pager, s: Schema, env: Scope, ft: FtsTable, plan_id
         return rel
     }
     if ft.content is .Normal {
-        let sh = fts_open_shadows_read(p, s, ft)?
         let .Some(cs) = sh.content else { fail Error.Corrupt }
         let d = decode_new()
         for rid in ids {

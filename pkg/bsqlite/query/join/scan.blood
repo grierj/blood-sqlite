@@ -658,6 +658,7 @@ priv fn outer_projection(q: Query, t: TableRef, table: Table, scan: SourceScan, 
     .Some(source_projection(q, table, step.width, demand.view_of(), rowid)?)
 }
 
+@inline
 priv fn load_outer_cell(mut p: Pager, table: Table, scan: SourceScan, cell: TableCell, start: u64,
                         mut b: ScanBuffers, mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
     tuple.bytes.clear()
@@ -684,6 +685,11 @@ priv fn scan_rowid_outer(mut p: Pager, mut q: Query, t: TableRef, schema: Schema
     let direct_next = steps.len > 1 && (early is .Some || (sp0.on_filters.is_empty() && sp0.post_filters.is_empty()))
     let grouped = if direct_next { join_group_args(q, t, steps, tuple) } else { JoinGroupArgs {} }
     let groups = [0u64; 256]
+    // Repeated integer probes can reuse the keyed bucket number. Check
+    // the full key on every hit and walk the original chain, including
+    // duplicate keys and collisions, for identical join-step accounting.
+    let heads = [EMPTY_SLOT; 256]
+    let keys = [0i64; 256]
     while !acc.stopped {
         let .Some(h) = walk.next(mut p, mut b.page)? else { break }
         let page: [u8] = b.page.view_range(0, u)
@@ -710,7 +716,12 @@ priv fn scan_rowid_outer(mut p: Pager, mut q: Query, t: TableRef, schema: Schema
             if grouped.count != 0 && tuple.bytes.len() == 0 && steps[1].step is .ProbeInt(lookup, .None) {
                 if lookup.head.is_empty() { continue }
                 let .Some(target) = probe_int_val(lookup.key, tuple) else { continue }
-                let cursor = lookup.head[lookup.hash_key.hash13_le(target.to_u64(), 8u64) & lookup.mask]
+                let slot = target.to_u64() & 255
+                if heads[slot] == EMPTY_SLOT || keys[slot] != target {
+                    keys[slot] = target
+                    heads[slot] = lookup.head[lookup.hash_key.hash13_le(target.to_u64(), 8u64) & lookup.mask]
+                }
+                let cursor = heads[slot]
                 while cursor != EMPTY_SLOT {
                     let pos = cursor.to_u64()
                     cursor = lookup.next[pos]

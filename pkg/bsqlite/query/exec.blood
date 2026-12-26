@@ -969,7 +969,8 @@ priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ind
     if range.lo > range.hi { return .Empty(range) }
     let forced = q.sources[0].hint is .Force
     if !forced && range.lo == range.hi { return .Point(range.lo) }
-    if q.filter is .Some(fe) && !q.has_per_row_sub && !t.without_rowid {
+    if q.filter is .Some(fe) && !q.has_per_row_sub && !t.without_rowid &&
+        q.exprs[fe.raw].kind is .And | .Or | .InList {
         // A rowid-ordered pull with a secondary plan requires every
         // buffered locator to exist. Literal rowids can be absent.
         let allow_points = index is .None || q.row_order is .None
@@ -989,7 +990,7 @@ priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ind
             .Some((need, rev)) if need <= base_cap => (true, rev, need),
             _ => (false, false, base_cap),
         }
-        let ids: Vec<i64> = []
+        let ids: Vec<i64> = if trimmed { Vec.with_capacity(std.num.min(cap, 64u64)) } else { [] }
         if rev_scan {
             index_rowids_rev(mut p, ix, q.lits.view_of(), cap, mut ids)?
         } else {
@@ -1048,9 +1049,24 @@ priv fn scan_physical_probe(mut p: Pager, q: Query, t: TableRef, s: Schema, inde
         }
         .Rowids { ids, plan, root, trimmed, cap } => {
             acc.plan_index = index_name_for_root(s, root)
+            // The probe already bounded admissions to LIMIT + OFFSET.
+            // Still validate the table rows, apply filters and sort the
+            // projected values, including on an inconsistent index.
+            if trimmed && acc.results.rows.is_empty() && acc.results.cap == cap {
+                acc.results.cap = 0
+                acc.results.rows.reserve(std.num.min(ids.len(), 64u64))
+            }
             let b = ScanBuffers.empty()
             scan_rowids(mut p, ids.view_of(), q, t, root != 0, mut b, mut acc, mut out)?
             if trimmed && ids.len() == cap && acc.seen < ids.len() { fail Error.Corrupt }
+            // Aliased sort keys need no separate storage. Verify the
+            // actual projected order before transferring these rows as-is.
+            if trimmed && acc.results.alias_all && !acc.results.rows.is_empty() {
+                let rows = acc.results.rows.view_of()
+                acc.presorted = for i in 1..rows.len {
+                    if cmp_admit(q, acc.results, rows[i - 1], rows[i]) is .Greater { break false }
+                } else { true }
+            }
             .Done(plan)
         }
         .Fallback(range) => .Fallback(range),
@@ -1223,6 +1239,40 @@ priv fn is_count_star_eq(q: Query, plan: IndexPlan) -> bool {
     }
 }
 
+/// Fold one index field without materializing other values. A range of
+/// cells shares the same aggregate operation and source column. Retain
+/// the running sum across page boundaries and check overflow in row order.
+priv fn fold_index_column(page: [u8], h: PageLayout, first: u64, end: u64, src: u8,
+                          op: FastAggOp, mut reg: IntAcc) -> bool {
+    let max_local = max_local_1b(page.len)
+    let sum = op is .Sum | .Total | .Avg
+    for at in first..end {
+        let .Some(cell) = decode_seek_cell(page, h.first, h.content, h.first - 8, max_local, at, src + 2) else { return false }
+        let off = cell.start + cell.hlen
+        let rem = cell.rem
+        for k in 0..src.to_u64() {
+            let st = page[cell.start + 1 + k]
+            if st >= 128 || st == 10 || st == 11 { return false }
+            let w = serial_width_1b(st)
+            if w > rem { return false }
+            off += w
+            rem -= w
+        }
+        let st = page[cell.start + 1 + src.to_u64()]
+        if st == 7 || st > 9 { return false }
+        let w = serial_width_1b(st)
+        if w > rem || (cell.hlen == src.to_u64() + 2 && w != rem) { return false }
+        if st == 0 { continue }
+        let v = page_int_inline(page, off, st, w)
+        if sum {
+            let .Some(next) = add_i(reg.isum, v) else { return false }
+            reg.isum = next
+            reg.count += 1
+        } else if !int_acc_step(mut reg, op, v) { return false }
+    }
+    true
+}
+
 /// Fast register-based aggregate over a trusted covering rowid secondary index
 /// when every aggregate is `COUNT(*)`, `COUNT(col)`, `SUM(col)`, `TOTAL(col)`,
 /// `AVG(col)`, `MIN(col)`, or `MAX(col)` over integer-affinity index columns.
@@ -1265,8 +1315,14 @@ priv fn try_covering_int_agg(
             if found + 1 > need { need = found + 1 }
         }
     }
-    let eff = plan_for_phase(ix, 0)
-    let c = IndexCursor.open_borrowed(p, ix.root, .Some(eff))
+    // A single value aggregate (with optional COUNT(*)) needs neither
+    // per-row offset arrays nor a loop over the aggregate operations.
+    let single = if n_terms == 1 && !(ops[0] is .CountStar) { 0u64 }
+        else if n_terms == 2 && ops[0] is .CountStar && !(ops[1] is .CountStar) { 1u64 }
+        else if n_terms == 2 && ops[1] is .CountStar && !(ops[0] is .CountStar) { 0u64 }
+        else { n_terms }
+    let c = IndexCursor.open_borrowed(p, ix.root, .None)
+    store_seek_plan(mut c, ix)
     let u = usable(p)
     let lits = q.lits.view_of()
     let regs = [IntAcc {}; 8]
@@ -1275,7 +1331,7 @@ priv fn try_covering_int_agg(
         let top = c.frames.len() - 1
         let h = c.frames[top].layout
         if c.frames[top].bytes.len() != 0 { return .None }
-        let hint: ReadHint = if eff.access is .All { .Scan } else { .Seek }
+        let hint: ReadHint = if ix.access is .All { .Scan } else { .Seek }
         let ticket = ensure_ticket(mut p, mut c.frames[top], hint)?
         if p.phase is .Opening || p.phase is .Poisoned { fail Error.Corrupt }
         let page = slot_bytes(p.pool, ticket.slot)[0..u]
@@ -1283,20 +1339,20 @@ priv fn try_covering_int_agg(
         let end = first + 1
         let past = false
         if is_leaf && first < h.count {
-            match index_cmp_local(h, page, first, eff.access, lits)? {
+            match index_cmp_local(h, page, first, ix.access, lits)? {
                 .Some(.Greater) => break,
                 .Some(.Less) => fail Error.Corrupt,
                 .None => return .None,
                 .Some(.Equal) => {
                     if first + 1 < h.count {
-                        match index_cmp_local(h, page, h.count - 1, eff.access, lits)? {
+                        match index_cmp_local(h, page, h.count - 1, ix.access, lits)? {
                             .Some(.Equal) => { end = h.count }
                             .Some(.Greater) => {
                                 let lo = first + 1
                                 let hi = h.count - 1
                                 while lo < hi {
                                     let mid = (lo + hi) >> 1
-                                    match index_cmp_local(h, page, mid, eff.access, lits)? {
+                                    match index_cmp_local(h, page, mid, ix.access, lits)? {
                                         .Some(.Greater) => hi = mid,
                                         .Some(.Equal) => lo = mid + 1,
                                         .Some(.Less) => fail Error.Corrupt,
@@ -1313,12 +1369,19 @@ priv fn try_covering_int_agg(
                 }
             }
         } else {
-            match index_cmp_local(h, page, first, eff.access, lits)? {
+            match index_cmp_local(h, page, first, ix.access, lits)? {
                 .Some(.Greater) => break,
                 .Some(.Less) => fail Error.Corrupt,
                 .None => return .None,
                 .Some(.Equal) => (),
             }
+        }
+        if single < n_terms {
+            if !fold_index_column(page, h, first, end, srcs[single], ops[single], mut regs[single]) { return .None }
+            if n_terms == 2 { regs[1 - single].count += end - first }
+            if past { break }
+            c.frames[top].at = end
+            continue
         }
         let skip = h.first - 8
         let at = first
@@ -1388,8 +1451,8 @@ priv fn try_covering_int_agg(
 /// consistency.
 priv fn count_index_eq(mut p: Pager, plan: IndexPlan, lits: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
     if has_second_phase(plan) { fail Error.Unsupported }
-    let eff = plan_for_phase(plan, 0)
-    let c = IndexCursor.open_borrowed(p, plan.root, .Some(eff))
+    let c = IndexCursor.open_borrowed(p, plan.root, .None)
+    store_seek_plan(mut c, plan)
     let u = usable(p)
     let total = 0u64
     let max_total = std.i64.MAX.to_u64()
@@ -1398,19 +1461,19 @@ priv fn count_index_eq(mut p: Pager, plan: IndexPlan, lits: [u8]) -> u64 needs {
         let h = c.frames[top].layout
         let is_leaf = h.kind == PAGE_LEAF_INDEX && !c.exhausted
         let borrowed: Option<Ticket> = if c.frames[top].bytes.len() == 0 {
-            let hint: ReadHint = if eff.access is .All { .Scan } else { .Seek }
+            let hint: ReadHint = if plan.access is .All { .Scan } else { .Seek }
             let t = ensure_ticket(mut p, mut c.frames[top], hint)?
             if p.phase is .Opening || p.phase is .Poisoned { fail Error.Corrupt }
             .Some(t)
         } else { .None }
         if is_leaf && first + 1 < h.count && borrowed is .Some(t) {
             let page = slot_bytes(p.pool, t.slot)[0..u]
-            match index_cmp_local(h, page, first, eff.access, lits)? {
+            match index_cmp_local(h, page, first, plan.access, lits)? {
                 .Some(.Greater) => break,
                 .Some(.Less) => fail Error.Corrupt,
                 .Some(.Equal) => {
                     let last = h.count - 1
-                    match index_cmp_local(h, page, last, eff.access, lits)? {
+                    match index_cmp_local(h, page, last, plan.access, lits)? {
                         .Some(.Equal) => {
                             let add = h.count - first
                             if add > max_total - total { fail Error.IntegerOverflow }
@@ -1424,7 +1487,7 @@ priv fn count_index_eq(mut p: Pager, plan: IndexPlan, lits: [u8]) -> u64 needs {
                             let spill = false
                             while lo < hi {
                                 let mid = (lo + hi) >> 1
-                                match index_cmp_local(h, page, mid, eff.access, lits)? {
+                                match index_cmp_local(h, page, mid, plan.access, lits)? {
                                     .Some(.Greater) => hi = mid,
                                     .Some(.Equal) => lo = mid + 1,
                                     .Some(.Less) => fail Error.Corrupt,
@@ -1468,7 +1531,7 @@ priv fn count_index_eq(mut p: Pager, plan: IndexPlan, lits: [u8]) -> u64 needs {
                     c.scratch.view_of()
                 }
             }
-            let (ord, id) = index_entry(payload, eff, lits, mut c.rec)?
+            let (ord, id) = index_entry(payload, plan, lits, mut c.rec)?
             if ord is .Greater { past = true; break }
             if ord is .Less { fail Error.Corrupt }
             let .Some(_) = id else { fail Error.Corrupt }

@@ -762,7 +762,34 @@ priv fn index_rowids_rev(mut p: Pager, plan: IndexPlan, lits: [u8], cap: u64, mu
     let target: Vec<OwnedVal> = []
     while rowids.len() < cap {
         let .Some(idx) = prev_index_entry(mut c, mut p, plan, lits)? else { break }
-        let (ord, rowid) = c.entry(mut p, idx, plan, lits, slots.view_of(), mut target)?
+        // Drain local leaf entries under a single ticket. Leave the
+        // current entry to entry() if overflow requires an owned page.
+        let top = c.frames.len() - 1
+        let h = c.frames[top].layout
+        let at = idx
+        if h.kind == PAGE_LEAF_INDEX && c.frames[top].bytes.is_empty() {
+            let hint: ReadHint = if plan.access is .All { .Scan } else { .Seek }
+            let t = ensure_ticket(mut p, mut c.frames[top], hint)?
+            if p.phase is .Opening || p.phase is .Poisoned { fail Error.Corrupt }
+            let page = slot_bytes(p.pool, t.slot)[0..usable(p)]
+            let spill = false
+            loop {
+                let cell = index_cell(page, h, at)?
+                if cell.local != cell.total { spill = true; break }
+                let payload = page[cell.payload_off..(cell.payload_off + cell.local)]
+                let (ord, rowid) = index_entry(payload, plan, lits, mut c.rec)?
+                if ord is .Less { return }
+                if ord is .Greater { fail .Corrupt }
+                let .Some(id) = rowid else { fail .Corrupt }
+                rowids.push(id)
+                if rowids.len() >= cap { return }
+                if at == 0 { break }
+                at -= 1
+            }
+            c.frames[top].at = at
+            if !spill { continue }
+        }
+        let (ord, rowid) = c.entry(mut p, at, plan, lits, slots.view_of(), mut target)?
         if ord is .Less { break }
         if ord is .Greater { fail .Corrupt }
         let .Some(id) = rowid else { fail .Corrupt }

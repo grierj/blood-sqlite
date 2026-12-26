@@ -271,7 +271,7 @@ priv fn choose_remaining_index(s: Schema, q: Query, t: TableRef, tried: [u32], c
         }
         if forced { return .Some(plan) }
         let cap = if t.without_rowid { std.u64.MAX } else { MAX_INDEX_IDS }
-        let ordered = plan.all_stripped && !has_second_phase(plan) &&
+        let ordered = !q.order.is_empty() && q.limit is .Some && plan.all_stripped && !has_second_phase(plan) &&
             match_keys_order_limit(q, t, ix.layout.keys.view_of(), plan.access, cap) is .Some
         if plan.access is .All && !ordered { continue }
         let score = access_score(plan.access, false, ix.unique, ix.layout.keys.len()) +

@@ -23,3 +23,16 @@ test "integer join probes group repeated and duplicate matches with SQLite colla
         assert mc_rows(mut db, sql)? == ""
     }
 }
+
+test "grouped join probes compare complete signed keys on cache collisions" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE items(g INTEGER, v INTEGER);
+            CREATE TABLE lookup(k INTEGER, label TEXT);
+            INSERT INTO lookup VALUES(-1,'a'),(255,'b'),(255,'c'),(511,'a');
+            INSERT INTO items VALUES(-1,4),(255,2),(511,3),(767,99),(-1,1),(255,7),(255,8)")?
+        let sql = "SELECT l.label, count(*), sum(i.v) FROM items i JOIN lookup l ON i.g=l.k GROUP BY l.label ORDER BY 1"
+        assert mc_rows(mut db, sql)? == "a\t3\t8\nb\t3\t17\nc\t3\t17\n"
+    }
+}

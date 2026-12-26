@@ -816,6 +816,12 @@ priv fn fts_is_shadow(s: Schema, name: str) -> bool {
 }
 
 priv fn fts_validate_shadows(s: Schema, ft: FtsTable) fails { Error } {
+    let _ = fts_shadow_indices(s, ft)?
+}
+
+/// Return the indices we validated so opening the shadows never needs a
+/// second round of name construction and schema lookups.
+priv fn fts_shadow_indices(s: Schema, ft: FtsTable) -> (u64, u64, u64, u64, Option<u64>) fails { Error } {
     let .Some(di) = s.table_index(fts_shadow_name(ft.name, "_data")) else { fail Error.Corrupt }
     let .Some(ii) = s.table_index(fts_shadow_name(ft.name, "_idx")) else { fail Error.Corrupt }
     let .Some(si) = s.table_index(fts_shadow_name(ft.name, "_docsize")) else { fail Error.Corrupt }
@@ -842,7 +848,9 @@ priv fn fts_validate_shadows(s: Schema, ft: FtsTable) fails { Error } {
         if tn.without_rowid || tn.cols.len() != 1 + ft.cols.len() || tn.rowid_alias != .Some(0u32) || tn.generated.len() != 0 {
             fail Error.Corrupt
         }
+        return (di, ii, si, ci, .Some(ni))
     }
+    (di, ii, si, ci, .None)
 }
 
 /// Refuse writer admission when any FTS5 shadow table carries secondary indexes,
@@ -872,27 +880,15 @@ priv fn fts_validate_write_catalog(cat: Catalog) fails { Error } {
     }
 }
 
-priv fn fts_shadow_indices(s: Schema, ft: FtsTable) -> (u64, u64, u64, u64) fails { Error } {
-    fts_validate_shadows(s, ft)?
-    let .Some(di) = s.table_index(fts_shadow_name(ft.name, "_data")) else { fail Error.Corrupt }
-    let .Some(ii) = s.table_index(fts_shadow_name(ft.name, "_idx")) else { fail Error.Corrupt }
-    let .Some(si) = s.table_index(fts_shadow_name(ft.name, "_docsize")) else { fail Error.Corrupt }
-    let .Some(ci) = s.table_index(fts_shadow_name(ft.name, "_config")) else { fail Error.Corrupt }
-    (di, ii, si, ci)
-}
-
 priv fn fts_open_shadows_cat(cat: Catalog, ft: FtsTable) -> FtsShadows fails { Error } {
-    let (di, ii, si, ci) = fts_shadow_indices(cat.schema, ft)?
+    let (di, ii, si, ci, content_ti) = fts_shadow_indices(cat.schema, ft)?
     if di >= cat.tables.len() || ii >= cat.tables.len() || si >= cat.tables.len() || ci >= cat.tables.len() {
         fail Error.Corrupt
     }
     let content: Option<TreeSpec> = .None
-    let content_ti: Option<u64> = .None
-    if ft.content is .Normal {
-        let .Some(ni) = cat.schema.table_index(fts_shadow_name(ft.name, "_content")) else { fail Error.Corrupt }
+    if content_ti is .Some(ni) {
         if ni >= cat.tables.len() { fail Error.Corrupt }
         content = .Some(cat.trees[cat.tables[ni].primary.raw].clone())
-        content_ti = .Some(ni)
     }
     FtsShadows {
         data: cat.trees[cat.tables[di].primary.raw].clone(),
@@ -905,7 +901,7 @@ priv fn fts_open_shadows_cat(cat: Catalog, ft: FtsTable) -> FtsShadows fails { E
 }
 
 priv fn fts_open_shadows_read(p: Pager, s: Schema, ft: FtsTable) -> FtsShadows fails { Error } {
-    let (di, ii, si, ci) = fts_shadow_indices(s, ft)?
+    let (di, ii, si, ci, content_ti) = fts_shadow_indices(s, ft)?
     let td = s.tables[di]
     let ti = s.tables[ii]
     let ts = s.tables[si]
@@ -915,12 +911,9 @@ priv fn fts_open_shadows_read(p: Pager, s: Schema, ft: FtsTable) -> FtsShadows f
     let s_spec = reader_primary(ts, TableId { raw: si.to_u32() }, TreeId { raw: 3u32 }, catalog_root(p, ts.root)?)?
     let c_spec = reader_primary(tc, TableId { raw: ci.to_u32() }, TreeId { raw: 4u32 }, catalog_root(p, tc.root)?)?
     let content: Option<TreeSpec> = .None
-    let content_ti: Option<u64> = .None
-    if ft.content is .Normal {
-        let .Some(ni) = s.table_index(fts_shadow_name(ft.name, "_content")) else { fail Error.Corrupt }
+    if content_ti is .Some(ni) {
         let tn = s.tables[ni]
         content = .Some(reader_primary(tn, TableId { raw: ni.to_u32() }, TreeId { raw: 5u32 }, catalog_root(p, tn.root)?)?)
-        content_ti = .Some(ni)
     }
     FtsShadows {
         data: d_spec, idx: i_spec, docsize: s_spec, config: c_spec, content,

@@ -208,25 +208,7 @@ priv fn j_fast_skip_val(b: [u8], mut at: u64, depth: u64, mut compact: bool) -> 
         at += 1
         j_fast_skip_ws(b, mut at, mut compact)
         if at < b.len && b[at] == '}' { at += 1; return true }
-        loop {
-            j_fast_skip_ws(b, mut at, mut compact)
-            if at >= b.len || b[at] != '"' { return false }
-            let esc: bool = false
-            let kend: u64 = j_fast_skip_str(b, at, mut esc)
-            if kend == std.u64.MAX { return false }
-            at = kend
-            j_fast_skip_ws(b, mut at, mut compact)
-            if at >= b.len || b[at] != ':' { return false }
-            at += 1
-            j_fast_skip_ws(b, mut at, mut compact)
-            if !j_fast_skip_val(b, mut at, depth + 1, mut compact) { return false }
-            j_fast_skip_ws(b, mut at, mut compact)
-            if at >= b.len { return false }
-            let sep: u8 = b[at]
-            if sep == ',' { at += 1; continue }
-            if sep == '}' { at += 1; return true }
-            return false
-        }
+        return j_fast_skip_members(b, mut at, depth, mut compact)
     }
     if c == '[' {
         at += 1
@@ -259,6 +241,74 @@ priv fn j_fast_skip_val(b: [u8], mut at: u64, depth: u64, mut compact: bool) -> 
         return false
     }
     false
+}
+
+/// Validate a nonempty remainder of an object, through its closing brace.
+priv fn j_fast_skip_members(b: [u8], mut at: u64, depth: u64, mut compact: bool) -> bool {
+    loop {
+        j_fast_skip_ws(b, mut at, mut compact)
+        if at >= b.len || b[at] != '"' { return false }
+        let esc: bool = false
+        let kend: u64 = j_fast_skip_str(b, at, mut esc)
+        if kend == std.u64.MAX { return false }
+        at = kend
+        j_fast_skip_ws(b, mut at, mut compact)
+        if at >= b.len || b[at] != ':' { return false }
+        at += 1
+        j_fast_skip_ws(b, mut at, mut compact)
+        if !j_fast_skip_val(b, mut at, depth + 1, mut compact) { return false }
+        j_fast_skip_ws(b, mut at, mut compact)
+        if at >= b.len { return false }
+        let sep: u8 = b[at]
+        if sep == ',' { at += 1; continue }
+        if sep == '}' { at += 1; return true }
+        return false
+    }
+}
+
+/// For compact objects with the requested keys first, descend iteratively
+/// and accumulate a short integer while checking its syntax. Every sibling
+/// and closing delimiter must still validate. A miss retries the full walker.
+priv fn j_first_integer(b: [u8], path: [u8], steps: [JFastStep; 16], nsteps: u64) -> Option<i64> {
+    let at = 0u64
+    for i in 0..nsteps {
+        let step = steps[i]
+        let n = step.len.to_u64()
+        if step.kind != J_STEP_KEY || at + n + 4 > b.len || b[at] != '{' || b[at + 1] != '"' { return .None }
+        let end = at + n + 2
+        if b[end] != '"' || b[end + 1] != ':' { return .None }
+        // Unquoted path keys may themselves contain JSON metacharacters.
+        // Prove the unescaped spelling while comparing each byte.
+        let off = step.off.to_u64()
+        for k in 0..n {
+            let c = b[at + 2 + k]
+            if c != path[off + k] || c < 0x20 || c == '"' || c == '\\' { return .None }
+        }
+        at = end + 2
+    }
+    if at >= b.len { return .None }
+    let neg = b[at] == '-'
+    if neg { at += 1 }
+    let start = at
+    let n = 0i64
+    while at < b.len && is_digit(b[at]) {
+        if at - start == 18 { return .None }
+        n = n * 10 + (b[at] - '0').to_i64()
+        at += 1
+    }
+    if at == start || (at > start + 1 && b[start] == '0') { return .None }
+    let depth = nsteps
+    let compact = true
+    while depth > 0 {
+        depth -= 1
+        if at >= b.len { return .None }
+        let sep = b[at]
+        at += 1
+        if sep == '}' { continue }
+        if sep != ',' || !j_fast_skip_members(b, mut at, depth, mut compact) { return .None }
+    }
+    if at != b.len { return .None }
+    .Some(if neg { -n } else { n })
 }
 
 /// Descend along the active path while strictly validating every skipped sibling
