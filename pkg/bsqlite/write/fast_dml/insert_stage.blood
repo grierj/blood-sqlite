@@ -816,7 +816,7 @@ priv fn fast_upsert_plan(cat: Catalog, ins: InsertProgram) -> Option<FastDml> {
 /// Coerce a prepared single-row VALUES tuple into stack `args[0..ncols]`.
 @inline
 priv fn fd_coerce_insert(t: Table, plan: InsertProgram, ncols: u64, values: [OwnedVal],
-                    mut args: [FastArg; 64], mut hidden: Option<i64>, mut owned: Vec<OwnedVal>) -> bool {
+                    mut args: [FastArg], mut hidden: Option<i64>, mut owned: Vec<OwnedVal>) -> bool {
     let fields = plan.tuples.fields.view_of()
     for i in 0..ncols { args[i] = .Default(i.to_u32()) }
     owned.clear()
@@ -858,8 +858,8 @@ priv fn fd_coerce_insert(t: Table, plan: InsertProgram, ncols: u64, values: [Own
 
 /// Compute SQLite serial codes for `0..ncols`, checking NOT NULL, STRICT, and NaN.
 @inline
-priv fn fd_col_codes(ncols: u64, args: [FastArg; 64], defaults: [OwnedVal], values: [OwnedVal],
-                fields: [ValueField], owned: [OwnedVal], rules: Rules, mut codes: [u64; 64]) -> bool {
+priv fn fd_col_codes(ncols: u64, args: [FastArg], defaults: [OwnedVal], values: [OwnedVal],
+                fields: [ValueField], owned: [OwnedVal], rules: Rules, mut codes: [u64]) -> bool {
     let has_strict = rules.strict.len() != 0
     for i in 0..ncols {
         if args[i] is .Real(r) && std.f64.is_nan(r) { return false }
@@ -872,7 +872,7 @@ priv fn fd_col_codes(ncols: u64, args: [FastArg; 64], defaults: [OwnedVal], valu
 }
 
 @inline @overflow(wrap)
-priv fn fd_slots_fit(slots: [Field], ncols: u64, codes: [u64; 64], rowid_code: u64, max_local: u64) -> bool {
+priv fn fd_slots_fit(slots: [Field], ncols: u64, codes: [u64], rowid_code: u64, max_local: u64) -> bool {
     let nfields = if slots.len == 0 { ncols } else { slots.len }
     if nfields > FD_MAX_COLS { return false }
     let serials = 0u64
@@ -902,7 +902,7 @@ priv fn fd_slots_fit(slots: [Field], ncols: u64, codes: [u64; 64], rowid_code: u
 
 /// Conservative `MAX_BUFFERED_RECORD` (64 MiB) check matching `record_budget` before conflict probing.
 @inline(always)
-priv fn fd_slots_within_budget(slots: [Field], ncols: u64, codes: [u64; 64], rowid_code: u64) -> bool {
+priv fn fd_slots_within_budget(slots: [Field], ncols: u64, codes: [u64], rowid_code: u64) -> bool {
     let nfields = if slots.len == 0 { ncols } else { slots.len }
     if ncols > FD_MAX_COLS || nfields > FD_MAX_COLS { return false }
     let hi = rowid_code
@@ -997,16 +997,45 @@ priv fn fd_put_arg_slice(a: FastArg, code: u64, defaults: [OwnedVal], values: [O
 
 @inline
 @overflow(wrap)
-priv fn fd_encode_slots(slots: [Field], ncols: u64, args: [FastArg; 64], codes: [u64; 64],
+priv fn fd_encode_slots(slots: [Field], ncols: u64, args: [FastArg], codes: [u64],
                    rowid: i64, rowid_code: u64, defaults: [OwnedVal], values: [OwnedVal],
                    fields: [ValueField], owned: [OwnedVal], max_local: u64,
                    mut out: std.bytes.Bytes) -> bool {
     let nfields = if slots.len() == 0 { ncols } else { slots.len() }
     if nfields > FD_MAX_COLS || max_local > MAX_PAGE_SIZE { return false }
+    // A one-byte header and serials let us emit the body as we visit
+    // each slot. No serial-code array or sizing pass for short records.
+    if nfields < 64 {
+        let buf = [0u8; 64]
+        let pos = nfields + 1
+        buf[0] = pos.to_u8()
+        for i in 0..nfields {
+            let slot: Field = if slots.len == 0 { .Column(ColumnId { raw: i.to_u32() }) } else { slots[i] }
+            match slot {
+                .NullAlias => (),
+                .Rowid => {
+                    buf[1 + i] = rowid_code.to_u8()
+                    pos = fd_put_int_slice(mut buf, pos, rowid, tr_int_width(rowid_code))
+                }
+                .Column(col) => {
+                    if col.raw.to_u64() >= ncols { return false }
+                    let c = codes[col.raw]
+                    if c >= 128 || c == 10 || c == 11 { pos = 65; break }
+                    buf[1 + i] = c.to_u8()
+                    pos = fd_put_arg_slice(args[col.raw], c, defaults, values, fields, owned, mut buf, pos)
+                }
+            }
+            if pos > 64 { break }
+        }
+        if pos <= 64 && pos <= max_local {
+            out.clear()
+            out.push_bytes(buf[0..pos])
+            return true
+        }
+    }
     let out_codes = [0u64; 64]
     let serials = 0u64
     let body = 0u64
-    let all_short = true
     for i in 0..nfields {
         let c: u64 = if slots.len() == 0 { codes[i] } else {
             match slots[i] {
@@ -1022,42 +1051,15 @@ priv fn fd_encode_slots(slots: [Field], ncols: u64, args: [FastArg; 64], codes: 
             if w > max_local - body { return false }
             body += w
         } else {
-            all_short = false
             serials += varint_len(c)
             let .Ok(w) = try serial_len(c) else { return false }
             if w > max_local - body { return false }
             body += w
         }
     }
-    let h = if all_short && serials < 127u64 { serials + 1u64 } else { serial_header_len(serials) }
+    let h = if serials < 127u64 { serials + 1u64 } else { serial_header_len(serials) }
     if h > max_local - body || h + body == 0 { return false }
     let total = h + body
-    if all_short && h < 0x80u64 && total <= 64u64 {
-        let buf = [0u8; 64]
-        buf[0] = h.to_u8()
-        for i in 0..nfields { buf[1u64 + i] = out_codes[i].to_u8() }
-        let pos = h
-        if slots.len() == 0 {
-            for i in 0..ncols {
-                pos = fd_put_arg_slice(args[i], out_codes[i], defaults, values, fields, owned, mut buf, pos)
-                if pos > 64u64 { break }
-            }
-        } else {
-            for i in 0..nfields {
-                match slots[i] {
-                    .Column(col) => { pos = fd_put_arg_slice(args[col.raw], out_codes[i], defaults, values, fields, owned, mut buf, pos) }
-                    .NullAlias => ()
-                    .Rowid => { pos = fd_put_int_slice(mut buf, pos, rowid, tr_int_width(rowid_code)) }
-                }
-                if pos > 64u64 { break }
-            }
-        }
-        if pos == total {
-            out.clear()
-            out.push_bytes(buf[0..total])
-            return true
-        }
-    }
     out.clear()
     out.reserve(total)
     put_varint(mut out, h)
@@ -1141,7 +1143,7 @@ priv fn fd_keep_edge(mut s: Session, table: TableId, epoch: Epoch, edge: RightEd
 }
 
 @inline(always)
-priv fn fd_stage_insert_classes(mut s: Session, table: TableId, ncols: u64, id: i64, args: [FastArg; 64],
+priv fn fd_stage_insert_classes(mut s: Session, table: TableId, ncols: u64, id: i64, args: [FastArg],
                            defaults: [OwnedVal], values: [OwnedVal], fields: [ValueField]) -> bool {
     let none_sets: [FastSet; 0] = []
     s.insert.row.id = id

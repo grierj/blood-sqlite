@@ -349,7 +349,9 @@ priv fn tr_ir_fill_leaf1(p: Pager, id: PageId, slot: u32, g: Geometry, n: Node, 
             let w0 = serial_width_1b(s0.to_u8())
             if w0 > total - hlen || !kp_tail_fast(bytes, body, hlen, hlen + w0, total) { break false }
             let key = page_int_inline(bytes, body + hlen, s0.to_u8(), w0)
-            if k != 0 && ((desc && key >= prev) || (!desc && key <= prev)) { break false }
+            // Equal prefixes are legal for composite keys. A prefix hit
+            // always takes the full descent to compare the remaining terms.
+            if k != 0 && ((desc && key > prev) || (!desc && key < prev)) { break false }
             prev = key
             tmp.ir_keys.push(key)
         } else {

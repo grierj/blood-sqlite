@@ -127,9 +127,10 @@ priv fn binding_bytes(value: OwnedVal) -> u64 {
     match value { .Text(b) | .Blob(b) => b.len(), _ => 0 }
 }
 
+@inline(always)
 pub fn Statement.bind(mut st: Statement, index: u32, value: OwnedVal) fails { Error } {
     let binding: Binding = match value {
-        .Null => Binding.Null, .Int(x) => .Int(x), .Real(x) => .Real(x),
+        .Null => Binding.Null, .Int(x) => return st.bind_int(index, x)?, .Real(x) => .Real(x),
         .Text(t) => .Text(t.view_of()), .Blob(b) => .Blob(b.view_of()),
     }
     set_binding(mut st, index, binding)?
@@ -191,9 +192,11 @@ pub fn Statement.bind_null(mut st: Statement, index: u32) fails { Error } {
 }
 
 /// Bind a 64-bit signed integer directly without constructing an `OwnedVal`.
-@inline
+@inline(always)
 pub fn Statement.bind_int(mut st: Statement, index: u32, value: i64) fails { Error } {
-    set_binding(mut st, index, .Int(value))?
+    live_statement(st)?
+    if !(st.state is .Ready) || index == 0 || index > st.parameter_count() { fail Error.Usage }
+    write_binding_int64(mut st, index - 1, value)
 }
 
 /// Bind a 64-bit float directly without constructing an `OwnedVal` (`NaN` binds as `NULL`).
@@ -868,7 +871,7 @@ priv fn step_owned(mut st: Statement, mut db: Database) -> StepResult needs { st
 priv fn step_owned_in(mut st: Statement, mut db: Database, skip_fast_dml: bool) -> StepResult needs { std.sys.Fs } fails { Error } {
     errdefer signal_poison(mut db)
     clear_statement_error(mut db.session)
-    flush_range_buf(mut db.session, mut st)
+    if st.rb_len != 0 { flush_range_buf(mut db.session, mut st) }
     if st.state is .Failed(e) {
         if e is .Constraint { db.session.pager.err_ext = st.failed_ext }
         if db.session.pager.phase is .Poisoned || !in_transaction(db.session.pager) {
@@ -908,7 +911,38 @@ priv fn step_owned_in(mut st: Statement, mut db: Database, skip_fast_dml: bool) 
     // Register a fresh statement only once it parks on `.Row`, so internal
     // refresh/lock-release calls inside `step_checked` observe strictly other
     // already-active statements.
-    let result = try step_checked(mut db.session, mut st, kind, db.shm.view_linear(), skip_fast_dml)
+    // step_idle proved access and the lease. A ready private write owns
+    // its snapshot and has no parked read, clock or SHM work to resume.
+    // Keep errors and declined plans on the common statement lifecycle.
+    let result: Result<StepResult, Error> = if was_ready && st.plan.writes && !skip_fast_dml &&
+        db.session.pager.fast_paths && db.session.pager.lease.scope is .PrivateVolume &&
+        db.session.pager.lease.guard is .Private && db.session.pager.phase is .Editing &&
+        db.session.pager.edits.levels.len() != 0 && !(db.session.pager.edits.tx is .Deferred) &&
+        !db.session.facts.repair_only && !session_has_active(db.session) && !st.plan.uses_clock &&
+        (st.cells.len() | st.reading.len() | st.frame.len()) == 0 && db.session.frame_owner != st.serial &&
+        catalog_current(db.session) && st.plan.stamp == schema_stamp(db.session) &&
+        st.plan.fast is .Some(fast) && st.plan.body is .Data(program) {
+        let saved = db.session.pager.real_clock
+        db.session.pager.real_clock = false
+        db.session.pager.stepped = true
+        if st.plan.page_access { ss_page_access(mut db.session) }
+        let ran = try fast_dml(mut db.session, fast, program.view(), st.values.view_of())
+        db.session.pager.stepped = false
+        db.session.pager.real_clock = saved
+        if db.session.pager.phase is .Poisoned { release_tx_locks(mut db.session.pager) }
+        match ran {
+            .Ok(true) if !(db.session.pager.phase is .Poisoned) => {
+                clear_pager_err(mut db.session.pager)
+                st.clock = .None
+                st.eager_done = false
+                st.state = .Done
+                return .Done
+            }
+            .Ok(true) => .Err(Error.Io),
+            .Err(e) => .Err(e),
+            .Ok(false) => try step_checked(mut db.session, mut st, kind, db.shm.view_linear(), true),
+        }
+    } else { try step_checked(mut db.session, mut st, kind, db.shm.view_linear(), skip_fast_dml) }
     if ((st.plan.body is .Command || st.plan.writes) &&
         (db.shm.len_linear() != 0 || db.session.pager.files.shm is .Some || db.shm_tried is .Some)) ||
         (db.session.pager.files.shm is .Some && db.shm.is_empty_linear() && db.shm_tried is .None) {

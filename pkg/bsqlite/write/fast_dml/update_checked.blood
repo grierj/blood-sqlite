@@ -141,7 +141,7 @@ priv fn fast_upsert_unique(mut s: Session, fast: FastUpsert, plan: InsertProgram
             .None => 1i64,
         }
         if t.rowid_alias is .Some(ci) { args[ci] = .Int(id) }
-        return fd_indexed_rowid(mut s, cat, fast.table, defaults, edge, id, false, args, fields, values, before)?
+        return fd_indexed_rowid(mut s, cat, fast.table, defaults, edge, id, false, args, fields, values, before, mut codes)?
     }
     let last_opt = match cached_edge {
         .Some(e) => e.last,
@@ -573,11 +573,11 @@ priv fn fd_patch_int_key(cols: [u32; 8], col: u32, cell: FastCell, old: [u8], mu
     let ty = serial_int(value)
     let prior = if col == cols[0] { old[1] } else { old[2] }
     if ty != prior.to_u64() { return false }
-    let bytes = [0u8; 28]
-    for i in 0..old.len { bytes[i] = old[i] }
-    if fd_put_int_slice(mut bytes, at, value, tr_int_width(ty)) > old.len { return false }
+    let width = tr_int_width(ty)
+    if at + width > old.len { return false }
     out.clear()
-    fd_append_small(mut out, bytes[0..old.len])
+    out.push_bytes(old)
+    fd_put_int_at(mut out, at, value, width)
     true
 }
 
@@ -748,10 +748,10 @@ priv fn fd_encode_trig_rec(trig: FastTrigInsert, owner: Table, at: Table, arules
 priv fn fd_index_cell(p: Pager, ticket: Ticket, leaf: PageId, n: Node, slot: u32,
                        old: [u8]) -> Option<(LocalCell, u64)> {
     if !(n.kind is .IndexLeaf | .IndexBranch) || slot >= n.count || old.len == 0 { return .None }
-    let .Ok((cell, data)) = try tr_cell_view(p, ticket, leaf, n, slot) else { return .None }
+    let .Ok(page) = try page_view(p, ticket) else { return .None }
+    let .Ok((cell, data)) = try tr_cell_at(page, leaf, p.pool.geometry, n, slot) else { return .None }
     let .Some(d) = data else { return .None }
     if d.first is .Some || d.local.to_u64() != old.len { return .None }
-    let .Ok(page) = try page_view(p, ticket) else { return .None }
     let off = d.off.to_u64()
     if off > page.len || old.len > page.len - off || !mu_bytes(page[off..off + old.len], old) { return .None }
     .Some((cell, off))
@@ -801,6 +801,33 @@ priv fn fd_move_int_cell(mut p: Pager, leaf: PageId, ticket: Ticket, node: Node,
     let dest = if insertion > slot { insertion - 1 } else { insertion }
     let from = node.first + 2 * slot
     let to = node.first + 2 * dest
+    // The exact old cell and destination were both found on this leaf.
+    // Keep its allocation and move only the directory entry on a private page.
+    let fs = private_known_slot(p, leaf, ticket)
+    if fs >= 0 && next.len == old.len && dest < node.count {
+        let sidx = fs.to_u64()
+        let start = from.to_u64()
+        let end = to.to_u64()
+        let low = page_header_off(leaf.raw)
+        checked_range(start, 2, low, g.usable)?
+        checked_range(end, 2, low, g.usable)?
+        checked_range(off, next.len, low, g.usable)?
+        let before = p.mutation
+        errdefer { p.phase = .Poisoned }
+        let stamp = tr_stamp_private(mut p, leaf)?
+        if end < start {
+            p.pool.slabs[sidx].copy_within(end + 2, end, start - end)
+        } else if start < end {
+            p.pool.slabs[sidx].copy_within(start, start + 2, end - start)
+        }
+        p.pool.slabs[sidx].put_u16_be(end, cell.begin.to_u16())
+        slab_copy_bytes(mut p.pool.slabs[sidx], off, next)
+        let updated = commit_private_slot(mut p, sidx, ticket, stamp)?
+        if tmp.lc_mutation == before {
+            fd_lc_finish(mut tmp, leaf, .Some(updated), false, .None, p.mutation)
+        }
+        return true
+    }
     let shift = if dest < slot { Op.Shift(to + 2, to, from - to) } else { Op.Shift(from, from + 2, to - from) }
     let ops = [shift, Op.Copy(to, 0, 2), Op.Copy(off.to_u32(), 2, next.len.to_u32())]
     let src = [0u8; 30]
@@ -834,6 +861,24 @@ priv fn fd_remove_index(mut p: Pager, t: Table, sec: TreeSpec, old: [u8], mut tm
         }
     }
     remove_certified(mut p, t, sec, old, mut tmp)?
+}
+
+/// An active histogram already belongs to this transaction. For a single
+/// integer replacement only the edited column changes its bucket counts.
+priv fn fd_account_int_change(mut facts: Evidence, table: TableId, col: u32, old: i64, next: i64) {
+    let held = std.mem.replace(mut facts.current, .Unavailable)
+    match move held {
+        .Active(classes) => {
+            let mask = CLASS_BUCKETS - 1
+            for c in mut classes {
+                if c.table != table || c.column.raw != col { continue }
+                class_counts_dec(mut c.state, old.to_u64() & mask)
+                class_counts_bump(mut c.state, next.to_u64() & mask)
+            }
+            facts.current = .Active(move classes)
+        }
+        other => facts.current = move other,
+    }
 }
 
 priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8], values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
@@ -889,6 +934,7 @@ priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8],
     let nsec = fast.secondaries.len()
     if nsec > 1 { s.exec.row.clear() }
     defer { if nsec > 1 { s.exec.row.clear() } }
+    let int_change: Option<(i64, i64)> = .None
     let plan: FdPlan = .Reject
     {
         let page = page_view(s.pager, cticket)?
@@ -940,7 +986,14 @@ priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8],
             if !fd_encode_trig_rec(fast.trig, t, at, arules, id, record, s.exec.decode.left, sets, cells, values, lits,
                                    primary, max_local, mut s.exec.decode.bytes)? { return false }
         }
-        if child_tracked && !fd_class_row(s.facts, t, primary, fast.table, id, record, s.exec.decode.left, mut s.insert.row)? { return false }
+        if child_tracked {
+            if s.facts.current is .Active && plan is .Same && sets.len == 1 && cells[0] is .Int(v) {
+                let f = sets[0].field
+                int_change = .Some((fd_int_be(record, s.exec.decode.left.offs[f], s.exec.decode.left.types[f]), v))
+            } else if !fd_class_row(s.facts, t, primary, fast.table, id, record, s.exec.decode.left, mut s.insert.row)? {
+                return false
+            }
+        }
     }
     // No uniqueness probe may be deferred until after the primary edit.
     for i in 1..nsec {
@@ -1034,7 +1087,25 @@ priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8],
     let keep_free: Option<u32> = if hit.has_free { .Some(hit.free_bytes) } else { .None }
     errdefer { if s.pager.mutation != before { s.pager.phase = .Poisoned } }
     s.insert.mark = .None
-    if !(plan is .Spliced) {
+    // The splice has already checked affinity, constraints and serial types.
+    // A single same-type integer needs no patch program or encoded row.
+    if plan is .Same && sets.len == 1 && s.insert.cells[0] is .Int(v) {
+        let f = sets[0].field
+        let ty = s.exec.decode.left.types[f]
+        let at = off + s.exec.decode.left.offs[f]
+        let width = tr_int_width(ty)
+        if width != 0 && fd_int_be(page_view(s.pager, live_ct)?, at, ty) != v {
+            let fs = private_known_slot(s.pager, leaf, live_ct)
+            let nt: Option<Ticket> = if fs >= 0 {
+                .Some(fd_replace_int_slot(mut s.pager, leaf, fs.to_u64(), live_ct, at, v, width)?)
+            } else {
+                let buf = [0u8; 8]
+                if fd_put_int_slice(mut buf, 0, v, width) != width { fail Error.Corrupt }
+                fd_replace_page_slow(mut s.pager, leaf, live_ct, at.to_u32(), buf[0..width])?
+            }
+            fd_lc_finish(mut s.tree, leaf, nt, was_virtual, keep_free, s.pager.mutation)
+        }
+    } else if !(plan is .Spliced) {
         s.tree.out.ops.clear()
         s.tree.out.bytes.clear()
         {
@@ -1214,7 +1285,11 @@ priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8],
         }
         nested = 1i64
     }
-    if child_tracked { fd_account(mut s.facts, fast.table, sets, s.insert.cells.view_of(), mut s.insert.row) }
+    if int_change is .Some((old, next)) {
+        fd_account_int_change(mut s.facts, fast.table, sets[0].col, old, next)
+    } else if child_tracked {
+        fd_account(mut s.facts, fast.table, sets, s.insert.cells.view_of(), mut s.insert.row)
+    }
     if audit_tracked {
         let at = cat.schema.tables[fast.trig.target.raw]
         let aprim = cat.trees[cat.tables[fast.trig.target.raw].primary.raw]

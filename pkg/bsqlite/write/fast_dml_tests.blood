@@ -3912,7 +3912,7 @@ test "seek_page and kp_slot boundary guards, 4..7 and 8..16 fast paths, and fd_f
 // - seek_page_text_bin_4_7 branchless cmov parity & duplicates
 // - seek_page_int_eq_arity1 ASC/DESC hit/miss/end/bailout & bounds
 // - record_prefix_fast parity & exact error propagation
-// - fa_put_int_buf, mu_account_ints, fast_append_ints end-to-end & bailouts
+// - fa_put_int_buf, mu_account_ints, fast_append_compact end-to-end & bailouts
 // - fd_find_adj_index_cell & fast_update_checked in-place unique index updates (and fallback parity)
 // - CachedJoinSteps 2-slot cached_alt, fk==5 BETWEEN point, empty-range .Done
 
@@ -4363,7 +4363,7 @@ test "record_prefix_fast matches SerialCursor on valid records, clears stale out
     assert try { let _ = record_prefix(b"\x02\x09\x00", 3u64, 1u64, mut types, mut offs)?; false } catch { e => e is .Corrupt }
 }
 
-test "fa_put_int_buf and mu_account_ints guards and fast_append_ints SQL parity" {
+test "fa_put_int_buf and mu_account_ints guards and fast_append_compact SQL parity" {
     // 1. fa_put_int_buf round-trips and rejects out-of-bounds / invalid widths.
     let buf = [0u8; 96]
     let p = 0u64
@@ -4404,7 +4404,7 @@ test "fa_put_int_buf and mu_account_ints guards and fast_append_ints SQL parity"
         _ => assert false,
     }
 
-    // 3. End-to-end fast_append_ints across page splits, wide ints, out-of-order, NULL, TEXT/REAL, STRICT.
+    // 3. End-to-end fast_append_compact across page splits, wide ints, out-of-order, NULL, TEXT/REAL, STRICT.
     provide { std.sys.MemFs } {
         let digs: Vec<(u64, u64)> = []
         for mode in 0..2u64 {
@@ -7060,7 +7060,7 @@ priv fn fd_append_ints_case(mut fast: Database, mut slow: Database) needs { std.
     assert fast.total_changes() == slow.total_changes()
 }
 
-test "fast_append_ints handles out-of-order inserts with root cache, splits, and conflicts" {
+test "fast_append_compact handles out-of-order inserts with root cache, splits, and conflicts" {
     provide { std.sys.MemFs } {
         let fast = Database.open_memory([], .Exclusive)?
         defer Database.close(move fast)
@@ -7082,7 +7082,7 @@ test "fast_append_ints handles out-of-order inserts with root cache, splits, and
     }
 }
 
-test "fast_append_ints and fast_insert_inside INSERT OR IGNORE parity and raw tuple budget" {
+test "fast_append_compact and fast_insert_inside INSERT OR IGNORE parity and raw tuple budget" {
     provide { std.sys.MemFs } {
         let fast = Database.open_writer("/fd_ign_fast", "")?
         defer Database.close(move fast)
@@ -7878,5 +7878,49 @@ test "indexed rowid INSERT rejects an orphan full key before editing either tree
         assert (try fd_try_one(mut db, "INSERT INTO t VALUES(?1,?2)", [.Int(2), .Int(20)])) is .Err(.Corrupt)
         assert db.session.pager.mutation == revision
         let _ = db.exec("ROLLBACK")?
+    }
+}
+
+test "compact records preserve reordered bytes, affinity, size boundaries and rollback" {
+    provide { std.sys.MemFs } {
+        let a = Database.open_memory_rw()?
+        defer Database.close(move a)
+        let b = Database.open_memory_rw()?
+        defer Database.close(move b)
+        b.session.pager.fast_paths = false
+        let ddl = "CREATE TABLE t(id INTEGER PRIMARY KEY, n INT NOT NULL, s TEXT, b BLOB); BEGIN IMMEDIATE"
+        let _ = a.exec(ddl)?
+        let _ = b.exec(ddl)?
+        let sql = "INSERT INTO t(b,id,s,n) VALUES(?1,?2,?3,?4)"
+        let sa = a.prepare(sql)?
+        let sb = match (try b.prepare(sql)) {
+            .Ok(st) => move st,
+            .Err(e) => { checked_finish(move sa, mut a)?; fail e }
+        }
+        let run = try {
+            let id = 0i64
+            for size in [0u64, 1, 57, 58, 56, 57, 57, 0] {
+                id += 2
+                // Five header bytes and an eight-byte integer leave 83 bytes.
+                let pad = if id == 12 { 27u64 } else { 26u64 }
+                fd_pair_step(mut sa, mut a, mut sb, mut b,
+                    [.Blob(fd_word(pad)), .Int(id), .Text(fd_word(size)), .Int(std.i64.MIN)])?
+            }
+            fd_pair_step(mut sa, mut a, mut sb, mut b, [.Blob([0, 255]), .Int(3), .Text([97, 0, 98]), .Int(1)])?
+            fd_pair_step(mut sa, mut a, mut sb, mut b, [.Blob([]), .Int(5), .Text([]), OwnedVal.text("42")])?
+            assert fd_w_classes(a, b, 1)? == CLASS_BUCKETS
+            fd_pair_step(mut sa, mut a, mut sb, mut b, [.Blob([]), .Int(18), .Text([]), .Blob([0, 255])])?
+            assert fd_w_classes(a, b, 1)? == 0
+            fd_pair_step(mut sa, mut a, mut sb, mut b, [.Int(7), .Int(9), .Int(42), .Null])?
+        }
+        let ra = try checked_finish(move sa, mut a)
+        checked_finish(move sb, mut b)?
+        if ra is .Err(e) { fail e }
+        if run is .Err(e) { fail e }
+        let q = "SELECT id,n,s,b FROM t ORDER BY id"
+        assert w10_query_digest(mut a, q, [])? == w10_query_digest(mut b, q, [])?
+        assert fd_ok(mut a)?
+        let _ = a.exec("ROLLBACK")?
+        assert connection_int(mut a, "SELECT count(*) FROM t")? == 0
     }
 }
