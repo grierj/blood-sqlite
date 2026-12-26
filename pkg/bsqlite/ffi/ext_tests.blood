@@ -955,6 +955,7 @@ test "ffi_ext export_db rechecks lease on resident hits and early returns" {
                 // Inside BEGIN (pinned shared rollback read, main_lock is .Shared):
                 // external replacement before export is still caught on resident hits.
                 let _ = rb_db.exec("BEGIN")?
+                let _ = rb_db.query("SELECT count(*) FROM t")?
                 assert rb_db.session.pager.main_lock is .Shared
                 std.sys.Fs.rename("/rexp.db", "/rexp_old.db")?
                 let empty_rb: Vec<u8> = []
