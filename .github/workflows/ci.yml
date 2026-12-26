@@ -24,13 +24,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - name: Cache Blood toolchain
         id: cache-toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
           key: blood-toolchain-linux-x86_64-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_SHA256 }}
@@ -51,7 +51,7 @@ jobs:
           echo "$HOME/.blood/toolchains/v${BLOOD_VERSION}" >> "$GITHUB_PATH"
 
       - name: Cache Blood store
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/blood
           key: blood-store-${{ env.BLOOD_VERSION }}-check-${{ hashFiles('workspace.blood', 'package.lock', '**/package.blood') }}
@@ -89,13 +89,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - name: Cache Blood toolchain
         id: cache-toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
           key: blood-toolchain-linux-x86_64-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_SHA256 }}
@@ -116,7 +116,7 @@ jobs:
           echo "$HOME/.blood/toolchains/v${BLOOD_VERSION}" >> "$GITHUB_PATH"
 
       - name: Cache Blood store
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/blood
           key: blood-store-${{ env.BLOOD_VERSION }}-tests-${{ hashFiles('workspace.blood', 'package.lock', '**/package.blood') }}

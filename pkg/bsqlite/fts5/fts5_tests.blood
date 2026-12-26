@@ -3398,6 +3398,39 @@ test "fts5: ranked limits keep signed rowid ties and materialize the winning con
     }
 }
 
+/// Compare tab-separated rows where column 3 is a bare REAL (SQLite < 3.47
+/// formats bare REALs to 15 significant digits; SQLite 3.47+ and bsqlite use
+/// exact shortest round-trip).
+priv fn fts5_rows_agree_f64_col3(got: str, want: str) -> bool {
+    let gl: Vec<str> = got.split("\n")
+    let wl: Vec<str> = want.split("\n")
+    if gl.len() != wl.len() { return false }
+    let i: u64 = 0
+    while i < gl.len() {
+        let g = gl[i]
+        let w = wl[i]
+        if g != w {
+            let gc: Vec<str> = g.split("\t")
+            let wc: Vec<str> = w.split("\t")
+            if gc.len() != wc.len() || gc.len() != 5 { return false }
+            if gc[0] != wc[0] || gc[1] != wc[1] || gc[2] != wc[2] || gc[4] != wc[4] { return false }
+            match (parse_f64_opt(gc[3]), parse_f64_opt(wc[3])) {
+                (.Some(a), .Some(b)) => {
+                    let aa = if a < 0.0 { -a } else { a }
+                    let bb = if b < 0.0 { -b } else { b }
+                    let scale = if aa > bb { aa } else { bb }
+                    let diff = if a > b { a - b } else { b - a }
+                    let tol = scale * 1e-13 + 1e-30
+                    if !(diff <= tol) { return false }
+                }
+                _ => { return false }
+            }
+        }
+        i = i + 1
+    }
+    true
+}
+
 test "fts5: limited scores, multiple weight sets and NULL ordering agree with stock" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         if !fts_t_has_stock_fts5() { return }
@@ -3411,7 +3444,7 @@ test "fts5: limited scores, multiple weight sets and NULL ordering agree with st
             let sql = "SELECT rowid,title,body,bm25(d,2,1) AS w,printf('%.14g',bm25(d,1,2)) FROM d WHERE d MATCH 'x' ORDER BY $order LIMIT 3 OFFSET 1"
             let want = b8_stock(path, sql)?
             let got = b8_run(dir, path, sql)?
-            std.test.assert_msg(got == want, "ORDER BY $order: $got vs stock $want")
+            std.test.assert_msg(fts5_rows_agree_f64_col3(got, want), "ORDER BY $order: $got vs stock $want")
         }
         for terms in ["x OR a", "title:x OR body:x", "x* OR x*"] {
             let sql = "SELECT rowid,printf('%.14g',bm25(d,2,1)) FROM d WHERE d MATCH '$terms' ORDER BY bm25(d,2,1),rowid LIMIT 4"
