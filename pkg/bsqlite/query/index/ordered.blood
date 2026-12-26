@@ -1,0 +1,85 @@
+namespace bsqlite
+
+/// Compare the equality prefix and ordering terms with the actual table
+/// record before trusting an index position. A stale key is not a failed
+/// residual predicate. No bytes borrowed from the pager survive the seek.
+priv fn ordered_match(q: Query, row: RowView, keys: [IndexKey], payload: [u8], rec: Rec,
+                      mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
+    let buf = Buf { row: payload, lits: b"", agg: b"" }
+    for i in 0..keys.len {
+        let ci = keys[i].column
+        let v = read_col(q, row, ci, mut acc.tmp)?
+        let k = real_affinity(rec_val(payload, rec, i)?, column_affinity(row.table, ci))
+        if class_rank(v) != class_rank(k) { fail Error.Corrupt }
+        if class_rank(v) >= 2 {
+            if !val_bytes(v, row.buf(q, acc.tmp)).eq(val_bytes(k, buf)) { fail Error.Corrupt }
+        } else if !(sort_cmp(v, k, buf) is .Equal) { fail Error.Corrupt }
+    }
+    if passes_filter(q, row, mut acc.tmp)? { emit_local_match(q, row, mut acc, mut out)? }
+}
+
+/// The fixed-size probe cannot truncate at LIMIT when a residual can reject
+/// rows. Walk in key order and count only admitted rows, including OFFSET.
+/// Keep the current index page owned across table seeks and overflow reads.
+priv fn scan_ordered_matches(mut p: Pager, q: Query, t: TableRef, s: Schema, ix: IndexPlan,
+                             mut acc: Acc, mut out: Output) -> bool needs { std.sys.Fs } fails { Error } {
+    if ix.all_stripped || !(ix.tail is .Rowid) || has_second_phase(ix) || q.limit is .None ||
+        q.order.is_empty() || q.has_per_row_sub { return false }
+    let .Some(fe) = q.filter else { return false }
+    if !fast_proj_safe(q, t, fe) { return false }
+    let .Some(keys) = plan_index_keys(s, q, ix) else { return false }
+    let .Some((cap, reverse)) = match_keys_order_limit(q, t, keys, ix.access, MAX_INDEX_IDS) else { return false }
+    let used = std.num.min(keys.len, plan_ord_start(ix.access) + q.order.len())
+    let lits = q.lits.view_of()
+    let seek: Option<IndexPlan> = if reverse { .None } else { .Some(ix) }
+    let cursor = IndexCursor.open(p, ix.root, seek)
+    let seen = std.SecureMap.with_key<i64, bool>(s.hash_key)
+    let b = ScanBuffers.empty()
+    let sql = live_sql(p)
+    let u = usable(p)
+    while acc.seen < cap {
+        let next = if reverse { prev_index_entry(mut cursor, mut p, ix, lits)? } else { cursor.next(mut p, lits)? }
+        let .Some(at) = next else { break }
+        let frame = cursor.frames[cursor.frames.len() - 1]
+        let page = frame.bytes.view_range(0, u)
+        let cell = index_cell(page, frame.layout, at)?
+        let payload = if cell.local == cell.total { page[cell.payload_off..(cell.payload_off + cell.total)] } else {
+            assemble_upto(mut p, page, cell.payload_off, cell.total, cell.local, cell.total, mut cursor.scratch)?
+            cursor.scratch.view_of()
+        }
+        let (ord, id) = index_entry(payload, ix, lits, mut cursor.rec)?
+        let direction = apply_desc(ord, reverse)
+        if direction is .Greater { break }
+        if direction is .Less { fail Error.Corrupt }
+        let .Some(key) = id else { fail Error.Corrupt }
+        let n = seen.len()
+        if n >= MAX_INDEX_IDS {
+            if q.sources[0].hint is .Force { fail Error.ResourceLimit }
+            // ORDER BY buffers all output. A broad unsuccessful probe can
+            // still fall back without publishing a partial result.
+            acc = accumulator_with_key(q, acc.header, s.hash_key)
+            return false
+        }
+        if seen.put(key, true) != n { fail Error.Corrupt }
+        rec_fill(payload, used, mut cursor.rec)?
+        let data = match seek_local_rowid(mut p, t.root, key)? {
+            .Missing => fail Error.Corrupt,
+            .Local(local) => {
+                if q.need > 0 { rec_fill(local, q.need, mut b.rec)? }
+                local
+            }
+            .Overflow(hit) => {
+                b.page.clear()
+                b.page.push_bytes(page_view(p, hit.ticket)?)
+                let table_page = b.page.view_range(0, u)
+                let tail = load_row(mut p, table_page, hit.cell, q, mut b.rec, mut b.bytes)?
+                row_payload(table_page, hit.cell, tail, b.bytes)
+            }
+        }
+        let row = RowView { table: t, payload: data, rowid: key, types: b.rec.types.view_of(),
+            offsets: b.rec.offs.view_of(), aggs: [], values: [], sql }
+        ordered_match(q, row, keys[0..used], payload, cursor.rec, mut acc, mut out)?
+    }
+    acc.plan_index = index_name_for_root(s, ix.root)
+    true
+}

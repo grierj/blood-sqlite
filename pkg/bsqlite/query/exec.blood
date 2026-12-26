@@ -832,15 +832,34 @@ priv fn scan_point(mut p: Pager, q: Query, t: TableRef, target: i64, mut b: Scan
     Plan.RowidSeek(target)
 }
 
-/// Spend about one probe per covered page of the table beyond the
-/// standard floor, at most 131,072 automatic hits (1 MiB of rowids,
-/// one-eighth of `MAX_INDEX_IDS`), before abandoning a range for a
-/// table scan. Forced indexes keep their explicit limit.
-priv fn probe_budget(p: Pager) -> u64 {
-    std.num.max(INDEX_PROBE_CAP, std.num.min(131_072u64, page_count(p)))
+/// Estimate leaf pages by multiplying the fanouts on one root-to-leaf
+/// path. The first child avoids the typically underfilled right edge of
+/// append-heavy tables. Keep the automatic rowid buffer within 1 MiB.
+priv fn probe_budget(mut p: Pager, root: u32) -> u64 needs { std.sys.Fs } fails { Error } {
+    let pg = root
+    let leaves = 1u64
+    let u = usable(p)
+    for _ in 0..MAX_BTREE_DEPTH {
+        let ticket = fetch(mut p, PageId { raw: pg }, .Current, .Seek)?
+        let page = page_view(p, ticket)?[0..u]
+        let hdr = page_header_off(pg)
+        let h = page_layout(page, hdr)?
+        if h.kind == PAGE_LEAF_TABLE {
+            // Dense leaves make a scan expensive even at modest page counts.
+            // Allow one seek per 16 estimated rows, at least one per leaf.
+            let probes = std.num.max(leaves, leaves * h.count / 16)
+            return std.num.clamp(probes, INDEX_PROBE_CAP, 131_072u64)
+        }
+        if h.kind != PAGE_INTERIOR_TABLE { fail Error.Corrupt }
+        leaves = std.num.min(131_072u64, leaves * (h.count + 1))
+        pg = if h.count == 0 { page_right_child(page, hdr)? } else { interior_table_child(page, h.cell(page, 0)?)? }
+        if pg < 2 { fail Error.Corrupt }
+    }
+    fail Error.Corrupt
 }
 
 priv fn index_name_for_root(s: Schema, root: u32) -> Option<str> {
+    if root == 0 { return .None }
     for ix in s.indexes {
         if ix.root == root { return .Some(ix.name.clone()) }
     }
@@ -951,15 +970,25 @@ priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ind
     if range.lo > range.hi { return .Empty(range) }
     let forced = q.sources[0].hint is .Force
     if !forced && range.lo == range.hi { return .Point(range.lo) }
+    if q.filter is .Some(fe) && !q.has_per_row_sub && !t.without_rowid {
+        // A rowid-ordered pull with a secondary plan requires every
+        // buffered locator to exist. Literal rowids can be absent.
+        let allow_points = index is .None || q.row_order is .None
+        let multi = probe_list(mut p, s, q, t, fe, fe, range, allow_points)?
+        match move multi { .Some(found) => return move found, .None => () }
+    }
     let candidate = index
     let tried: Vec<u32> = []
     while candidate is .Some(ix) {
         // An automatic full-index walk was chosen only for a proven ORDER
         // BY bound. It need not speculate about a range's selectivity.
-        let base_cap: u64 = if forced || ix.access is .All { MAX_INDEX_IDS } else { probe_budget(p) }
-        let (trimmed, rev_scan, cap): (bool, bool, u64) = match trim_index_order(s, q, t, ix, base_cap) {
-            .Some(tr) => (true, tr.1, tr.0),
-            .None => (false, false, base_cap),
+        let order = trim_index_order(s, q, t, ix, MAX_INDEX_IDS)
+        let base_cap = if forced || ix.access is .All { MAX_INDEX_IDS }
+            else if order is .Some((need, _)) && need <= INDEX_PROBE_CAP { INDEX_PROBE_CAP }
+            else { probe_budget(mut p, t.root)? }
+        let (trimmed, rev_scan, cap): (bool, bool, u64) = match order {
+            .Some((need, rev)) if need <= base_cap => (true, rev, need),
+            _ => (false, false, base_cap),
         }
         let ids: Vec<i64> = []
         if rev_scan {
@@ -975,14 +1004,13 @@ priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ind
             if trimmed || expanded || q.row_order is .Some {
                 let n = ids.len()
                 if n > 1 {
-                    // An order-only scan must retain index order for ties,
+                    // A trimmed scan must retain index order for ties,
                     // including the reversed rowid suffix on a backward walk.
-                    let ordered = trimmed && ix.access is .All
-                    let check: Vec<i64> = if ordered { ids.clone() } else { std.mem.replace(mut ids, []) }
+                    let check: Vec<i64> = if trimmed { ids.clone() } else { std.mem.replace(mut ids, []) }
                     let sorted = check.slice_mut(0, n)
                     sorted.sort_i64()
                     for i in 1..n { if check[i] == check[i - 1] { fail Error.Corrupt } }
-                    if !ordered { ids = move check }
+                    if !trimmed { ids = move check }
                     if !trimmed && (q.row_order ?? false) { ids.reverse() }
                 }
             }
@@ -1002,6 +1030,9 @@ priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ind
 /// no index applies or an unforced, untrimmed probe reaches `probe_budget` with
 /// `acc` and `out` untouched.
 priv fn scan_physical_probe(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>, mut acc: Acc, mut out: Output) -> PhysicalIndex needs { std.sys.Fs } fails { Error } {
+    if index is .Some(ix) && scan_ordered_matches(mut p, q, t, s, ix, mut acc, mut out)? {
+        return .Done(index_plan(ix))
+    }
     let probed = probe_physical_index(mut p, q, t, s, index)?
     match move probed {
         .Empty(range) => .Done(Plan.RowidRange(range)),
@@ -1012,7 +1043,7 @@ priv fn scan_physical_probe(mut p: Pager, q: Query, t: TableRef, s: Schema, inde
         .Rowids { ids, plan, root, trimmed, cap } => {
             acc.plan_index = index_name_for_root(s, root)
             let b = ScanBuffers.empty()
-            scan_rowids(mut p, ids.view_of(), q, t, true, mut b, mut acc, mut out)?
+            scan_rowids(mut p, ids.view_of(), q, t, root != 0, mut b, mut acc, mut out)?
             if trimmed && ids.len() == cap && acc.seen < ids.len() { fail Error.Corrupt }
             .Done(plan)
         }

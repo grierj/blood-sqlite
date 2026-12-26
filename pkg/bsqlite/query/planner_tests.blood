@@ -1,0 +1,120 @@
+namespace bsqlite
+
+test "literal IN and OR probe distinct rowids and collated secondary keys (#4417)" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT COLLATE NOCASE, a INT, b INT, v BLOB);
+            CREATE INDEX tx ON t(x);
+            CREATE INDEX tab ON t(a,b);
+            CREATE INDEX tv ON t(v);
+            INSERT INTO t VALUES (5,'A',1,2,5),(7,'a',1,3,5.5),(9,'5',2,2,'5'),(77,'5.0',1,3,x'35');
+        """)?
+        for (pred, expected) in [
+            ("id IN (77)", "77\n"),
+            ("id IN (77,5,5,5.0,'5',NULL,x'35',22)", "77\n5\n"),
+            ("id=5 OR id=5 OR 77=id OR id=NULL", "77\n5\n"),
+            ("rowid IN (77,5) AND id < 77", "5\n"),
+            ("id IN ()", ""),
+            ("id IN (NULL,5.1,x'35')", ""),
+        ] {
+            let (got, plan) = isp_query_tsv(mut db, "SELECT id FROM t WHERE $pred ORDER BY id DESC")?
+            assert got == expected
+            assert plan is .RowidSeek | .RowidRange
+        }
+        for (pred, expected, probe) in [
+            ("x IN ('A' COLLATE BINARY)", "5\n7\n", true),
+            ("x = 'A' COLLATE BINARY", "5\n", false),
+            ("x COLLATE BINARY IN ('A')", "5\n", false),
+            ("x IN ('A','a',NULL,'A')", "5\n7\n", true),
+            ("x='a' OR x='A' OR x=NULL", "5\n7\n", true),
+            ("x='A' COLLATE BINARY OR x='a'", "5\n7\n", false),
+            ("x IN (5,5.0,'5')", "9\n77\n", true),
+            ("v IN (5,5.0,5.5,'5',x'35',NULL)", "5\n7\n9\n77\n", true),
+            ("a=1 AND b IN (3,2,3,NULL)", "5\n7\n77\n", true),
+            ("a=1 AND (b=3 OR b=3)", "7\n77\n", true),
+            ("x NOT IN ('A', NULL)", "", false),
+            ("x='A' OR id=77", "5\n7\n77\n", false),
+        ] {
+            let (got, plan) = isp_query_tsv(mut db, "SELECT id FROM t WHERE $pred ORDER BY id")?
+            let (scan, _) = isp_query_tsv(mut db, "SELECT id FROM t NOT INDEXED WHERE $pred ORDER BY id")?
+            assert got == expected && scan == expected
+            if probe { assert plan is .IndexEq }
+        }
+        let (bound, plan) = isp_params_tsv(mut db, "SELECT id FROM t WHERE x IN (?,?) ORDER BY id", [.Text([65]), .Text([97])])?
+        assert bound == "5\n7\n" && plan is .IndexEq
+    }
+}
+
+test "probe budget follows samples across unrelated growth at 255, 256, 257 and 300 matches (#4988)" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/growth", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE samples(owner INTEGER,ts INTEGER); CREATE TABLE unrelated(data BLOB); BEGIN")?
+        for ts in 0..500u64 { let _ = db.exec("INSERT INTO samples VALUES(0,$ts)")? }
+        for owner in 1..20u64 {
+            let _ = db.exec("INSERT INTO samples SELECT $owner,ts FROM samples WHERE owner=0")?
+        }
+        let _ = db.exec("COMMIT; CREATE INDEX by_owner ON samples(owner,ts DESC)")?
+        let plans: Vec<str> = []
+        for pass in 0..2u64 {
+            if pass == 1 { let _ = db.exec("INSERT INTO unrelated SELECT zeroblob(3500) FROM samples LIMIT 320")? }
+            for n in [255i64,256i64,257i64,300i64] {
+                let rows = db.query_params("SELECT count(*) FROM samples WHERE owner=? AND ts>=?", [.Int(1), .Int(500 - n)])?
+                assert rows.cell(0,0) is .Some(.Int(v)) && v == n
+                plans.push(plan_text(rows.outcome.plan))
+            }
+        }
+        for i in 0..4u64 { assert plans[i] == plans[i + 4] }
+    }
+}
+
+test "ordered LIMIT counts verified matches across ties and rejected rows (#6598)" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/ordered", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY,a INT,b INT,d INT,c TEXT); CREATE INDEX ab ON t(a,b); BEGIN")?
+        for i in 1..=800i64 {
+            let _ = db.exec_params("INSERT INTO t VALUES(?,1,?,?,'payload')", [.Int(i),.Int(i / 4),if i % 3 == 0 { .Null } else { .Int(1) }])?
+        }
+        let _ = db.exec("COMMIT")?
+        for (pred, order) in [
+            ("a=1","b DESC,id DESC"), ("a=1","b,rowid"),
+            ("a=1 AND d IS NULL","b DESC,id DESC"), ("a=1 AND d IS NULL","b,rowid"),
+        ] {
+            let tail = "WHERE $pred ORDER BY $order LIMIT 4 OFFSET 2"
+            let start = db.session.pager.requests
+            let (got, plan) = isp_query_tsv(mut db, "SELECT id,c FROM t $tail")?
+            let reads = db.session.pager.requests - start
+            let (scan, _) = isp_query_tsv(mut db, "SELECT id,c FROM t NOT INDEXED $tail")?
+            assert got == scan && plan is .IndexEq
+            assert reads < 100
+        }
+        let (mixed, _) = isp_query_tsv(mut db, "SELECT id FROM t WHERE a=1 ORDER BY b DESC,id ASC LIMIT 3")?
+        assert mixed == "800\n796\n797\n"
+        let (ties, _) = isp_query_tsv(mut db, "SELECT id FROM t WHERE a=1 AND d IS NULL ORDER BY b DESC LIMIT 3 OFFSET 1")?
+        assert ties == "795\n792\n789\n"
+    }
+}
+
+test "driving filters skip wide overflow values while preserving outer join semantics (#4440)" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/outer", "")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            PRAGMA page_size=512;
+            CREATE TABLE h(id INTEGER PRIMARY KEY,n REAL,k INT,p BLOB);
+            CREATE TABLE e(id INTEGER PRIMARY KEY,v TEXT);
+            INSERT INTO e VALUES (1,'one'),(2,'two');
+            INSERT INTO h VALUES (1,12,1,x'41'),(2,12,3,x'42'),(3,1,2,zeroblob(64000));
+        """)?
+        let start = db.session.pager.requests
+        let (got, _) = isp_query_tsv(mut db, "SELECT h.p,e.v FROM h LEFT JOIN e ON e.id=h.k WHERE h.n=12 ORDER BY h.id")?
+        assert got == "A\tone\nB\t\n" && db.session.pager.requests - start < 50
+        assert isp_query_tsv(mut db, "SELECT h.p FROM h LEFT JOIN e ON e.id=h.k WHERE h.n=12 AND e.v IS NULL")?.0 == "B\n"
+        assert isp_query_tsv(mut db, "SELECT h.p FROM h CROSS JOIN e WHERE h.n=12 AND e.id=h.k")?.0 == "A\n"
+        assert isp_query_tsv(mut db, "SELECT h.id FROM h LEFT JOIN e ON e.id=h.k AND h.n=12 ORDER BY h.id")?.0 == "1\n2\n3\n"
+        assert (try db.query("SELECT h.id FROM h LEFT JOIN e ON e.id=h.k WHERE abs(-9223372036854775808)>0 AND h.n=0")) is .Err(.IntegerOverflow)
+    }
+}

@@ -271,7 +271,9 @@ test "index trimmed order: collation mismatch, NULL placement, ties, virtual col
 
         let ro1 = Database.open("/isp_edge.db")?
         defer Database.close(move ro1)
-        assert probe_budget(ro1.session.pager) == INDEX_PROBE_CAP
+        let schema = load_schema(mut ro1.session.pager)?
+        let .Some(big) = schema.table_index("big") else { fail Error.NotFound }
+        assert probe_budget(mut ro1.session.pager, schema.tables[big].root)? == INDEX_PROBE_CAP
         let r_start = ro1.session.pager.requests
         let (top3_d, p_d) = isp_query_tsv(mut ro1, "SELECT id, b FROM big WHERE a = 1 ORDER BY b DESC LIMIT 3")?
         let trim_reqs = ro1.session.pager.requests - r_start
@@ -377,7 +379,7 @@ test "index_rowids_rev and probe_budget: cap 0, overflow keys, tiny pool, cycles
         {
             let p = test_pager("/isp_cyc.db", 4)?
             defer Pager.close(move p)
-            assert probe_budget(p) == INDEX_PROBE_CAP
+            assert probe_budget(mut p, 5)? == INDEX_PROBE_CAP
             for bad_root in [0u32, 1u32, 2u32, 3u32, 5u32] {
                 let bp = IndexPlan { root: bad_root, arity: 1, access: .All }
                 let out: Vec<i64> = []
@@ -404,11 +406,15 @@ test "index_rowids_rev and probe_budget: cap 0, overflow keys, tiny pool, cycles
         }
 
         let img_mid = numbered_pages(400)?
+        // Unrelated pages do not expand a one-leaf table's budget.
+        for i in 512u64..520u64 { img_mid[i] = 0u8 }
+        img_mid[512] = PAGE_LEAF_TABLE
+        h_put_be16(mut img_mid, 517, 512u16)
         std.sys.Fs.write("/isp_mid.db", img_mid)?
         {
             let p = test_pager("/isp_mid.db", 4)?
             defer Pager.close(move p)
-            assert probe_budget(p) == 400
+            assert probe_budget(mut p, 2)? == INDEX_PROBE_CAP
         }
 
         // Corrupt duplicate rowid in a trimmed scan fails Corrupt.
@@ -430,6 +436,7 @@ test "index_rowids_rev and probe_budget: cap 0, overflow keys, tiny pool, cycles
             defer Database.close(move ro)
             assert isp_is_corrupt(mut ro, "SELECT id FROM td INDEXED BY ixd WHERE a = 1 ORDER BY b DESC LIMIT 2")
             assert isp_is_corrupt(mut ro, "SELECT id FROM td INDEXED BY ixd WHERE a = 1 ORDER BY b ASC LIMIT 2")
+            assert isp_is_corrupt(mut ro, "SELECT id FROM td INDEXED BY ixd WHERE a = 1 AND id > 0 ORDER BY b DESC LIMIT 2")
             assert isp_step_is_corrupt(mut ro, "SELECT id FROM td INDEXED BY ixd WHERE a = 1 ORDER BY b DESC LIMIT 2")
             assert isp_step_is_corrupt(mut ro, "SELECT id FROM td INDEXED BY ixd WHERE a = 1 ORDER BY b ASC LIMIT 2")
         }
@@ -450,6 +457,8 @@ test "index_rowids_rev and probe_budget: cap 0, overflow keys, tiny pool, cycles
             let ro = Database.open("/isp_stale_trim.db")?
             defer Database.close(move ro)
             assert isp_is_corrupt(mut ro, "SELECT id FROM ts WHERE a = 'k001' ORDER BY b DESC LIMIT 2")
+            // The residual rejects row 1, but its stale search key is still corrupt.
+            assert isp_is_corrupt(mut ro, "SELECT id FROM ts WHERE a = 'k001' AND id > 1 ORDER BY b DESC LIMIT 2")
             assert isp_step_is_corrupt(mut ro, "SELECT id FROM ts WHERE a = 'k001' ORDER BY b DESC LIMIT 2")
         }
     }
@@ -1221,7 +1230,7 @@ test "WITHOUT ROWID ORDER BY LIMIT: prefix equality, unfiltered, OFFSET, multi-c
             defer Database.close(move ro)
             assert isp_query_tsv(mut ro, "SELECT id FROM td NOT INDEXED WHERE a = 1 ORDER BY b DESC LIMIT 2")?.0 == "2\n1\n"
             assert isp_query_tsv(mut ro, "SELECT id FROM td WHERE a = 1 ORDER BY b DESC LIMIT 1")?.0 == "1\n"
-            assert probe_budget(ro.session.pager) == INDEX_PROBE_CAP && INDEX_PROBE_CAP == 256
+            assert INDEX_PROBE_CAP == 256
             assert isp_is_corrupt(mut ro, "SELECT id FROM td INDEXED BY ixd WHERE a = 1 ORDER BY b DESC LIMIT 2")
             assert isp_is_corrupt(mut ro, "SELECT id FROM td INDEXED BY ixd WHERE a = 1 ORDER BY b ASC LIMIT 2")
             assert isp_is_corrupt(mut ro, "SELECT id FROM td WHERE a = 1 ORDER BY b DESC LIMIT 2")
@@ -1295,7 +1304,6 @@ test "WITHOUT ROWID ORDER BY LIMIT: prefix equality, unfiltered, OFFSET, multi-c
         {
             let ro_desc = Database.open("/isp_wr_over_budget.db")?
             defer Database.close(move ro_desc)
-            assert probe_budget(ro_desc.session.pager) == INDEX_PROBE_CAP
             let rd0 = ro_desc.session.pager.requests
             let (got_desc, plan_desc) = isp_query_tsv(mut ro_desc, "SELECT id, pad FROM tw WHERE a = 1 ORDER BY b DESC LIMIT 300")?
             let req_desc = ro_desc.session.pager.requests - rd0

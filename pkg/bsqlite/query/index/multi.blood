@@ -1,0 +1,129 @@
+namespace bsqlite
+
+/// An IN list takes its comparison collation solely from its left operand.
+/// Each OR arm instead has its own comparison, including explicit RHS COLLATE.
+priv fn equality_list(q: Query, t: TableRef, e: ExprId, mut values: Vec<Val>) -> Option<(u32, Collation)> {
+    match q.exprs[e.raw].kind {
+        .Or(a, b) => {
+            let .Some(left) = equality_list(q, t, a, mut values) else { return .None }
+            let .Some(right) = equality_list(q, t, b, mut values) else { return .None }
+            if left.0 != right.0 || left.1 != right.1 { return .None }
+            .Some(left)
+        }
+        .InList(x) if !x.negated => {
+            let ci = match q.exprs[x.operand.raw].kind {
+                .Rowid => ROWID_COL,
+                .Col(c) => c,
+                _ => return .None,
+            }
+            if q.facts[x.operand.raw].aff != column_affinity(t, ci) { return .None }
+            for i in 0..x.count.to_u64() {
+                let arg = q.args[x.first.to_u64() + i]
+                let .Lit(v) = q.exprs[arg.raw].kind else { return .None }
+                if !(v is .Null) { values.push(v) }
+            }
+            .Some((ci, expr_coll(q, x.operand)))
+        }
+        _ => {
+            let .Some(x) = as_col_lit_cmp(q, t, e) else { return .None }
+            if x.op != CMP_EQ || x.aff != column_affinity(t, x.col) { return .None }
+            if !(x.lit is .Null) { values.push(x.lit) }
+            .Some((x.col, x.coll))
+        }
+    }
+}
+
+/// Build the fixed equality prefix immediately before the list column.
+priv fn list_prefix(q: Query, t: TableRef, keys: [IndexKey], fe: ExprId, ci: u32, coll: Collation) -> Option<CompositeSpec> {
+    let spec = CompositeSpec {}
+    for i in 0..std.num.min(keys.len, MAX_INDEX_EQ) {
+        let key = keys[i]
+        if key.coll is .Unknown { return .None }
+        let aff = column_affinity(t, key.column)
+        spec.eq_keys[i] = key
+        spec.eq_affs[i] = aff
+        spec.eq_count += 1
+        if key.column == ci && key.coll == coll { return .Some(spec) }
+        let n = ColNarrow {}
+        narrow_col(q, t, key, aff, false, fe, mut n)
+        if !n.equal { return .None }
+        let .Some(edge) = n.lo else { return .None }
+        spec.eq_vals[i] = edge.value
+    }
+    .None
+}
+
+priv fn list_rowids(values: [Val], lits: [u8], range: RowRange, reverse: bool) -> Option<IndexProbeResult> {
+    let ids: Vec<i64> = []
+    for v in values {
+        let .Some(bound) = lit_bound(v, lits) else { return .None }
+        if bound_seek(bound) is .Some(id) && id >= range.lo && id <= range.hi { ids.push(id) }
+    }
+    if ids.is_empty() { return .Some(.Empty(RowRange { lo: 1, hi: 0 })) }
+    let n = ids.len()
+    let sorted = ids.slice_mut(0, n)
+    sorted.sort_i64()
+    let used = 1u64
+    for i in 1..ids.len() {
+        if ids[i] != ids[used - 1] { ids[used] = ids[i]; used += 1 }
+    }
+    if used == 1 { return .Some(.Point(ids[0])) }
+    ids.truncate(used)
+    let span = RowRange { lo: ids[0], hi: ids[used - 1] }
+    if reverse { ids.reverse() }
+    .Some(.Rowids { ids, plan: .RowidRange(span), root: 0, trimmed: false, cap: used })
+}
+
+/// Probe each distinct key once under the index's actual comparison rules.
+/// Distinct equality ranges are disjoint, so repeated rowids indicate damage.
+priv fn probe_list(mut p: Pager, s: Schema, q: Query, t: TableRef, fe: ExprId, e: ExprId,
+                   range: RowRange, allow_points: bool) -> Option<IndexProbeResult> needs { std.sys.Fs } fails { Error } {
+    match q.exprs[e.raw].kind {
+        .And(a, b) => {
+            let left = probe_list(mut p, s, q, t, fe, a, range, allow_points)?
+            if left is .Some { return move left }
+            return probe_list(mut p, s, q, t, fe, b, range, allow_points)?
+        }
+        .Or(_, _) | .InList(_) => (),
+        _ => return .None,
+    }
+    let values: Vec<Val> = []
+    let .Some((ci, coll)) = equality_list(q, t, e, mut values) else { return .None }
+    let src = q.sources[0]
+    let forced = src.hint is .Force
+    let lits = q.lits.view_of()
+    if !forced && is_rowid_col(t, ci) {
+        if !allow_points { return .None }
+        return list_rowids(values.view_of(), lits, range, q.row_order ?? false)
+    }
+    if src.hint is .Table || !fast_col_safe(t, ci) { return .None }
+    for ix in s.indexes {
+        if ix.root < 2 || ix.predicate.len != 0 || !name_eq(ix.table, src.name) { continue }
+        if src.hint is .Force(name) && !name_eq(name, ix.name) { continue }
+        let .Some(spec) = list_prefix(q, t, ix.layout.keys.view_of(), fe, ci, coll) else { continue }
+        let slot = spec.eq_count.to_u64() - 1
+        let aff = spec.eq_affs[slot]
+        let cap = if forced { MAX_INDEX_IDS } else { probe_budget(mut p, t.root)? }
+        values.sort_by(|a: Val, b: Val| -> Ordering { cmp_src_bound(a, b, aff, coll, lits) ?? .Equal })
+        let ids: Vec<i64> = []
+        for i in 0..values.len() {
+            if i > 0 && cmp_src_bound(values[i - 1], values[i], aff, coll, lits) is .Some(.Equal) { continue }
+            spec.eq_vals[slot] = .Lit(values[i])
+            let plan = IndexPlan { root: ix.root, arity: ix.layout.arity, access: pack_access(spec) }
+            index_rowids(mut p, plan, lits, cap, mut ids)?
+            if ids.len() >= cap {
+                if forced { fail Error.ResourceLimit }
+                return .None
+            }
+        }
+        let n = ids.len()
+        if n > 1 {
+            let sorted = ids.slice_mut(0, n)
+            sorted.sort_i64()
+            for i in 1..n { if ids[i] == ids[i - 1] { fail Error.Corrupt } }
+            if (q.row_order ?? false) { ids.reverse() }
+        }
+        return .Some(.Rowids { ids, plan: .IndexEq, root: ix.root, trimmed: false, cap })
+    }
+    .None
+}

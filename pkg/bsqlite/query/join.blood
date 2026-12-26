@@ -269,7 +269,6 @@ priv fn table_ref_of(table: Table) -> TableRef from { table } {
 
 priv fn build_source_scan(q: Query, table: Table, start: u64, width: u64) -> SourceScan fails { Error } {
     let has_rowid: bool = !table.without_rowid
-    let rowid_off: u64 = if has_rowid { 1 } else { 0 }
     let ncols: u64 = table.cols.len()
     let demand: Vec<bool> = Vec.filled(ncols, false)
     let need_rowid: bool = false
@@ -291,6 +290,13 @@ priv fn build_source_scan(q: Query, table: Table, start: u64, width: u64) -> Sou
             }
         }
     }
+    source_projection(q, table, width, demand.view_of(), need_rowid)?
+}
+
+priv fn source_projection(q: Query, table: Table, width: u64, demand: [bool], need_rowid: bool) -> SourceScan fails { Error } {
+    let has_rowid = !table.without_rowid
+    let rowid_off = if has_rowid { 1u64 } else { 0u64 }
+    let ncols = table.cols.len()
     let src: TableRef = table_ref_of(table)
     let scan: Query = empty_query()
     scan.sql = q.sql
@@ -760,15 +766,13 @@ priv fn flatten_and(q: Query, e: ExprId, mut out: Vec<ExprId>) {
     out.push(e)
 }
 
-priv fn add_col_source(t: TableRef, n: u64, ci: u32, mut srcs: Vec<u64>) -> bool {
+priv fn add_join_ref(t: TableRef, n: u64, ci: u32, columns: bool, mut srcs: Vec<u64>) -> bool {
     if ci == ROWID_COL || ci.to_u64() >= t.cols.len { return false }
     if t.cols[ci].generated_virtual { return false }
     let s: u64 = t.cols[ci].source.to_u64()
     if s >= n { return false }
-    for x in srcs {
-        if x == s { return true }
-    }
-    srcs.push(s)
+    let id = if columns { ci.to_u64() } else { s }
+    if !srcs.contains(id) { srcs.push(id) }
     true
 }
 
@@ -777,32 +781,36 @@ priv fn add_col_source(t: TableRef, n: u64, ci: u32, mut srcs: Vec<u64>) -> bool
 /// explicit tuple slots. Preserves generic 3VL error semantics (`Unknown AND err`)
 /// and avoids spurious errors when pre-filtering materialized relations.
 priv fn collect_sources(q: Query, t: TableRef, n: u64, e: ExprId, mut srcs: Vec<u64>) -> bool {
+    collect_join_refs(q, t, n, false, e, mut srcs)
+}
+
+priv fn collect_join_refs(q: Query, t: TableRef, n: u64, columns: bool, e: ExprId, mut srcs: Vec<u64>) -> bool {
     match q.exprs[e.raw].kind {
         .Lit(_) | .Truth(_) => true,
-        .Col(ci) => add_col_source(t, n, ci, mut srcs),
-        .CmpCol(x) => add_col_source(t, n, x.col, mut srcs),
-        .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) => collect_sources(q, t, n, x, mut srcs),
-        .IsNull(x) => collect_sources(q, t, n, x.operand, mut srcs),
-        .And(a, b) | .Or(a, b) => collect_sources(q, t, n, a, mut srcs) && collect_sources(q, t, n, b, mut srcs),
+        .Col(ci) => add_join_ref(t, n, ci, columns, mut srcs),
+        .CmpCol(x) => add_join_ref(t, n, x.col, columns, mut srcs),
+        .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) => collect_join_refs(q, t, n, columns, x, mut srcs),
+        .IsNull(x) => collect_join_refs(q, t, n, columns, x.operand, mut srcs),
+        .And(a, b) | .Or(a, b) => collect_join_refs(q, t, n, columns, a, mut srcs) && collect_join_refs(q, t, n, columns, b, mut srcs),
         .Bin(x) => {
             if x.op == OP_ARROW || x.op == OP_ARROW2 || x.op == OP_CONCAT { return false }
-            collect_sources(q, t, n, x.lhs, mut srcs) && collect_sources(q, t, n, x.rhs, mut srcs)
+            collect_join_refs(q, t, n, columns, x.lhs, mut srcs) && collect_join_refs(q, t, n, columns, x.rhs, mut srcs)
         }
         .Between(x) => {
-            collect_sources(q, t, n, x.operand, mut srcs) &&
-                collect_sources(q, t, n, x.lo, mut srcs) &&
-                collect_sources(q, t, n, x.hi, mut srcs)
+            collect_join_refs(q, t, n, columns, x.operand, mut srcs) &&
+                collect_join_refs(q, t, n, columns, x.lo, mut srcs) &&
+                collect_join_refs(q, t, n, columns, x.hi, mut srcs)
         }
         .InList(x) => {
-            if !collect_sources(q, t, n, x.operand, mut srcs) { return false }
+            if !collect_join_refs(q, t, n, columns, x.operand, mut srcs) { return false }
             for i in 0..x.count.to_u64() {
-                if !collect_sources(q, t, n, q.args[x.first.to_u64() + i], mut srcs) { return false }
+                if !collect_join_refs(q, t, n, columns, q.args[x.first.to_u64() + i], mut srcs) { return false }
             }
             true
         }
         .SetTest(x) => {
             if row_test_is_pair(x.kind) { return false }
-            if !collect_sources(q, t, n, x.probe, mut srcs) { return false }
+            if !collect_join_refs(q, t, n, columns, x.probe, mut srcs) { return false }
             if x.id.to_u64() < q.sets.len() {
                 if row_test_args(q.sets[x.id], x.kind) > 0 || q.sets[x.id].errs.len() > 0 { return false }
             }

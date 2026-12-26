@@ -633,6 +633,41 @@ priv fn join_group_hit(q: Query, tuple: Tuple, args: JoinGroupArgs, gi: u64, mut
     }
 }
 
+/// Use only filters already assigned to the driving step. In particular a
+/// LEFT JOIN's ON clause and conditions on its null-extended side stay put.
+priv fn outer_projection(q: Query, t: TableRef, table: Table, scan: SourceScan, step: StepPlan) -> Option<SourceScan> fails { Error } {
+    if step.on_filters.is_empty() && step.post_filters.is_empty() { return .None }
+    for col in scan.demanded {
+        if !fast_col_safe(table_ref_of(table), col) { return .None }
+    }
+    let columns: Vec<u64> = []
+    for e in step.on_filters {
+        if !collect_join_refs(q, t, q.sources.len(), true, e, mut columns) { return .None }
+    }
+    for e in step.post_filters {
+        if !collect_join_refs(q, t, q.sources.len(), true, e, mut columns) { return .None }
+    }
+    let demand = Vec.filled(table.cols.len(), false)
+    let rowid = false
+    for ci in columns {
+        if ci < step.start || ci >= step.start + step.width { return .None }
+        let local = ci - step.start
+        if local == 0 { rowid = true } else { demand[local - 1] = true }
+    }
+    if columns.len() >= scan.packed_locals.len() { return .None }
+    .Some(source_projection(q, table, step.width, demand.view_of(), rowid)?)
+}
+
+priv fn load_outer_cell(mut p: Pager, table: Table, scan: SourceScan, cell: TableCell, start: u64,
+                        mut b: ScanBuffers, mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    tuple.bytes.clear()
+    if cell.local == cell.total && p.fast_paths && scan.fast_load {
+        let payload = b.page.view_range(cell.payload_off, cell.payload_off + cell.local)
+        if load_local_fast(payload, cell.rowid, scan, start, mut tuple)? { return }
+    }
+    load_cell_into_tuple(mut p, table, scan, cell, start, mut b, mut tuple, mut cell_tmp)?
+}
+
 priv fn scan_rowid_outer(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, table: Table, sscan: SourceScan, range: RowRange, emit_lo: i64, init_last: Option<i64>, start: u64, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], mut walk: TableCursor, mut b: ScanBuffers, mut cell_tmp: std.bytes.Bytes, mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
     walk.pending.clear()
     walk.pending.push(PgNode { pgno: table.root, depth: 0 })
@@ -642,11 +677,11 @@ priv fn scan_rowid_outer(mut p: Pager, mut q: Query, t: TableRef, schema: Schema
     walk.last = init_last
     b.page.clear()
     b.page.reserve(page_size(p))
-    let src: TableRef = table_ref_of(table)
     let u: u64 = usable(p)
     let bounded: bool = range.lo != std.i64.MIN || range.hi != std.i64.MAX || emit_lo != std.i64.MIN
     let sp0: StepPlan = steps[0]
-    let direct_next: bool = steps.len > 1 && sp0.on_filters.len() == 0 && sp0.post_filters.len() == 0
+    let early: Option<SourceScan> = if p.fast_paths && steps.len > 1 { outer_projection(q, t, table, sscan, sp0)? } else { .None }
+    let direct_next = steps.len > 1 && (early is .Some || (sp0.on_filters.is_empty() && sp0.post_filters.is_empty()))
     let grouped = if direct_next { join_group_args(q, t, steps, tuple) } else { JoinGroupArgs {} }
     let groups = [0u64; 256]
     while !acc.stopped {
@@ -664,16 +699,12 @@ priv fn scan_rowid_outer(mut p: Pager, mut q: Query, t: TableRef, schema: Schema
                 if cell.rowid < range.lo || cell.rowid < emit_lo { continue }
                 if cell.rowid > range.hi { return }
             }
-            tuple.bytes.clear()
-            if cell.local == cell.total {
-                let payload: [u8] = page[cell.payload_off..(cell.payload_off + cell.local)]
-                if !(p.fast_paths && sscan.fast_load && load_local_fast(payload, cell.rowid, sscan, start, mut tuple)?) {
-                    if sscan.scan.need > 0 { rec_fill(payload, sscan.scan.need, mut b.rec)? }
-                    load_fields_into_tuple(src, sscan, payload, cell.rowid, b.rec, start, mut tuple, mut cell_tmp)?
-                }
-            } else {
-                load_cell_into_tuple(mut p, table, sscan, cell, start, mut b, mut tuple, mut cell_tmp)?
+            if early is .Some(filter) {
+                load_outer_cell(mut p, table, filter, cell, start, mut b, mut tuple, mut cell_tmp)?
+                if !eval_filters(q, t, sp0.on_filters.view_of(), tuple, mut acc.tmp)? ||
+                    !eval_filters(q, t, sp0.post_filters.view_of(), tuple, mut acc.tmp)? { continue }
             }
+            load_outer_cell(mut p, table, sscan, cell, start, mut b, mut tuple, mut cell_tmp)?
             // Empty outer byte storage makes the inner lending budget
             // identical on every visit. Other rows take the general path.
             if grouped.count != 0 && tuple.bytes.len() == 0 && steps[1].step is .ProbeInt(lookup, .None) {
@@ -725,7 +756,8 @@ priv fn scan_rowid_outer_fast(mut p: Pager, mut q: Query, t: TableRef, schema: S
     let max_pg: u64 = tuple.max_pg
     let reachable: u64 = tuple.reachable
     let sp0: StepPlan = steps[0]
-    let direct_next: bool = steps.len > 1 && sp0.on_filters.len() == 0 && sp0.post_filters.len() == 0
+    let early: Option<SourceScan> = if steps.len > 1 { outer_projection(q, t, table, sscan, sp0)? } else { .None }
+    let direct_next = steps.len > 1 && (early is .Some || (sp0.on_filters.is_empty() && sp0.post_filters.is_empty()))
     let cur_lo: i64 = range.lo
     let seek_lo: i64 = range.lo
     let has_prev: bool = false
@@ -792,6 +824,7 @@ priv fn scan_rowid_outer_fast(mut p: Pager, mut q: Query, t: TableRef, schema: S
         while idx < h.count && !acc.stopped {
             let status: u8 = 0u8 // 0=ok, 1=done, 2=fallback(seek), 3=fallback(full)
             let got_rowid: i64 = 0
+            let rejected = false
             {
                 if idx > floor && p.memo.gen != gen {
                     status = 3u8
@@ -809,9 +842,17 @@ priv fn scan_rowid_outer_fast(mut p: Pager, mut q: Query, t: TableRef, schema: S
                             } else {
                                 tuple.bytes.clear()
                                 let payload: [u8] = page[cell.payload_off..(cell.payload_off + cell.local)]
-                                if load_local_fast(payload, cell.rowid, sscan, start, mut tuple)? {
-                                    got_rowid = cell.rowid
-                                } else {
+                                got_rowid = cell.rowid
+                                if early is .Some(filter) {
+                                    if !filter.fast_load || !load_local_fast(payload, cell.rowid, filter, start, mut tuple)? {
+                                        status = 2u8
+                                    } else {
+                                        rejected = !eval_filters(q, t, sp0.on_filters.view_of(), tuple, mut acc.tmp)? ||
+                                            !eval_filters(q, t, sp0.post_filters.view_of(), tuple, mut acc.tmp)?
+                                        tuple.bytes.clear()
+                                    }
+                                }
+                                if !rejected && status == 0 && !load_local_fast(payload, cell.rowid, sscan, start, mut tuple)? {
                                     status = 2u8
                                 }
                             }
@@ -828,10 +869,12 @@ priv fn scan_rowid_outer_fast(mut p: Pager, mut q: Query, t: TableRef, schema: S
                 return .At(range.lo, cur_lo, .None)
             }
             if status == 3u8 { return .At(range.lo, cur_lo, .None) }
-            if direct_next {
-                join_next(mut p, mut q, t, schema, env, ids, scans, steps, 1, mut tuple, mut probes, mut acc, mut out)?
-            } else {
-                emit_outer_loaded(mut p, mut q, t, schema, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)?
+            if !rejected {
+                if direct_next {
+                    join_next(mut p, mut q, t, schema, env, ids, scans, steps, 1, mut tuple, mut probes, mut acc, mut out)?
+                } else {
+                    emit_outer_loaded(mut p, mut q, t, schema, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)?
+                }
             }
             if got_rowid == range.hi || got_rowid == std.i64.MAX { return .Done }
             cur_lo = got_rowid + 1
