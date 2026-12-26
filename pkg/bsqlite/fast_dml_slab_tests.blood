@@ -719,7 +719,7 @@ test "slab_check_swap_known defensive bounds, tr_append_now top>usable, reserved
         let db = w8_open("/w8ta", true)?
         defer Database.close(move db)
         let _ = db.exec("PRAGMA page_size = 512; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")?
-        let _ = db.exec("BEGIN")?
+        let _ = db.exec("BEGIN IMMEDIATE")?
         let .Some(cat) = db.session.catalog else { assert false; return }
         let root = cat.trees[cat.tables[0].primary.raw].root
         let img = std.bytes.Bytes.zeroed(512)
