@@ -845,10 +845,9 @@ priv fn probe_budget(mut p: Pager, root: u32) -> u64 needs { std.sys.Fs } fails 
         let hdr = page_header_off(pg)
         let h = page_layout(page, hdr)?
         if h.kind == PAGE_LEAF_TABLE {
-            // Dense leaves make a scan expensive even at modest page counts.
-            // Allow one seek per 16 estimated rows, at least one per leaf.
-            let probes = std.num.max(leaves, leaves * h.count / 16)
-            return std.num.clamp(probes, INDEX_PROBE_CAP, 131_072u64)
+            // Allow ~1 random table seek per estimated leaf page; beyond that,
+            // a sequential leaf scan beats random index-to-table lookups.
+            return std.num.clamp(leaves, INDEX_PROBE_CAP, 131_072u64)
         }
         if h.kind != PAGE_INTERIOR_TABLE { fail Error.Corrupt }
         leaves = std.num.min(131_072u64, leaves * (h.count + 1))
@@ -1006,12 +1005,19 @@ priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ind
                 if n > 1 {
                     // A trimmed scan must retain index order for ties,
                     // including the reversed rowid suffix on a backward walk.
-                    let check: Vec<i64> = if trimmed { ids.clone() } else { std.mem.replace(mut ids, []) }
-                    let sorted = check.slice_mut(0, n)
-                    sorted.sort_i64()
-                    for i in 1..n { if check[i] == check[i - 1] { fail Error.Corrupt } }
-                    if !trimmed { ids = move check }
-                    if !trimmed && (q.row_order ?? false) { ids.reverse() }
+                    if trimmed && n <= 32 {
+                        for i in 0..n {
+                            let x = ids[i]
+                            for j in (i + 1)..n { if ids[j] == x { fail Error.Corrupt } }
+                        }
+                    } else {
+                        let check: Vec<i64> = if trimmed { ids.clone() } else { std.mem.replace(mut ids, []) }
+                        let sorted = check.slice_mut(0, n)
+                        sorted.sort_i64()
+                        for i in 1..n { if check[i] == check[i - 1] { fail Error.Corrupt } }
+                        if !trimmed { ids = move check }
+                        if !trimmed && (q.row_order ?? false) { ids.reverse() }
+                    }
                 }
             }
             return .Rowids { ids, plan: index_plan(ix), root: ix.root, trimmed, cap }

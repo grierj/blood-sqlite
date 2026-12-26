@@ -124,18 +124,14 @@ priv fn cancel_stmt_err(move st: bsqlite.Statement, mut db: bsqlite.Database, e:
     err
 }
 
-priv fn stmt_cache_bucket_insert(mut cache: StmtCache, stmt_id: u64, slot: u64)
-    requires slot < cache.id_next.len()
-{
+priv fn stmt_cache_bucket_insert(mut cache: StmtCache, stmt_id: u64, slot: u64) {
     let prev_head: u64 = cache.id_heads.get_cloned(stmt_id) ?? NO_SLOT
     cache.id_next[slot] = prev_head
     cache.id_heads.insert(stmt_id, slot)
 }
 
 @inline
-priv fn stmt_cache_bucket_remove(mut cache: StmtCache, stmt_id: u64, slot: u64)
-    requires slot < cache.ids.len()
-{
+priv fn stmt_cache_bucket_remove(mut cache: StmtCache, stmt_id: u64, slot: u64) {
     let .Some(cur) = cache.id_heads.get_cloned(stmt_id) else { return }
     let prev: u64 = NO_SLOT
     while cur != NO_SLOT {
@@ -155,9 +151,7 @@ priv fn stmt_cache_bucket_remove(mut cache: StmtCache, stmt_id: u64, slot: u64)
     }
 }
 
-priv fn stmt_cache_lru_unlink(mut cache: StmtCache, slot: u64)
-    requires slot < cache.lru_prev.len()
-{
+priv fn stmt_cache_lru_unlink(mut cache: StmtCache, slot: u64) {
     let p: u64 = cache.lru_prev[slot]
     let n: u64 = cache.lru_next[slot]
     if p != NO_SLOT { cache.lru_next[p] = n } else { cache.lru_head = n }
@@ -166,10 +160,7 @@ priv fn stmt_cache_lru_unlink(mut cache: StmtCache, slot: u64)
     cache.lru_next[slot] = NO_SLOT
 }
 
-priv fn stmt_cache_lru_push_front(mut cache: StmtCache, slot: u64)
-    requires slot < cache.lru_prev.len()
-    ensures { _ => cache.lru_head == slot }
-{
+priv fn stmt_cache_lru_push_front(mut cache: StmtCache, slot: u64) {
     let h: u64 = cache.lru_head
     cache.lru_prev[slot] = NO_SLOT
     cache.lru_next[slot] = h

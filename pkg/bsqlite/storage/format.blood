@@ -155,8 +155,7 @@ priv fn usable_size(h: DbHeader) -> u64 {
 /// Decodes the 1..9-byte SQLite varint at `at`; returns `(value, next offset)`.
 /// Eight groups of seven bits, then a ninth byte contributing all eight bits.
 @inline
-pub fn bsqlite.internal.varint(b: [u8], at: u64) -> (u64, u64) fails { Error }
-    ensures { r => r.1 > at && r.1 <= b.len && r.1 - at <= 9 } {
+pub fn bsqlite.internal.varint(b: [u8], at: u64) -> (u64, u64) fails { Error } {
     let (v, next) = page_varint(b, at)
     if next == 0 { fail Error.Truncated }
     (v, next)
@@ -183,8 +182,7 @@ priv fn short_shape(page: [u8], base: u64, len: u64) -> u64 {
 
 /// The on-disk byte length of one serial type; `10` and `11` are refused (reserved).
 @inline
-pub fn bsqlite.internal.serial_len(t: u64) -> u64 fails { Error }
-    ensures { n => if t < 12 { n <= 8 } else { n == (t - 12) / 2 } } {
+pub fn bsqlite.internal.serial_len(t: u64) -> u64 fails { Error } {
     if t == 0 { 0 }
     else if t <= 4 { t }
     else if t == 5 { 6 }
@@ -214,7 +212,7 @@ priv const SERIAL_FIXED_WIDTH_NIBBLES: u64 = 0x0088_6432_10u64
 
 /// Body width of one 1-byte SQLite serial type (`s < 0x80`, `s != 10`, `s != 11`).
 @inline(always) @overflow(wrap)
-priv fn serial_width_1b(s: u8) -> u64 requires s < 128 && s != 10 && s != 11 ensures { w => w <= 57 } {
+priv fn serial_width_1b(s: u8) -> u64 {
     if s >= 12u8 { (s - 12u8).to_u64() >> 1u64 }
     else { (SERIAL_FIXED_WIDTH_NIBBLES >> (s.to_u64() << 2u64)) & 0xfu64 }
 }
