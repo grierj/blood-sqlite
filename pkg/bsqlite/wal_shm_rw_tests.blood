@@ -160,7 +160,7 @@ test "wal shm map: another package can read a borrowed map but cannot project ei
         std.sys.write_text("$ws/caller/main.blood", """
 namespace bsqlite
 pub fn wal_borrow_ok(map: ShmMap) -> u32 {
-    if map.len() < 4 { 0 } else { map.load_u32_le(0) }
+    if ShmMap.len(map) < 4 { 0 } else { ShmMap.load_u32_le(map, 0) }
 }
 pub fn wal_borrow_map(db: Database) -> std.SharedRwHandle { db.shm.view_linear()[0].rw.handle() }
 pub fn wal_borrow_weak(db: Database) -> std.SharedRwHandle {
