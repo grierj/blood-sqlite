@@ -1,0 +1,149 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_VERSION: "0.0.23"
+  BLOOD_SHA256: "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+
+jobs:
+  check-and-lint:
+    name: Check, lint & CLI build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Cache Blood toolchain
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
+          key: blood-toolchain-linux-x86_64-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_SHA256 }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o "$archive"
+          echo "${BLOOD_SHA256}  ${archive}" | sha256sum -c -
+          dest="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          mkdir -p "$dest"
+          tar -xzf "$archive" -C "$dest"
+
+      - name: Add Blood to PATH
+        run: |
+          echo "$HOME/.blood/toolchains/v${BLOOD_VERSION}" >> "$GITHUB_PATH"
+
+      - name: Cache Blood store
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: blood-store-${{ env.BLOOD_VERSION }}-check-${{ hashFiles('workspace.blood', 'package.lock', '**/package.blood') }}
+          restore-keys: |
+            blood-store-${{ env.BLOOD_VERSION }}-check-
+            blood-store-${{ env.BLOOD_VERSION }}-
+
+      - name: Fetch dependencies
+        run: |
+          blood --version
+          clang --version | head -n 1
+          blood pkg fetch
+
+      - name: Typecheck workspace
+        run: blood check
+
+      - name: Lint workspace
+        run: |
+          set -euo pipefail
+          blood lint 2>&1 | tee "$RUNNER_TEMP/lint.txt"
+          if grep -E "(^| )error:|(^| )warning:" "$RUNNER_TEMP/lint.txt" | grep -v "ignoring.*workspace store"; then
+            echo "::error::blood lint reported errors or warnings"
+            exit 1
+          fi
+
+      - name: Build CLI and run smoke query
+        run: |
+          set -euo pipefail
+          blood build apps/bsqlite -o "$RUNNER_TEMP/bsqlite"
+          out="$("$RUNNER_TEMP/bsqlite" :memory: "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1, 'ok'); SELECT v FROM t")"
+          test "$out" = "ok"
+
+  smoke-tests:
+    name: Formal proofs & smoke tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Cache Blood toolchain
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
+          key: blood-toolchain-linux-x86_64-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_SHA256 }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o "$archive"
+          echo "${BLOOD_SHA256}  ${archive}" | sha256sum -c -
+          dest="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          mkdir -p "$dest"
+          tar -xzf "$archive" -C "$dest"
+
+      - name: Add Blood to PATH
+        run: |
+          echo "$HOME/.blood/toolchains/v${BLOOD_VERSION}" >> "$GITHUB_PATH"
+
+      - name: Cache Blood store
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: blood-store-${{ env.BLOOD_VERSION }}-tests-${{ hashFiles('workspace.blood', 'package.lock', '**/package.blood') }}
+          restore-keys: |
+            blood-store-${{ env.BLOOD_VERSION }}-tests-
+            blood-store-${{ env.BLOOD_VERSION }}-
+
+      - name: Fetch dependencies
+        run: blood pkg fetch
+
+      - name: Run layout checks, formal proofs, and core smoke suites
+        run: |
+          blood test --timeout=180 \
+            pkg/bsqlite/layout_size_tests.blood \
+            pkg/bsqlite/session/statement_proof_tests.blood \
+            pkg/bsqlite/storage/wal_protocol_proof_tests.blood \
+            pkg/bsqlite/storage/codec_proof_tests.blood \
+            pkg/sql/migrate_proof_tests.blood \
+            pkg/sql/sqlite/stmt_cache_proof_tests.blood \
+            pkg/sql/sqlite/pool_proof_tests.blood \
+            pkg/bsqlite/query/planner_tests.blood \
+            pkg/bsqlite/reindex_tests.blood \
+            pkg/bsqlite/write/bulk_dml_tests.blood \
+            pkg/bsqlite/session/bound_read_tests.blood \
+            pkg/bsqlite/session/connection_lifecycle_tests.blood \
+            pkg/bsqlite/fts5/fts5_tests.blood \
+            pkg/sql/query_patch_migrate_tests.blood \
+            pkg/sql/sqlite/sql_sqlite_tests.blood \
+            pkg/sql/sqlite/pool_tests.blood \
+            apps/bsqlite/main_tests.blood
