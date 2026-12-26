@@ -1,6 +1,6 @@
 # blood-sqlite
 
-A standalone SQLite engine and typed SQL adapter for Blood. Use the stock Blood 0.0.22 toolchain. The workspace pins it in [workspace.blood](workspace.blood).
+A standalone SQLite engine and typed SQL adapter for Blood. Use the stock Blood 0.0.23 toolchain. The workspace pins it in [workspace.blood](workspace.blood).
 
 | Package | Git path | Use |
 | --- | --- | --- |
