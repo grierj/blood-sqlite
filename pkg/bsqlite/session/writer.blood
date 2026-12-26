@@ -868,17 +868,10 @@ priv fn ss_drop_rows(mut p: Pager, cat: Catalog, names: [str], mut tmp: TreeWork
     for id in ids { change_cell(mut p, spec, .Remove(.Rowid(id)), mut tmp)? }
 }
 
-/// Detach one tree: remove rowid-table cells through the editor, or clear an
-/// index-format tree at the page level (freeing every non-root node and
-/// overflow chain), then return the root page.
+/// Clear descendants and overflow chains before returning the root.
 priv fn ss_drop_tree(mut p: Pager, spec: TreeSpec, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
     if spec.kind is .Rowids {
-        loop {
-            let c = open_cursor(p, spec, .Current, .Asc)
-            let .Some(pos) = first(mut p, spec, mut c)? else { break }
-            let id = place_rowid(mut p, spec, c, pos)?
-            change_cell(mut p, spec, .Remove(.Rowid(id)), mut tmp)?
-        }
+        let _ = clear_rowid_cells(mut p, spec, mut tmp)?
     } else {
         clear_index_cells(mut p, spec)?
     }

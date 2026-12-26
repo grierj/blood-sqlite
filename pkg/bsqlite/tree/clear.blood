@@ -1,0 +1,84 @@
+namespace bsqlite
+
+/// Walk table nodes in post-order. Only leaf cells count as rows. The
+/// first pass claims every link, including overflow pages, before the
+/// second can overwrite a link with a freelist trunk. Keep just the path
+/// and one leaf's overflow descriptors across pager fetches.
+priv fn tr_walk_clear(mut p: Pager, spec: TreeSpec, mut path: Vec<Step>, mut claims: Claims,
+                      freeing: bool, mut overflow: bool) -> u64 needs { std.sys.Fs } fails { Error } {
+    let limit = page_count(p) - 1
+    let cap = overflow_capacity(p.pool.geometry)
+    let chains: Vec<(PageId, u64)> = []
+    let rows = 0u64
+    path.clear()
+    path.push(Step { page: spec.root, child: 0 })
+    while !path.is_empty() {
+        let top = path.len() - 1
+        let frame = path[top]
+        let id = frame.page
+        if !freeing && frame.child == 0 { claim_index_clear_page(mut p.work, mut claims, limit, id)? }
+        let ticket = fetch(mut p, id, .Current, .Seek)?
+        let node = tr_view_head(p, ticket, id, spec)?
+        if node.kind is .TableBranch {
+            if frame.child <= node.count {
+                if path.len() >= MAX_BTREE_DEPTH { fail Error.Corrupt }
+                let child = tr_child_view(p, ticket, id, node, frame.child)?
+                let _ = sp_ref(p, child.raw)?
+                path[top].child += 1
+                path.push(Step { page: child, child: 0 })
+                continue
+            }
+        } else if node.kind is .TableLeaf {
+            rows += node.count.to_u64()
+            if !freeing || overflow {
+                collect_index_node_chains(p, ticket, id, node, mut chains)?
+                if freeing {
+                    free_index_chains(mut p, spec.id, chains.view_of(), cap)?
+                } else {
+                    for (first, bytes) in chains {
+                        overflow = true
+                        let count = (bytes - 1) / cap + 1
+                        if count > limit { fail Error.Corrupt }
+                        let cur = sp_ref(p, first.raw)?
+                        for i in 0..count {
+                            claim_index_clear_page(mut p.work, mut claims, limit, cur)?
+                            if sp_chain_next(mut p, cur, i + 1 == count)? is .Some(next) { cur = next }
+                        }
+                    }
+                }
+            }
+        } else { fail Error.Corrupt }
+        path.truncate(top)
+        if freeing && id != spec.root { free_page(mut p, sp_detach(id, .Node(spec.id)))? }
+    }
+    rows
+}
+
+/// Leave the root allocated for DELETE. DROP returns it separately.
+priv fn clear_rowid_cells(mut p: Pager, spec: TreeSpec, mut tmp: TreeWork) -> u64 needs { std.sys.Fs } fails { Error } {
+    require_edit(p)?
+    if !(spec.kind is .Rowids) { fail Error.Corrupt }
+    let _ = sp_ref(p, spec.root.raw)?
+    let claims = Claims { count: 0 }
+    let overflow = false
+    defer tmp.path.clear()
+    let checked = try tr_walk_clear(mut p, spec, mut tmp.path, mut claims, false, mut overflow)
+    try { finish_claims(mut p.work, mut claims)? } catch {
+        e => {
+            p.phase = .Poisoned
+            if checked is .Err(err) { fail err }
+            fail e
+        }
+    }
+    let rows = match checked { .Ok(n) => n, .Err(e) => fail e }
+    if rows == 0 { return 0 }
+    errdefer { p.phase = .Poisoned }
+    if tr_walk_clear(mut p, spec, mut tmp.path, mut claims, true, mut overflow)? != rows { fail Error.Corrupt }
+    let u = usable(p)
+    tmp.cell.clear()
+    tmp.cell.resize(u, 0)
+    tmp.cell.set(0, PAGE_LEAF_TABLE)
+    if u != MAX_PAGE_SIZE { tmp.cell.put_u16_be(5, u.to_u16()) }
+    overwrite_usable(mut p, spec.root, tmp.cell.view_of())?
+    rows
+}

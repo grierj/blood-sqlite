@@ -5979,7 +5979,7 @@ test "zero-byte virtual reload on warmed writer and WAL refresh error lock clean
 
 test "upsert record-budget ResourceLimit on conflict and private_known_slot barrier" {
     // Unit check on conservative budget helper around 64 MiB boundary (2 cols: NullAlias + Blob, hdr = 6 B).
-    let codes = [0u64; 32]
+    let codes = [0u64; 64]
     let slots: [Field] = [.NullAlias, .Column(ColumnId { raw: 1u32 })]
     codes[0] = 9u64
     codes[1] = 12u64 + 2u64 * (MAX_BUFFERED_RECORD - 6u64)

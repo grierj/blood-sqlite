@@ -623,6 +623,10 @@ priv fn fd_col_slots_ok(spec: TreeSpec, ncols: u64) -> bool {
 
 priv fn fast_wr_insert_plan(cat: Catalog, ins: InsertProgram) -> Option<FastDml> {
     let .Some((table, defaults)) = fd_insert_head(cat, ins) else { return .None }
+    fd_wr_plan(cat, table, move defaults)
+}
+
+priv fn fd_wr_plan(cat: Catalog, table: TableId, move defaults: Vec<OwnedVal>) -> Option<FastDml> {
     let t = cat.schema.tables[table.raw]
     let rules = cat.tables[table.raw]
     let primary = cat.trees[rules.primary.raw]
@@ -725,6 +729,19 @@ priv fn fast_upsert_plan(cat: Catalog, ins: InsertProgram) -> Option<FastDml> {
     let rules = cat.tables[table.raw]
     let primary = cat.trees[rules.primary.raw]
     let arm = up.arms[0]
+    // An indexed DO NOTHING uses the same preflight and writes as INSERT.
+    // Only the named constraint (or a catch-all) may suppress the row.
+    if arm.effect is .Nothing && !rules.secondaries.is_empty() {
+        if t.without_rowid {
+            if arm.unique is .Some(id) && id != rules.primary { return .None }
+            return fd_wr_plan(cat, table, move defaults)
+        }
+        if rules.secondaries.len() > FD_MAX_SECS || !fd_rowid_indexes(cat, table, t.cols.len()) { return .None }
+        if up.order.len() == 1 && up.order[0] == rules.primary && primary.kind is .Rowids &&
+           (arm.unique is .None || arm.unique == .Some(rules.primary)) {
+            return .Some(.Insert(FastInsert { table, defaults }))
+        }
+    }
     let (kind, unique_tree): (UpsertKind, TreeId) = if t.without_rowid {
         if !(primary.kind is .Clustered) || rules.secondaries.len() != 0 { return .None }
         if !fd_col_slots_ok(primary, t.cols.len()) { return .None }
@@ -735,11 +752,11 @@ priv fn fast_upsert_plan(cat: Catalog, ins: InsertProgram) -> Option<FastDml> {
         if !(primary.kind is .Rowids) || up.order.len() != 1 || up.order[0] != rules.primary { return .None }
         if !(arm.unique is .None || arm.unique == .Some(rules.primary)) { return .None }
         (.Ipk, rules.primary)
-    } else if rules.secondaries.len() == 1 {
-        let sec_id = rules.secondaries[0]
+    } else if rules.secondaries.len() == 1 || arm.effect is .Nothing {
         if !(primary.kind is .Rowids) || up.reads_proposed_rowid { return .None }
-        if up.order.len() != 2 || up.order[0] != rules.primary || up.order[1] != sec_id { return .None }
-        if !(arm.unique is .None || arm.unique == .Some(sec_id)) { return .None }
+        if up.order.len() < 2 || up.order[0] != rules.primary { return .None }
+        let sec_id = arm.unique ?? up.order[1]
+        if !rules.secondaries.contains(sec_id) || !up.order.contains(sec_id) { return .None }
         let sec = cat.trees[sec_id.raw]
         if fd_unique_sec_ok(sec, t.cols.len()) is .None { return .None }
         // Explicit .Column(rowid_alias) targets are rejected in fd_insert_head.
@@ -799,7 +816,7 @@ priv fn fast_upsert_plan(cat: Catalog, ins: InsertProgram) -> Option<FastDml> {
 /// Coerce a prepared single-row VALUES tuple into stack `args[0..ncols]`.
 @inline
 priv fn fd_coerce_insert(t: Table, plan: InsertProgram, ncols: u64, values: [OwnedVal],
-                    mut args: [FastArg; 32], mut hidden: Option<i64>, mut owned: Vec<OwnedVal>) -> bool {
+                    mut args: [FastArg; 64], mut hidden: Option<i64>, mut owned: Vec<OwnedVal>) -> bool {
     let fields = plan.tuples.fields.view_of()
     for i in 0..ncols { args[i] = .Default(i.to_u32()) }
     owned.clear()
@@ -841,8 +858,8 @@ priv fn fd_coerce_insert(t: Table, plan: InsertProgram, ncols: u64, values: [Own
 
 /// Compute SQLite serial codes for `0..ncols`, checking NOT NULL, STRICT, and NaN.
 @inline
-priv fn fd_col_codes(ncols: u64, args: [FastArg; 32], defaults: [OwnedVal], values: [OwnedVal],
-                fields: [ValueField], owned: [OwnedVal], rules: Rules, mut codes: [u64; 32]) -> bool {
+priv fn fd_col_codes(ncols: u64, args: [FastArg; 64], defaults: [OwnedVal], values: [OwnedVal],
+                fields: [ValueField], owned: [OwnedVal], rules: Rules, mut codes: [u64; 64]) -> bool {
     let has_strict = rules.strict.len() != 0
     for i in 0..ncols {
         if args[i] is .Real(r) && std.f64.is_nan(r) { return false }
@@ -855,7 +872,7 @@ priv fn fd_col_codes(ncols: u64, args: [FastArg; 32], defaults: [OwnedVal], valu
 }
 
 @inline @overflow(wrap)
-priv fn fd_slots_fit(slots: [Field], ncols: u64, codes: [u64; 32], rowid_code: u64, max_local: u64) -> bool {
+priv fn fd_slots_fit(slots: [Field], ncols: u64, codes: [u64; 64], rowid_code: u64, max_local: u64) -> bool {
     let nfields = if slots.len == 0 { ncols } else { slots.len }
     if nfields > FD_MAX_COLS { return false }
     let serials = 0u64
@@ -885,12 +902,12 @@ priv fn fd_slots_fit(slots: [Field], ncols: u64, codes: [u64; 32], rowid_code: u
 
 /// Conservative `MAX_BUFFERED_RECORD` (64 MiB) check matching `record_budget` before conflict probing.
 @inline(always)
-priv fn fd_slots_within_budget(slots: [Field], ncols: u64, codes: [u64; 32], rowid_code: u64) -> bool {
+priv fn fd_slots_within_budget(slots: [Field], ncols: u64, codes: [u64; 64], rowid_code: u64) -> bool {
     let nfields = if slots.len == 0 { ncols } else { slots.len }
     if ncols > FD_MAX_COLS || nfields > FD_MAX_COLS { return false }
     let hi = rowid_code
     for i in 0..ncols { hi = hi | codes[i] }
-    // Code < 0x10_0000 => <= 524_281 body B; 9 B hdr + 32 * (9 + 524_281) B = 16_777_289 B < 64 MiB.
+    // Code < 0x10_0000 => <= 524_281 body B; 9 B hdr + 64 * (9 + 524_281) B = 33_554_569 B < 64 MiB.
     if hi < 0x10_0000u64 { return true }
     fd_slots_fit(slots, ncols, codes, rowid_code, MAX_BUFFERED_RECORD)
 }
@@ -980,13 +997,13 @@ priv fn fd_put_arg_slice(a: FastArg, code: u64, defaults: [OwnedVal], values: [O
 
 @inline
 @overflow(wrap)
-priv fn fd_encode_slots(slots: [Field], ncols: u64, args: [FastArg; 32], codes: [u64; 32],
+priv fn fd_encode_slots(slots: [Field], ncols: u64, args: [FastArg; 64], codes: [u64; 64],
                    rowid: i64, rowid_code: u64, defaults: [OwnedVal], values: [OwnedVal],
                    fields: [ValueField], owned: [OwnedVal], max_local: u64,
                    mut out: std.bytes.Bytes) -> bool {
     let nfields = if slots.len() == 0 { ncols } else { slots.len() }
     if nfields > FD_MAX_COLS || max_local > MAX_PAGE_SIZE { return false }
-    let out_codes = [0u64; 32]
+    let out_codes = [0u64; 64]
     let serials = 0u64
     let body = 0u64
     let all_short = true
@@ -1124,7 +1141,7 @@ priv fn fd_keep_edge(mut s: Session, table: TableId, epoch: Epoch, edge: RightEd
 }
 
 @inline(always)
-priv fn fd_stage_insert_classes(mut s: Session, table: TableId, ncols: u64, id: i64, args: [FastArg; 32],
+priv fn fd_stage_insert_classes(mut s: Session, table: TableId, ncols: u64, id: i64, args: [FastArg; 64],
                            defaults: [OwnedVal], values: [OwnedVal], fields: [ValueField]) -> bool {
     let none_sets: [FastSet; 0] = []
     s.insert.row.id = id

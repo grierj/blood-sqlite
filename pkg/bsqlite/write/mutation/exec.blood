@@ -9,6 +9,15 @@ priv fn mutation_event(cat: Catalog, m: Mutation, move change: RowChange) -> Eve
     event
 }
 
+// A parent REPLACE can fire delete actions even if its key stays the
+// same. Keep parents on ordinary DML for both DELETE and REPLACE.
+priv fn mu_fk_parent(cat: Catalog, t: Table) -> bool {
+    if cat.objects is .Some(objects) {
+        for fk in objects.references { if name_eq(fk.parent_name, t.name) { return true } }
+    }
+    false
+}
+
 priv fn mu_modify(mut p: Pager, cat: Catalog, m: Mutation, mut e: ExecScratch, mut facts: Evidence, mut state: RuleState, mut work: StatementWork, mut tmp: TreeWork, header: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
     if m.target is .View(id) {
         return modify_view(mut p, cat, id, m, mut e, mut facts, mut state, mut work, mut tmp, header, mut out)?
@@ -22,6 +31,17 @@ priv fn mu_modify(mut p: Pager, cat: Catalog, m: Mutation, mut e: ExecScratch, m
     let events = m.policy == .Some(.Replace) || statement_policy(m.policy) || needs_events(cat, state, table)
     let deleting = m.targets.len() == 0
     let indexes: IndexSet = if deleting { .All } else { .Selected(m.indexes.view_of()) }
+    // A frozen rowid is sufficient when no other consumer needs the old row.
+    let direct_delete = deleting && p.fast_paths && !events && !state.callbacks && m.returning is .None &&
+        primary.kind is .Rowids && cat.tables[table.raw].secondaries.is_empty() && !mu_fk_parent(cat, t)
+    if direct_delete && !m.deferred && m.query.filter is .None {
+        if cat.epoch != p.schema_epoch { fail Error.Corrupt }
+        let revision = p.mutation
+        work.affected += clear_rowid_cells(mut p, primary, mut tmp)?
+        if revision != p.mutation { mu_clear_counts(mut facts, table) }
+        mu_advance(mut facts, cat.epoch, revision, p.mutation)
+        return
+    }
     let deferred: bool = m.deferred
     let cache: Vec<SubCacheEntry> = if deferred {
         if !m.validated || m.correlated.len() != m.query.subqueries.len() {
@@ -47,6 +67,17 @@ priv fn mu_modify(mut p: Pager, cat: Catalog, m: Mutation, mut e: ExecScratch, m
             let q = bound_query(m.query, holes, e.values.view_of())?
             let _ = mu_select_for_modify(mut p, cat, table, q, mut facts, mut e, mut work, mut tmp)?
         }
+    }
+    if direct_delete && point is .None {
+        let revision = p.mutation
+        while spool_next(mut p.work, mut work.targets, mut e.row)? {
+            let .Rowid(id) = mu_key(primary, e.row.view_of())? else { fail Error.Corrupt }
+            mu_edit_rowid(mut p, t, primary, table, id, .None, mut facts, mut tmp)?
+            work.affected += 1
+        }
+        if revision != p.mutation && facts.current is .Unavailable { facts.current = .Active([]) }
+        mu_advance(mut facts, cat.epoch, revision, p.mutation)
+        return
     }
     loop {
         let old = if point is .Some(id) {
@@ -85,7 +116,7 @@ priv fn mu_modify(mut p: Pager, cat: Catalog, m: Mutation, mut e: ExecScratch, m
             run_event(mut p, cat, mut facts, mut state, mut work, mut tmp, move event, m.policy,
                       .None, [], m.returning, header, mut out)?
         } else {
-            mu_submit(mut p, cat, table, indexes, row_policy(m.policy), m.returning, move change, mut facts, mut work, mut tmp, header, mut out)?
+            mu_submit(mut p, cat, table, indexes, row_policy(m.policy), m.returning, change, mut facts, mut work, mut tmp, header, mut out)?
         }
         if point is .Some { break }
     }
@@ -177,7 +208,7 @@ priv fn insert_fields(mut p: Pager, plan: InsertProgram, src: DmlInput, input: [
         .Select(_) => {
             let cap = if p.stepped || plan.target is .View { MAX_BUFFERED_RECORD } else { std.sys.MAX_FILE_LEN }
             if !spool_take(mut p.work, mut rows, mut e.row, cap)? { return false }
-            decode_owned(e.row.view_of(), arity + 1, mut vals)?
+            decode_tuple(e.row.view_of(), arity + 1, mut e.decode.left, mut vals)?
             if vals.len() != arity { fail Error.Corrupt }
         }
     }
@@ -245,6 +276,16 @@ priv fn insert_checks_fk_eagerly(cat: Catalog, plan: InsertProgram) -> bool fail
     true
 }
 
+priv fn mu_note_insert(mut p: Pager, t: Table, table: TableId, row: WriteRow, mut facts: Evidence, mut work: StatementWork) {
+    mu_account(mut facts, table, row, true)
+    work.affected += 1
+    if work.record_last {
+        work.last_rowid = row.id
+        work.has_insert = true
+    }
+    note_live_last(mut p, t, row.id)
+}
+
 priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], src: DmlInput, returning: Option<Query>, mut e: ExecScratch, mut facts: Evidence, mut state: RuleState, mut work: StatementWork, mut tmp: TreeWork, header: bool, mut out: Output) -> bool needs { std.sys.Fs } fails { Error } {
     if plan.target is .View(id) {
         insert_view(mut p, cat, id, plan, sql, src, returning, mut e, mut facts, mut state, mut work, mut tmp, header, mut out)?
@@ -276,8 +317,10 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
     let primary = cat.trees[rules.primary.raw]
     let autoinc: bool = t.autoincrement is .Some(_)
     let events = statement_policy(plan.policy) || needs_events(cat, state, table)
-    let simple = plan.input is .Values && plan.upsert is .None && returning is .None &&
+    // mu_source has already frozen the entire SELECT, even for a self-insert.
+    let simple = (plan.input is .Values | .Select) && plan.upsert is .None && returning is .None &&
         rules.secondaries.len() == 0 && primary.kind is .Rowids && !events && !autoinc
+    let replace = simple && p.fast_paths && plan.policy == .Some(.Replace) && !mu_fk_parent(cat, t)
     let can_defer_upsert_id = false
     if !t.without_rowid && !events && !autoinc && t.rowid_alias is .None &&
         t.generated.len() == 0 && rules.checks.len() == 0 {
@@ -299,8 +342,8 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
     loop {
         if !insert_fields(mut p, plan, src, input, mut next, mut at, mut e, mut work.targets, mut row, mut vals)? { break }
         rows_seen += 1
-        let last_tuple = if src is .Prepared { at == plan.tuples.fields.len() } else { next.kind == TK_END }
-        if simple && edge is .None && (!last_tuple || work.affected != 0) {
+        let last_tuple = if plan.input is .Select { false } else if src is .Prepared { at == plan.tuples.fields.len() } else { next.kind == TK_END }
+        if simple && !replace && edge is .None && (!last_tuple || work.affected != 0) {
             edge = .Some(tr_right(mut p, primary, mut image, mut tmp)?)
         }
         let hidden: OwnedVal = .Null
@@ -359,6 +402,17 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
         if !defer_replace_budget && (src is .Prepared(_) || rules.defaults.len() != 0) {
             write_budget(cat, rules, row, .All)?
         }
+        if replace {
+            let rej = mu_accepts(mut p, t, rules, row, live_sql(p))?
+            if rej != 0 { fail_constraint(mut p, rej)? }
+            encode_record_into(row, primary.slots.view_of(), mut work.val_buf)?
+            let revision = p.mutation
+            mu_edit_rowid(mut p, t, primary, table, row.id, .Some(work.val_buf.bytes.view_of()), mut facts, mut tmp)?
+            mu_advance(mut facts, cat.epoch, revision, p.mutation)
+            mu_note_insert(mut p, t, table, row, mut facts, mut work)
+            if last_tuple { break }
+            continue
+        }
         // With no secondary trees, a key beyond the current maximum
         // proves every uniqueness obligation. Keep constraints and deltas
         // identical; any disorder or overflow goes through ordinary DML.
@@ -367,11 +421,7 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
             let payload = work.val_buf.bytes.view_of()
             if payload.len <= p.pool.geometry.usable - 35 {
                 edge = tr_append(mut p, primary, tail, row.id, payload, mut image, mut tmp)?
-                mu_account(mut facts, table, row, true)
-                work.affected += 1
-                work.last_rowid = row.id
-                work.has_insert = true
-                note_live_last(mut p, t, row.id)
+                mu_note_insert(mut p, t, table, row, mut facts, mut work)
                 if edge is .None { mu_advance(mut facts, cat.epoch, tail.revision, p.mutation) }
                 if last_tuple { break }
                 continue
@@ -392,7 +442,15 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
             let assign: RowidAssign = if defer_id { .Deferred } else { .Eager }
             mu_upsert(mut p, cat, table, arms, row_policy(plan.policy), returning, move row, assign, src, mut facts, mut work, mut tmp, header, mut out)?
         } else {
-            mu_submit(mut p, cat, table, .All, row_policy(plan.policy), returning, .Insert(move row), mut facts, mut work, mut tmp, header, mut out)?
+            // Retain the row buffer even for out-of-order and overflow
+            // SELECT input that could not append at the right edge.
+            let change = RowChange.Insert(move row)
+            mu_submit(mut p, cat, table, .All, row_policy(plan.policy), returning, change, mut facts, mut work, mut tmp, header, mut out)?
+            if plan.input is .Select {
+                let .Insert(reuse) = move change else { fail Error.Corrupt }
+                row = move reuse
+                continue
+            }
         }
         if plan.input is .Defaults || (plan.input is .Values && last_tuple) { break }
         row = WriteRow { id: 0, vals: Vec.filled(t.cols.len(), OwnedVal.Null) }
@@ -434,12 +492,27 @@ priv fn fast_table(cat: Catalog, table: TableId, width: u64) -> bool {
         rules.secondaries.len() <= FD_MAX_SECS && rules.checks.len() == 0 && cat.trees[rules.primary.raw].kind is .Rowids
 }
 
+priv fn fd_rowid_indexes(cat: Catalog, table: TableId, ncols: u64) -> bool {
+    for sid in cat.tables[table.raw].secondaries {
+        let ix = cat.trees[sid.raw]
+        let n = ix.slots.len()
+        if !(ix.kind is .Secondary) || ix.partial is .Some || n < 2 || n > FD_MAX_COLS ||
+            ix.order.len() != n || !tr_order_is_prefix(ix, n.to_u32()) || !(ix.slots[n - 1] is .Rowid) { return false }
+        if ix.unique is .Terms(k) && k.to_u64() != n - 1 { return false }
+        for i in 0..(n - 1) {
+            let .Column(c) = ix.slots[i] else { return false }
+            if c.raw.to_u64() >= ncols { return false }
+        }
+    }
+    true
+}
+
 /// Decide once per prepared plan; the runtime repeats the cheap table test.
 priv fn fast_insert_plan(cat: Catalog, prog: Program) -> Option<FastInsert> {
     let .Insert(ins) = prog.body else { return .None }
     let .Table(table) = ins.target else { return .None }
     if !(ins.input is .Values) || ins.upsert is .Some || ins.returning is .Some { return .None }
-    if !(ins.policy is .None || ins.policy == .Some(.Abort) || ins.policy == .Some(.Ignore)) { return .None }
+    if !(ins.policy is .None || ins.policy == .Some(.Abort) || ins.policy == .Some(.Ignore) || ins.policy == .Some(.Replace)) { return .None }
     if ins.targets.len() == 0 || ins.tuples.fields.len() != ins.targets.len() { return .None }
     for field in ins.tuples.fields {
         if field is .Scalar { return .None }
@@ -447,17 +520,10 @@ priv fn fast_insert_plan(cat: Catalog, prog: Program) -> Option<FastInsert> {
     if table.raw.to_u64() >= cat.tables.len() { return .None }
     let t = cat.schema.tables[table.raw]
     if !fast_table(cat, table, t.cols.len()) { return .None }
-    for sid in cat.tables[table.raw].secondaries {
-        let ix = cat.trees[sid.raw]
-        let n = ix.slots.len()
-        if !(ix.kind is .Secondary) || ix.partial is .Some || n < 2 || n > FD_MAX_COLS ||
-            ix.order.len() != n || !tr_order_is_prefix(ix, n.to_u32()) || !(ix.slots[n - 1] is .Rowid) { return .None }
-        if ix.unique is .Terms(k) && k.to_u64() != n - 1 { return .None }
-        for i in 0..(n - 1) {
-            let .Column(c) = ix.slots[i] else { return .None }
-            if c.raw.to_u64() >= t.cols.len() { return .None }
-        }
+    if ins.policy == .Some(.Replace) {
+        if !cat.tables[table.raw].secondaries.is_empty() || mu_fk_parent(cat, t) { return .None }
     }
+    if t.cols.len() > FD_MAX_COLS || !fd_rowid_indexes(cat, table, t.cols.len()) { return .None }
     for c in t.cols {
         if dflt_is_dynamic(c.dflt) { return .None }
     }
@@ -739,10 +805,12 @@ priv fn fast_append_ints(mut s: Session, table: TableId, epoch: Epoch, t: Table,
     let full_mask = ((1u64 << ncols) - 1u64).to_u8()
     if seen_mask != full_mask { return .Fallback }
     if alias_col < ncols && !has_hidden { return .Fallback }
-    let .Some(edge) = fast_edge(s, table, epoch) else { return .Fallback }
+    let cached = fast_edge(s, table, epoch)
+    if cached is .None && plan.policy != .Some(.Replace) { return .Fallback }
     let id = if has_hidden {
         hidden_id
     } else {
+        let .Some(edge) = cached else { return .Fallback }
         match edge.last {
             .Some(last) => {
                 if last == std.i64.MAX { return .Fallback }
@@ -751,7 +819,6 @@ priv fn fast_append_ints(mut s: Session, table: TableId, epoch: Epoch, t: Table,
             .None => 1i64,
         }
     }
-    let inside = match edge.last { .Some(last) => id <= last, .None => false }
     if alias_col < ncols { vals[alias_col] = id }
     let h = ncols + 1u64
     let rec = [0u8; 96]
@@ -787,7 +854,16 @@ priv fn fast_append_ints(mut s: Session, table: TableId, epoch: Epoch, t: Table,
         }
     }
     let before = s.pager.mutation
-    if inside {
+    if plan.policy == .Some(.Replace) && has_hidden {
+        errdefer { if s.pager.mutation != before { s.pager.phase = .Poisoned } }
+        s.insert.mark = .None
+        mu_edit_rowid(mut s.pager, t, primary, table, id, .Some(rec[0..pos]), mut s.facts, mut s.tree)?
+        mu_account_ints(mut s.facts, table, vals, ncols)
+        fast_publish_counters(mut s, epoch, before, id)
+        return .Done
+    }
+    let .Some(edge) = cached else { return .Fallback }
+    if edge.last is .Some(last) && id <= last {
         match fast_place_inside(mut s, table, epoch, primary, edge, id, rec[0..pos], plan.policy == .Some(.Ignore))? {
             .Placed => {
                 mu_account_ints(mut s.facts, table, vals, ncols)
@@ -830,12 +906,13 @@ priv fn fast_append(mut s: Session, fast: FastInsert, plan: InsertProgram, value
     let .Some(cat) = s.catalog else { return false }
     let ncols = fast.defaults.len()
     if !fast_table(cat, fast.table, ncols) { return false }
+    if plan.policy == .Some(.Replace) && !cat.tables[fast.table.raw].secondaries.is_empty() { return false }
     let t = cat.schema.tables[fast.table.raw]
     let rules = cat.tables[fast.table.raw]
     let primary = cat.trees[rules.primary.raw]
     let slots = primary.slots.view_of()
     let nfields = if slots.len == 0 { ncols } else { slots.len }
-    if ncols > 32 || nfields > 32 { return false }
+    if ncols > FD_MAX_COLS || nfields > FD_MAX_COLS { return false }
     if rules.strict.len() != 0 && rules.strict.len() != ncols { return false }
     let fields = plan.tuples.fields.view_of()
     let usable = s.pager.pool.geometry.usable
@@ -849,43 +926,40 @@ priv fn fast_append(mut s: Session, fast: FastInsert, plan: InsertProgram, value
             .Fallback => (),
         }
     }
-    let args = [FastArg.Null; 32]
+    let args = [FastArg.Null; 64]
     let hidden: Option<i64> = .None
     if !fd_coerce_insert(t, plan, ncols, values, mut args, mut hidden, mut s.insert.row.vals) { return false }
     // Without a statement mark, a failure after the first page edit cannot
     // be undone row by row: the transaction is lost.
     let before = s.pager.mutation
     errdefer { if s.pager.mutation != before { s.pager.phase = .Poisoned } }
-    let edge = match fast_edge(s, fast.table, cat.epoch) {
-        .Some(e) => e
-        .None => {
-            s.insert.mark = .None
-            tr_right_lazy(mut s.pager, primary, mut s.insert.image, mut s.tree)?
-        }
+    // An explicit REPLACE needs only its target landing, even when
+    // the prepared row contains non-integer fields.
+    let tail = fast_edge(s, fast.table, cat.epoch)
+    if tail is .None && !(hidden is .Some && plan.policy == .Some(.Replace)) {
+        s.insert.mark = .None
+        tail = .Some(tr_right_lazy(mut s.pager, primary, mut s.insert.image, mut s.tree)?)
     }
-    let id: i64 = match hidden {
-        .Some(n) => n
-        .None => match edge.last {
-            .Some(last) => {
-                if last == std.i64.MAX { return false }
-                last + 1
-            }
-            // An empty table numbers its first row 1.
-            .None => 1
+    let id = if hidden is .Some(n) { n } else {
+        let .Some(edge) = tail else { return false }
+        match edge.last {
+            .Some(last) => if last == std.i64.MAX { return false } else { last + 1 }
+            .None => 1i64
         }
     }
     s.insert.row.id = id
     if t.rowid_alias is .Some(ci) { args[ci] = .Int(id) }
     let defaults = fast.defaults.view_of()
     if !rules.secondaries.is_empty() {
-        return fd_indexed_rowid(mut s, cat, fast, edge, id, args, fields, values, before)?
+        let .Some(edge) = tail else { return false }
+        return fd_indexed_rowid(mut s, cat, fast.table, defaults, edge, id, plan.upsert is .Some, args, fields, values, before)?
     }
     let owned = s.insert.row.vals.view_of()
     let has_strict = rules.strict.len() != 0
     let serials = 0u64
     let body = 0u64
     let rowid_code = 0u64
-    let out_codes = [0u64; 32]
+    let out_codes = [0u64; 64]
     let no_slots = slots.len == 0
     let identity = no_slots || slots.len == ncols
     if identity {
@@ -908,7 +982,7 @@ priv fn fast_append(mut s: Session, fast: FastInsert, plan: InsertProgram, value
         }
     }
     if !identity {
-        let col_codes = [0u64; 32]
+        let col_codes = [0u64; 64]
         for i in 0..ncols {
             let .Ok(c) = try fa_serial(args[i], defaults, values, fields, owned) else { return false }
             if c == 0 && rules.required[i] { return false }
@@ -959,6 +1033,13 @@ priv fn fast_append(mut s: Session, fast: FastInsert, plan: InsertProgram, value
         s.insert.row.vals.clear()
         for i in 0..ncols { s.insert.row.vals.push(fa_class(args[i], defaults, values, fields)) }
     }
+    if plan.policy == .Some(.Replace) && hidden is .Some {
+        s.insert.mark = .None
+        mu_edit_rowid(mut s.pager, t, primary, fast.table, id, .Some(s.insert.record.bytes.view_of()), mut s.facts, mut s.tree)?
+        fast_counted_opt(mut s, fast.table, cat.epoch, before, id, tracked)
+        return true
+    }
+    let .Some(edge) = tail else { return false }
     // Overflow records use the same slot-backed encoder. Only the tree
     // insertion changes, since the local leaf helpers cannot stage chains.
     if h + body > max_local {

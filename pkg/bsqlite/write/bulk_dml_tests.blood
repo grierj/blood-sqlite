@@ -1,0 +1,270 @@
+namespace bsqlite
+
+test "bulk rowid clear and drop restore interior nodes and overflow chains across undo and reopen" {
+    provide { std.sys.MemFs } {
+        for drop in [false, true] {
+            let path = if drop { "/drop" } else { "/delete" }
+            let sql = if drop { "DROP TABLE t" } else { "DELETE FROM t" }
+            let pages = 0i64
+            {
+                let db = Database.open_writer(path, "")?
+                defer Database.close(move db)
+                let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB); BEGIN")?
+                for i in 1..241i64 {
+                    let _ = db.exec("INSERT INTO t VALUES($i,zeroblob(1300))")?
+                }
+                let _ = db.exec("COMMIT; BEGIN")?
+                pages = fd_pragma(mut db, "PRAGMA page_count")?
+                assert pages > 720
+                {
+                    let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+                    let spec = cat.trees[cat.tables[0].primary.raw]
+                    let root = tr_node(mut db.session.pager, spec, .Current, spec.root)?
+                    let .Some(right) = root.right else { fail Error.Corrupt }
+                    assert tr_node(mut db.session.pager, spec, .Current, right)?.kind is .TableBranch
+                }
+                let _ = db.exec("SAVEPOINT a; DELETE FROM t WHERE id <= 120")?
+                assert db.changes() == 120
+                let _ = db.exec("ROLLBACK TO a; $sql")?
+                if !drop { assert db.changes() == 240 }
+                assert fd_ok(mut db)?
+                let _ = db.exec("ROLLBACK TO a; RELEASE a")?
+                assert connection_int(mut db, "SELECT count(*) FROM t WHERE b=zeroblob(1300)")? == 240
+                let _ = db.exec("$sql; ROLLBACK")?
+                assert connection_int(mut db, "SELECT count(*) FROM t WHERE b=zeroblob(1300)")? == 240
+                assert fd_ok(mut db)?
+                let _ = db.exec("BEGIN; $sql; COMMIT")?
+                if !drop { assert db.changes() == 240 }
+                assert fd_ok(mut db)?
+            }
+            let db = Database.open_writer(path, "")?
+            defer Database.close(move db)
+            let reserved = if drop { 1i64 } else { 2i64 }
+            assert fd_pragma(mut db, "PRAGMA freelist_count")? == pages - reserved
+            if drop { let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB)")? }
+            let _ = db.exec("INSERT INTO t VALUES(1, zeroblob(1300))")?
+            assert fd_pragma(mut db, "PRAGMA page_count")? == pages
+            assert fd_ok(mut db)?
+        }
+    }
+}
+
+test "bulk self insert freezes source and rowid replace preserves counters and savepoints" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, x INTEGER NOT NULL DEFAULT 7); INSERT INTO t VALUES(1,10),(2,20); BEGIN")?
+        let _ = db.exec("INSERT INTO t SELECT id+2,x+2 FROM t")?
+        assert db.changes() == 2 && db.last_insert_rowid() == 4
+        let _ = db.exec("SAVEPOINT a; INSERT OR REPLACE INTO t SELECT id+1,x+1 FROM t ORDER BY id")?
+        assert db.changes() == 4 && db.last_insert_rowid() == 5
+        assert fd_is(fd_text(mut db, "SELECT group_concat(x) FROM t")?, b"10,11,21,13,23")
+        let _ = db.exec("ROLLBACK TO a")?
+        // #7388 permits prepared REPLACE on plain rowid tables.
+        let sql = "INSERT OR REPLACE INTO t VALUES(?,?)"
+        assert fd_kind(mut db, sql)? == 1
+        assert fd_try_one(mut db, sql, [.Int(2), .Int(98)])?
+        assert db.changes() == 1 && db.last_insert_rowid() == 2
+        assert fd_try_one(mut db, sql, [.Int(7), .Int(99)])?
+        assert db.changes() == 1 && db.last_insert_rowid() == 7
+        let _ = db.exec_params(sql, [.Int(1), .Null])?
+        assert fd_is(fd_text(mut db, "SELECT group_concat(x) FROM t")?, b"7,98,12,22,99")
+        let _ = db.exec("ROLLBACK TO a; RELEASE a; COMMIT")?
+        assert fd_is(fd_text(mut db, "SELECT group_concat(x) FROM t")?, b"10,20,12,22")
+        assert fd_ok(mut db)?
+    }
+}
+
+test "bulk indexed do nothing preflights every unique key on clustered and rowid tables" {
+    provide { std.sys.MemFs } {
+        for clustered in [false, true] {
+            let db = Database.open_memory_rw()?
+            defer Database.close(move db)
+            let suffix = if clustered { " WITHOUT ROWID" } else { "" }
+            let _ = db.exec("CREATE TABLE t(k TEXT PRIMARY KEY, x INT UNIQUE, y INT)$suffix; CREATE INDEX ty ON t(y); CREATE INDEX txy ON t(x,y); BEGIN; INSERT INTO t VALUES('a',1,10)")?
+            let sql = "INSERT INTO t VALUES(?,?,?) ON CONFLICT(k) DO NOTHING"
+            assert fd_try_one(mut db, sql, [.Text([98]), .Int(2), .Int(20)])?
+            assert db.changes() == 1
+            let last = db.last_insert_rowid()
+            assert fd_try_one(mut db, sql, [.Text([98]), .Int(3), .Int(30)])?
+            assert db.changes() == 0 && db.last_insert_rowid() == last
+            let prior = db.session.pager.mutation
+            assert !fd_try_one(mut db, sql, [.Text([99]), .Int(2), .Int(30)])?
+            assert prior == db.session.pager.mutation
+            assert (try db.exec_params(sql, [.Text([99]), .Int(2), .Int(30)])) is .Err(.Constraint)
+            let _ = db.exec("COMMIT")?
+            assert connection_int(mut db, "SELECT sum(y) FROM t")? == 30
+            assert fd_ok(mut db)?
+        }
+    }
+}
+
+test "bulk 64-column fast inserts and checked updates preflight all four indexes" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let ddl = "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT"
+        for i in 2..64u64 { ddl.push(",c$i INT") }
+        ddl.push("); CREATE INDEX a ON t(v); CREATE INDEX b ON t(c63 DESC); CREATE UNIQUE INDEX c ON t(v,c63); CREATE UNIQUE INDEX d ON t(c63); BEGIN")
+        let _ = db.exec(ddl)?
+        let _ = db.exec("INSERT INTO t(id,v,c63) VALUES(1,10,20)")?
+        assert fd_try_one(mut db, "INSERT INTO t(id,v,c63) VALUES(?,?,?)", [.Int(2), .Int(11), .Int(21)])?
+        {
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            for sid in cat.tables[0].secondaries {
+                mu_certify_index(mut db.session.pager, cat, TableId { raw: 0 }, cat.trees[sid.raw], mut db.session.facts, mut db.session.tree)?
+            }
+        }
+        let sql = "UPDATE t SET v=?,c63=? WHERE id=?"
+        assert fd_kind(mut db, sql)? == 7
+        let _ = db.exec("SAVEPOINT a")?
+        let revision = db.session.pager.mutation
+        assert !fd_try_one(mut db, sql, [.Int(12), .Int(21), .Int(1)])?
+        assert db.session.pager.mutation == revision
+        assert fd_try_one(mut db, sql, [.Int(12), .Int(300), .Int(1)])?
+        assert connection_int(mut db, "SELECT c63 FROM t WHERE id=1")? == 300
+        assert fd_ok(mut db)?
+        let _ = db.exec("ROLLBACK TO a; RELEASE a; COMMIT")?
+        assert connection_int(mut db, "SELECT c63 FROM t WHERE id=1")? == 20
+        assert fd_ok(mut db)?
+    }
+}
+
+test "bulk DML counters and committed pages agree with stock SQLite" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bulk-dml")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let ours = "$dir/ours"
+        let stock = "$dir/stock"
+        let ddl = "PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY,x INT,b BLOB);
+            CREATE TABLE u(id INTEGER PRIMARY KEY,x INT,b BLOB);
+            CREATE TABLE w(k TEXT PRIMARY KEY,x INT) WITHOUT ROWID; CREATE INDEX wx ON w(x);
+            CREATE TABLE r(k TEXT PRIMARY KEY,x INT); CREATE INDEX rx ON r(x);
+            CREATE UNIQUE INDEX rkx ON r(k,x);
+            CREATE TABLE wide(id INTEGER PRIMARY KEY,x INT"
+        for i in 2..64u64 { ddl.push(",c$i INT") }
+        ddl.push("); CREATE INDEX wx1 ON wide(x); CREATE INDEX wx2 ON wide(c63,x); BEGIN;")
+        for i in 1..161u64 { ddl.push("INSERT INTO t VALUES($i,$i,zeroblob(1300));") }
+        ddl.push("COMMIT;")
+        let _ = b8_run(dir, ours, ddl)?
+        let compare = b8_has_stock()
+        if compare { let _ = b8_stock(stock, ddl)? }
+        let counts = "SELECT changes(),total_changes(),last_insert_rowid();"
+        let sql = "BEGIN; INSERT INTO u SELECT * FROM t; $counts
+            INSERT OR REPLACE INTO u SELECT id,x+1,b FROM t; $counts
+            SAVEPOINT a; DELETE FROM u WHERE id<=80; $counts
+            DELETE FROM t; $counts DROP TABLE u; $counts ROLLBACK TO a;
+            SELECT count(*),sum(x),sum(length(b)) FROM u; RELEASE a;
+            DELETE FROM u; $counts DROP TABLE t; $counts COMMIT; PRAGMA integrity_check;"
+        let result = b8_run(dir, ours, sql)?
+        if compare { assert result == b8_stock(stock, sql)? }
+        {
+            let db = Database.open_writer(ours, "")?
+            defer Database.close(move db)
+            let _ = db.exec("BEGIN")?
+            for table in ["w", "r"] {
+                let ins = "INSERT INTO $table VALUES(?,?) ON CONFLICT(k) DO NOTHING"
+                let _ = db.exec_params(ins, [.Text([97]), .Int(1)])?
+                let _ = db.exec_params(ins, [.Text([97]), .Int(2)])?
+                assert db.changes() == 0
+            }
+            let _ = db.exec_params("INSERT INTO wide(id,x,c63) VALUES(?,?,?)", [.Int(1), .Int(2), .Int(3)])?
+            let _ = db.exec_params("UPDATE wide SET x=?,c63=? WHERE id=?", [.Int(9), .Int(257), .Int(1)])?
+            let _ = db.exec_params("UPDATE r SET x=? WHERE rowid=?", [.Int(3), .Int(1)])?
+            let _ = db.exec_params("INSERT OR REPLACE INTO u VALUES(?,?,?)", [.Int(5), .Int(7), .Null])?
+            let _ = db.exec_params("INSERT OR REPLACE INTO u VALUES(?,?,?)", [.Int(5), .Int(9), .Null])?
+            assert db.changes() == 1 && db.last_insert_rowid() == 5
+            let _ = db.exec("COMMIT")?
+        }
+        let verify = "PRAGMA integrity_check; SELECT * FROM w; SELECT rowid,* FROM r; SELECT id,x,b IS NULL FROM u; SELECT id,x,c63 FROM wide;"
+        let rows = b8_run(dir, ours, verify)?
+        assert rows == "ok\na\t1\n1\ta\t3\n5\t9\t1\n1\t9\t257\n"
+        if compare {
+            let _ = b8_stock(stock, "BEGIN; INSERT INTO w VALUES('a',1),('a',2) ON CONFLICT(k) DO NOTHING;
+                INSERT INTO r VALUES('a',1),('a',2) ON CONFLICT(k) DO NOTHING; UPDATE r SET x=3 WHERE rowid=1;
+                INSERT INTO wide(id,x,c63) VALUES(1,2,3); UPDATE wide SET x=9,c63=257 WHERE id=1;
+                INSERT OR REPLACE INTO u VALUES(5,7,NULL),(5,9,NULL); COMMIT;")?
+            assert b8_stock(ours, verify)? == b8_stock(stock, verify)?
+        }
+    }
+}
+
+test "bulk indexed rowid do nothing handles a primary hit without touching either secondary" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, x INT); CREATE INDEX a ON t(x); CREATE INDEX b ON t(x DESC); BEGIN")?
+        let sql = "INSERT INTO t VALUES(?,?) ON CONFLICT(id) DO NOTHING"
+        assert fd_try_one(mut db, sql, [.Int(1), .Int(10)])?
+        let revision = db.session.pager.mutation
+        assert fd_try_one(mut db, sql, [.Int(1), .Int(20)])?
+        assert db.changes() == 0 && db.session.pager.mutation == revision
+        let _ = db.exec("COMMIT")?
+        assert connection_int(mut db, "SELECT x FROM t")? == 10
+        assert fd_ok(mut db)?
+    }
+}
+
+test "bulk rowid clear rejects repeated child and overflow links before the first free" {
+    provide { std.sys.MemFs } {
+        for corrupt_chain in [false, true] {
+            let spec = tt_table(2)
+            let tmp = tree_work()
+            let img = tt_image(512, 0, [PAGE_LEAF_TABLE], 0)?
+            let p = tt_open("", if corrupt_chain { "cycle" } else { "dup" }, img.view_of(), 4)?
+            defer Pager.close(move p)
+            begin(mut p, .Explicit)?
+            for id in 1..12i64 { tt_put(mut p, spec, id, 1300, mut tmp)? }
+            let root = tr_node(mut p, spec, .Current, spec.root)?
+            let first = tr_child(mut p, .Current, spec.root, root, 0)?
+            if corrupt_chain {
+                let .Some(data) = tr_rowid_path(mut p, spec, 1, mut tmp.path)? else { fail Error.Corrupt }
+                let .Some(head) = data.first else { fail Error.Corrupt }
+                let link = sp_be32(head.raw)
+                sp_write(mut p, head, .Existing, .Replace(0, link[0..4]))?
+            } else {
+                let link = sp_be32(first.raw)
+                sp_write(mut p, spec.root, .Existing, .Replace(8, link[0..4]))?
+            }
+            let before = p.mutation
+            assert (try clear_rowid_cells(mut p, spec, mut tmp)) is .Err(.Corrupt)
+            assert p.mutation == before && !(p.phase is .Poisoned)
+            assert p.work.bits.chunks.is_empty() && p.work.bits.blocks.is_empty()
+            abort(mut p)?
+        }
+    }
+}
+
+test "plain rowid replace and bulk delete preserve integer counts through commit and rollback" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/counts", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, x INTEGER);
+            CREATE TABLE u(id INTEGER PRIMARY KEY, x INTEGER);
+            INSERT INTO t VALUES(1,10),(2,10),(3,20),(4,NULL),(5,40); BEGIN;
+            INSERT INTO u VALUES(1,7)")?
+        let t = TableId { raw: 0 }
+        let u = TableId { raw: 1 }
+        let x = ColumnId { raw: 1 }
+        assert fd_try_one(mut db, "INSERT OR REPLACE INTO t VALUES(?,?)", [.Int(1), .Int(30)])?
+        assert class_bound(db.session.facts, t, x, 10) == .Some(1)
+        assert class_bound(db.session.facts, t, x, 30) == .Some(1)
+        let _ = db.exec("DELETE FROM t WHERE id >= 3")?
+        assert db.changes() == 3
+        assert class_bound(db.session.facts, t, x, 20) == .Some(0)
+        assert class_bound(db.session.facts, t, x, 40) == .Some(0)
+        let _ = db.exec("DELETE FROM t")?
+        assert db.changes() == 2
+        assert class_bound(db.session.facts, t, x, 10) == .Some(0)
+        assert class_bound(db.session.facts, t, x, 30) == .Some(0)
+        assert class_bound(db.session.facts, u, x, 7) == .Some(1)
+        let _ = db.exec("ROLLBACK")?
+        assert class_bound(db.session.facts, t, x, 10) == .Some(2)
+        assert class_bound(db.session.facts, u, x, 7) == .Some(0)
+        let _ = db.exec("BEGIN; INSERT INTO u VALUES(1,8); DELETE FROM t; COMMIT")?
+        assert class_bound(db.session.facts, u, x, 8) == .Some(1)
+        assert class_bound(db.session.facts, t, x, 10) == .Some(0)
+        assert fd_ok(mut db)?
+    }
+}

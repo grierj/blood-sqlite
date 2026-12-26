@@ -725,6 +725,68 @@ priv fn mu_check_insert_hinted(mut p: Pager, cat: Catalog, table: TableId, facts
     .Apply
 }
 
+/// Clear just the target's counters, preserving every other table's
+/// pending deltas and the committed histograms needed for rollback.
+priv fn mu_clear_counts(mut facts: Evidence, table: TableId) {
+    if facts.current is .Unavailable { facts.current = .Active([]); return }
+    if !fd_tracked(facts, table, [], true) { return }
+    let classes = match std.mem.replace(mut facts.current, .Unavailable) {
+        .Same => facts.committed.clone()
+        .Delta(d) => materialize_class_deltas(facts.committed.view_of(), d)
+        .Active(cs) => move cs
+        .Unavailable => []
+    }
+    for c in mut classes {
+        if c.table == table && c.state is .Ready { c.state = .Ready(Vec.filled(CLASS_BUCKETS, 0u16)) }
+    }
+    facts.current = .Active(move classes)
+}
+
+/// A plain DELETE or REPLACE needs no victim row except for integer
+/// histograms. Read their buckets directly from the same leaf landing,
+/// publishing the subtraction only when the edit succeeds.
+priv fn mu_edit_rowid(mut p: Pager, t: Table, primary: TreeSpec, table: TableId, id: i64,
+                  payload: Option<[u8]>, mut facts: Evidence, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    require_edit(p)?
+    tmp.pending_replace = .None
+    let (hit, node, ticket) = tr_rowid_hit_cached(mut p, primary, id, mut tmp)?
+    let key = Key.Rowid(id)
+    let .Some((old, cell)) = hit else {
+        let .Some(bytes) = payload else { fail Error.Corrupt }
+        return change_cell_landed(mut p, primary, .Add(key, bytes), key, .Miss, node, ticket, mut tmp)?
+    }
+    let slots = [0u32; 8]
+    let n = 0i32
+    let victim: Option<WriteRow> = .None
+    if fd_tracked(facts, table, [], true) {
+        n = -1
+        if old.first is .None {
+            let page = page_view(p, ticket)?
+            let off = old.off.to_u64()
+            if off > page.len || old.total > page.len - off { fail Error.Corrupt }
+            n = fd_delete_class_slots(facts, t, primary, table, id, page[off..off + old.total], mut slots)
+        }
+        if n < 0 {
+            load_payload(mut p, .Current, old, mut tmp.decode.bytes)?
+            let record = tmp.decode.bytes.view_of()
+            checked_record(record, old.total, mut tmp.decode.left)?
+            let row = WriteRow { id, vals: [] }
+            if fd_class_row(facts, t, primary, table, id, record, tmp.decode.left, mut row)? {
+                victim = .Some(move row)
+            } else {
+                let defaults = ss_defaults_at(t, p.sql.now_ns)?
+                victim = .Some(mu_decode(primary, t, defaults.view_of(), id, mut tmp.decode)?)
+            }
+            ticket = fetch(mut p, old.page, .Current, .Seek)?
+        }
+    }
+    let landed = LandedCell.RowidCell { has_overflow: old.first is .Some, begin: cell.begin, end: cell.end }
+    let edit: Change = if payload is .Some(bytes) { .Replace(key, bytes) } else { .Remove(key) }
+    change_cell_landed(mut p, primary, edit, key, landed, node, ticket, mut tmp)?
+    if victim is .Some(row) { mu_account(mut facts, table, row, false) }
+    else if n > 0 { mu_unaccount_slots(mut facts, slots, n.to_u64()) }
+}
+
 priv fn mu_add_tree(mut p: Pager, spec: TreeSpec, row: WriteRow,
                mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
     encode_record_into(row, spec.slots.view_of(), mut work.val_buf)?
@@ -1164,7 +1226,7 @@ priv fn mu_return(mut w: Workspace, t: Table, q: Query, row: WriteRow, mut tmp: 
     put_byte(mut out, '\n')?
 }
 
-priv fn mu_submit(mut p: Pager, cat: Catalog, table: TableId, indexes: IndexSet, mode: Conflict, returning: Option<Query>, move change: RowChange, mut facts: Evidence, mut work: StatementWork, mut tmp: TreeWork, header: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
+priv fn mu_submit(mut p: Pager, cat: Catalog, table: TableId, indexes: IndexSet, mode: Conflict, returning: Option<Query>, change: RowChange, mut facts: Evidence, mut work: StatementWork, mut tmp: TreeWork, header: bool, mut out: Output) needs { std.sys.Fs } fails { Error } {
     if !(change is .Delete) && cat.tables[table.raw].secondaries.len() != 0 {
         if change is .Insert {
             mu_batch(mut p, cat, table, .All, mut facts, mut tmp)?

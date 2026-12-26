@@ -46,23 +46,22 @@ priv struct FastTrigInsert {
     args: [FastTrigArg; 16] = [FastTrigArg.Null; 16],
 }
 
+@derive(Copy)
+priv struct FastSecondary { tree: TreeId, unique_terms: u32, ncols: u8, cols: [u32; 8] }
+
 priv struct FastUpdateChecked {
     table: TableId,
     key: FastValue,
     sets: Vec<FastSet>,
     nchecks: u8,
     checks: [FastCheck; 4],
-    has_sec: bool,
-    sec_tree: TreeId,
-    sec_unique_terms: u32,
-    sec_ncols: u8,
-    sec_cols: [u32; 8],
+    secondaries: Vec<FastSecondary>,
     nfks: u8,
     fks: [FastFk; 4],
     trig: FastTrigInsert,
 }
 
-priv const FD_MAX_COLS: u64 = 32
+priv const FD_MAX_COLS: u64 = 64
 priv const FD_MAX_SECS: u64 = 4
 
 /// Prepared single-row INSERT into a WITHOUT ROWID table with 0..=4 simple secondaries.

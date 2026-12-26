@@ -334,6 +334,14 @@ priv fn record_scan(payload: [u8], need: u64, mut types: Vec<u64>, mut offs: Vec
     bsqlite.internal.record_scan(payload, need, mut types, mut offs)?
 }
 
+/// Decode a spooled tuple using the executor's reusable serial and offset
+/// vectors. The caller clears the value vector before each tuple.
+priv fn decode_tuple(payload: [u8], need: u64, mut rec: Rec, mut vals: Vec<OwnedVal>) fails { Error } {
+    rec_fill(payload, need, mut rec)?
+    let buf = Buf { row: payload, lits: b"", agg: b"" }
+    for i in 0..rec.types.len() { vals.push(owned_of(rec_val(payload, rec, i)?, buf)) }
+}
+
 /// Decodes an already-located 1-byte serial value (`s < 0x80`, `s != 10`, `s != 11`, `off + w <= payload.len`).
 @inline(always)
 priv fn decode_local_val_1b(payload: [u8], s: u8, off: u64, w: u64, affinity: Affinity) -> Val {
