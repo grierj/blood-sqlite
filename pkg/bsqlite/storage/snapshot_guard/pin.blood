@@ -76,7 +76,7 @@ priv fn attach_recover_shm(mut p: Pager, shm: FileRef, size: u64, owns_locks: bo
         try pin_live(fd, .ReadWrite, .Some(p.files.shm_name.clone()))
     }) {
         .Ok(value) => value,
-        .Err(e) => fail e,
+        .Err(e) => { if e is .Busy { p.files.contended = true }; fail e },
     }
     p.lease.guard = .Live(pin)
     p.read_lock_held = true
@@ -119,6 +119,7 @@ priv fn attach_index(mut p: Pager) needs { std.sys.Fs } fails { Error } {
         p.shm_needs_sole_owner = .Some(shm.id)
         if (try guard_prove_main_alone(shm, main, span)) is .Err(e) {
             p.lease.guard = .Watch
+            if e is .Busy { p.files.contended = true }
             fail e
         }
         attach_recover_shm(mut p, shm, size, true)?
@@ -161,6 +162,7 @@ priv fn attach_index(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     let raw = shm.raw
     let span: u64 = GUARD_SQLITE_SHM_DMS - GUARD_WAL_WRITE_LOCK
     match guard_join_shm_dms(p.files, raw, .FileId(shm.id), input_links(p.lease.access))? {
+        .Contended => { p.files.contended = true; fail Error.Busy }
         .FirstOwner => guard_attach_first_index(mut p, shm, main, size, span)?,
         .Live(pin) => {
             p.lease.guard = .Live(pin)

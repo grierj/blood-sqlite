@@ -28,7 +28,13 @@ priv struct Level {
 @derive(Copy)
 priv struct Superseded { priv page: u32, priv slot: u32, priv incarnation: Epoch }
 @derive(Copy, Eq)
-priv enum Transaction { Auto, Explicit, OuterSavepoint }
+priv enum Transaction {
+    Auto,
+    /// Autocommit is off but no snapshot or transaction stack exists yet.
+    Deferred,
+    Explicit,
+    OuterSavepoint,
+}
 priv struct Versions {
     priv tx: Transaction, priv live: Option<Head>, priv heads: Directory,
     priv store: VersionStore, priv levels: Vec<Level>,
@@ -543,9 +549,10 @@ priv fn begin(mut p: Pager, kind: Transaction) fails { Error } {
     set_phase(mut p, .Editing)?
 }
 
-/// A mark saves the live head by value and the schema epoch. O(1)
-/// excluding the name; no page, image or file is touched.
-priv fn push_mark(mut p: Pager, move name: LevelName) -> LevelId fails { Error } {
+/// A mark saves the live head by value and the schema epoch. After the
+/// first pin this is O(1) excluding the name, with no page or file I/O.
+priv fn push_mark(mut p: Pager, move name: LevelName) -> LevelId needs { std.sys.Fs } fails { Error } {
+    if p.edits.tx is .Deferred { pin_deferred_pager(mut p)? }
     let start: Head = if in_read_tx(p) {
         if !(name is .Named) { fail Error.Transaction }
         p.snap.head

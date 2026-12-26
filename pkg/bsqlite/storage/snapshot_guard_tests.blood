@@ -892,8 +892,7 @@ test "guard WAL read, write, and checkpoint recover from aReadMark past mxFrame"
         assert le32(std.sys.Fs.read(shm_path)?.view_of(), GUARD_SHM_MARKS + 4)? == 0xffff
 
         // Commit another frame so PASSIVE advances backfill past a locked stale slot
-        // (> mxFrame): FULL still fails Busy on the read lock, while PASSIVE skips it and
-        // completes backfill without rewriting the slot.
+        // (> mxFrame): FULL and PASSIVE can both complete without rewriting the slot.
         let _ = keeper.exec("PRAGMA user_version = 1")?
         release_read_lock(mut keeper.session.pager)
         let before_locked = std.sys.Fs.read(shm_path)?
@@ -905,7 +904,8 @@ test "guard WAL read, write, and checkpoint recover from aReadMark past mxFrame"
             defer std.sys.close_quiet(move peer)
             assert guard_try_lock(peer, .RangeShared { start: GUARD_WAL_READ_LOCK + 1, len: 1 })?
             guard_write_u32(peer, GUARD_SHM_MARKS + 4, 0xffff)?
-            assert (try checkpoint(mut keeper.session.pager, .Full)) is .Err(.Busy)
+            let full = checkpoint(mut keeper.session.pager, .Full)?
+            assert !full.busy && full.installed == full.log
             assert le32(std.sys.Fs.read(shm_path)?.view_of(), GUARD_SHM_MARKS + 4)? == 0xffff
             let lp_res = checkpoint(mut keeper.session.pager, .Passive)?
             assert lp_res.log == mx_locked.to_u64().to_i64() && lp_res.installed == lp_res.log

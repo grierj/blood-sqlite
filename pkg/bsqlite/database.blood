@@ -22,10 +22,21 @@ pub linear struct Database {
     priv shm_tried: Option<std.sys.FileId> = .None,
 }
 
+/// Resolve a final link once, before choosing a lock mode or deriving sidecar
+/// names. Fs.resolve also preserves a missing tail for lazy creation.
+priv fn link_target(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    if until_nul(path).len() != path.len() { fail Error.Io }
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        e => { if e.kind is .NotFound { return path.clone() }; fail io_to_err(e) }
+    }
+    if !(st.kind is .Symlink) { return path.clone() }
+    try { std.sys.Fs.resolve(path)? } catch { e => fail io_to_err(e) }
+}
+
 /// Open a read-only database supplying a per-connection `SipKey` `key` for
 /// keyed query hash tables.
-pub fn Database.open_with_key(path: str, key: std.crypto.SipKey) -> Database needs { std.sys.Fs } fails { Error } {
-    let pager = Pager.open(path)?
+pub fn Database.open_with_key(path: str, key: std.crypto.SipKey, open_wait: std.time.Duration = std.time.millis(250)) -> Database needs { std.sys.Fs } fails { Error } {
+    let pager = Pager.open(path, open_wait)?
     let db = Database { session: read_session_with_key(move pager, key)?, reads: [] }
     sync_shm_map(mut db)
     db
@@ -33,8 +44,11 @@ pub fn Database.open_with_key(path: str, key: std.crypto.SipKey) -> Database nee
 
 /// Open a read-only database. Uses an all-zero hash key; for untrusted data, call
 /// `Database.open_with_key` with `std.crypto.SipKey.random()`.
-pub fn Database.open(path: str) -> Database needs { std.sys.Fs } fails { Error } {
-    Database.open_with_key(path, default_hash_key())?
+///
+/// Every `Database.open*` takes `open_wait`: how long to keep asking while peers
+/// that are opening or committing are in the way. Zero makes one attempt.
+pub fn Database.open(path: str, open_wait: std.time.Duration = std.time.millis(250)) -> Database needs { std.sys.Fs } fails { Error } {
+    Database.open_with_key(path, default_hash_key(), open_wait)?
 }
 
 /// Create missing parent directories of `path` so database publication and
@@ -65,9 +79,9 @@ priv fn ensure_parent_dir(path: str, flavor: std.path.PathFlavor) -> str needs {
     parent
 }
 
-priv fn open_writer_in(path: str, scratch: str, trusted: bool, key: std.crypto.SipKey) -> Database needs { std.sys.Fs } fails { Error } {
+priv fn open_writer_in(path: str, scratch: str, trusted: bool, key: std.crypto.SipKey, wait_ns: u64) -> Database needs { std.sys.Fs } fails { Error } {
     if until_nul(scratch).len() != scratch.len() { fail Error.Usage }
-    let session = if trusted { write_session_trusted_with_key(path, scratch, key)? } else { write_session_with_key(path, scratch, key)? }
+    let session = if trusted { write_session_trusted_with_key(path, scratch, key, wait_ns)? } else { write_session_with_key(path, scratch, key, wait_ns)? }
     session.boundary = .Statement
     let db = Database { session, reads: [] }
     sync_shm_map(mut db)
@@ -76,23 +90,23 @@ priv fn open_writer_in(path: str, scratch: str, trusted: bool, key: std.crypto.S
 
 /// Same as `Database.open_writer`, supplying a per-connection `SipKey` `key`
 /// for keyed query hash tables.
-pub fn Database.open_writer_with_key(path: str, scratch: str, key: std.crypto.SipKey) -> Database needs { std.sys.Fs } fails { Error } {
-    open_writer_in(path, scratch, false, key)?
+pub fn Database.open_writer_with_key(path: str, scratch: str, key: std.crypto.SipKey, open_wait: std.time.Duration = std.time.millis(250)) -> Database needs { std.sys.Fs } fails { Error } {
+    open_writer_in(link_target(path)?, scratch, false, key, open_wait_ns(open_wait))?
 }
 
 /// Acquire and prove once, before accepting SQL. Empty scratch selects
 /// the database parent. A missing database stays virtual until publication.
 /// Uses an all-zero hash key; for untrusted data, call `Database.open_writer_with_key`
 /// with `std.crypto.SipKey.random()`.
-pub fn Database.open_writer(path: str, scratch: str) -> Database needs { std.sys.Fs } fails { Error } {
-    Database.open_writer_with_key(path, scratch, default_hash_key())?
+pub fn Database.open_writer(path: str, scratch: str, open_wait: std.time.Duration = std.time.millis(250)) -> Database needs { std.sys.Fs } fails { Error } {
+    Database.open_writer_with_key(path, scratch, default_hash_key(), open_wait)?
 }
 
 /// Same as `Database.open_writer_trusted`, supplying a per-connection `SipKey`
 /// `key` for keyed query hash tables. Strictly for caller-vouched local
 /// databases; never use on untrusted or attacker-controlled files.
-pub fn Database.open_writer_trusted_with_key(path: str, scratch: str, key: std.crypto.SipKey) -> Database needs { std.sys.Fs } fails { Error } {
-    open_writer_in(path, scratch, true, key)?
+pub fn Database.open_writer_trusted_with_key(path: str, scratch: str, key: std.crypto.SipKey, open_wait: std.time.Duration = std.time.millis(250)) -> Database needs { std.sys.Fs } fails { Error } {
+    open_writer_in(link_target(path)?, scratch, true, key, open_wait_ns(open_wait))?
 }
 
 /// Acquire a writer for a caller-vouched local database without running the
@@ -112,40 +126,41 @@ pub fn Database.open_writer_trusted_with_key(path: str, scratch: str, key: std.c
 /// `Database.open_writer` (full writer admission) when full freelist and
 /// page-ownership verification is required. Uses an all-zero hash key;
 /// `Database.open_writer_trusted_with_key` takes your own.
-pub fn Database.open_writer_trusted(path: str, scratch: str) -> Database needs { std.sys.Fs } fails { Error } {
-    Database.open_writer_trusted_with_key(path, scratch, default_hash_key())?
+pub fn Database.open_writer_trusted(path: str, scratch: str, open_wait: std.time.Duration = std.time.millis(250)) -> Database needs { std.sys.Fs } fails { Error } {
+    Database.open_writer_trusted_with_key(path, scratch, default_hash_key(), open_wait)?
 }
 
-priv fn open_rw_in(path: str, trusted: bool, key: std.crypto.SipKey) -> Database needs { std.sys.Fs } fails { Error } {
+priv fn open_rw_in(path: str, trusted: bool, key: std.crypto.SipKey, wait_ns: u64) -> Database needs { std.sys.Fs } fails { Error } {
     let flavor = std.path.host_flavor()
     if path.len() == 0 || until_nul(path).len() != path.len() ||
         std.path.is_sep_in(flavor, path.byte(path.len() - 1)) ||
         std.path.file_name_view_in(flavor, path) is .None {
         fail Error.Io
     }
-    let scratch = ensure_parent_dir(path, flavor)?
-    open_writer_in(path, scratch, trusted, key)?
+    let file = link_target(path)?
+    let scratch = ensure_parent_dir(file, flavor)?
+    open_writer_in(file, scratch, trusted, key, wait_ns)?
 }
 
 /// Same as `Database.open_rw`, supplying a per-connection `SipKey` `key` for
 /// keyed query hash tables.
-pub fn Database.open_rw_with_key(path: str, key: std.crypto.SipKey) -> Database needs { std.sys.Fs } fails { Error } {
-    open_rw_in(path, false, key)?
+pub fn Database.open_rw_with_key(path: str, key: std.crypto.SipKey, open_wait: std.time.Duration = std.time.millis(250)) -> Database needs { std.sys.Fs } fails { Error } {
+    open_rw_in(path, false, key, open_wait_ns(open_wait))?
 }
 
 /// Open (or create lazily on first commit) a writable database using its parent
 /// directory for any temporary spill files, creating missing parent directories
 /// automatically. Uses an all-zero hash key; for untrusted data, call
 /// `Database.open_rw_with_key` with `std.crypto.SipKey.random()`.
-pub fn Database.open_rw(path: str) -> Database needs { std.sys.Fs } fails { Error } {
-    Database.open_rw_with_key(path, default_hash_key())?
+pub fn Database.open_rw(path: str, open_wait: std.time.Duration = std.time.millis(250)) -> Database needs { std.sys.Fs } fails { Error } {
+    Database.open_rw_with_key(path, default_hash_key(), open_wait)?
 }
 
 /// Same as `Database.open_rw_trusted`, supplying a per-connection `SipKey`
 /// `key` for keyed query hash tables. Strictly for caller-vouched local
 /// databases; never use on untrusted or attacker-controlled files.
-pub fn Database.open_rw_trusted_with_key(path: str, key: std.crypto.SipKey) -> Database needs { std.sys.Fs } fails { Error } {
-    open_rw_in(path, true, key)?
+pub fn Database.open_rw_trusted_with_key(path: str, key: std.crypto.SipKey, open_wait: std.time.Duration = std.time.millis(250)) -> Database needs { std.sys.Fs } fails { Error } {
+    open_rw_in(path, true, key, open_wait_ns(open_wait))?
 }
 
 /// Open (or create lazily on first commit) a writable database for a
@@ -156,8 +171,8 @@ pub fn Database.open_rw_trusted_with_key(path: str, key: std.crypto.SipKey) -> D
 /// consistent with their tables. Strictly for caller-vouched local databases;
 /// never use on untrusted or attacker-controlled files. Uses an all-zero hash key;
 /// `Database.open_rw_trusted_with_key` takes your own.
-pub fn Database.open_rw_trusted(path: str) -> Database needs { std.sys.Fs } fails { Error } {
-    Database.open_rw_trusted_with_key(path, default_hash_key())?
+pub fn Database.open_rw_trusted(path: str, open_wait: std.time.Duration = std.time.millis(250)) -> Database needs { std.sys.Fs } fails { Error } {
+    Database.open_rw_trusted_with_key(path, default_hash_key(), open_wait)?
 }
 
 priv fn close_database_with(move db: Database, mode: WalClose) needs { std.sys.Fs } {
@@ -284,12 +299,16 @@ priv fn db_check_lease(db: Database) needs { std.sys.Fs } fails { Error } {
     else { watch_lease(db.session.pager)? }
 }
 
-priv fn db_check_active_entry(mut db: Database) needs { std.sys.Fs } fails { Error } {
+priv fn db_check_active_entry(mut db: Database, script: bool = false) needs { std.sys.Fs } fails { Error } {
     if db_synthetic_busy(db) { db.session.pager.err_primary = ABI_BUSY; fail Error.Busy }
     if db.active_readers != 0 || db.active_writer != 0 {
         if db.session.pager.phase is .Poisoned { fail Error.Io }
         if !catalog_current(db.session) { db.session.pager.err_primary = ABI_BUSY; fail Error.Busy }
     }
+    // Script statements prove their own absent leases. ROLLBACK must
+    // remain available even when a peer has won the creation race.
+    if script && db.session.pager.lease.guard is .Absent { return }
+    attach_created_main(mut db.session.pager)?
     db_check_lease(db)?
 }
 
@@ -317,8 +336,10 @@ priv fn step_idle(mut db: Database, plan: PreparedSql) needs { std.sys.Fs } fail
         if !catalog_current(db.session) { db.session.pager.err_primary = ABI_BUSY; fail Error.Busy }
     }
     if writes && plan.body is .Data && plan.columns.len() == 0 && pinned_rollback_edit(db.session.pager) { return }
+    if plan.body is .Command(.Rollback) && db.session.pager.lease.guard is .Absent { return }
+    attach_created_main(mut db.session.pager)?
     db_check_lease(db)?
-    if writes && !db.session.pager.tx_write_lock && !(db.session.pager.lease.scope is .PrivateVolume) {
+    if writes && !(plan.body is .Schema) && !db.session.pager.tx_write_lock && !(db.session.pager.lease.scope is .PrivateVolume) {
         // An automatic write takes its uncontended write lock here, and that
         // proof serves step_checked; a contended one proves the names now and
         // again once its wait ends.
@@ -333,7 +354,7 @@ priv fn step_idle(mut db: Database, plan: PreparedSql) needs { std.sys.Fs } fail
 pub fn Database.exec(mut db: Database, sql: str) -> Outcome needs { std.sys.Fs } fails { Error } {
     errdefer signal_poison(mut db)
     clear_statement_error(mut db.session)
-    db_check_active_entry(mut db)?
+    db_check_active_entry(mut db, true)?
     // A script may write: an EXCLUSIVE WAL lease proves its names first.
     if exclusive_wal(db.session.pager) { check_lease(db.session.pager)? }
     if until_nul(sql).len() != sql.len() { fail Error.Usage }
@@ -341,6 +362,7 @@ pub fn Database.exec(mut db: Database, sql: str) -> Outcome needs { std.sys.Fs }
     // A script may switch journal modes before a later statement fails.
     defer sync_shm_map(mut db)
     let done = run_statements(mut db.session, sql, false, mut out)?
+    attach_created_main(mut db.session.pager)?
     if !windows_wal_statement_pinned(db.session.pager) { check_lease(db.session.pager)? }
     let res = done
     res.changes = db.session.pager.sql.changes
@@ -688,11 +710,13 @@ priv fn direct_read(mut p: Pager, schema: Schema, d: DirectRead, values: [OwnedV
 }
 
 priv fn typed_query(mut db: Database, sql: str, params: [OwnedVal], mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
-    ensure_fresh_session_in(mut db.session, db.shm.view_linear())?
+    if !(db.session.pager.edits.tx is .Deferred && deferred_local(sql)) {
+        ensure_fresh_session_in(mut db.session, db.shm.view_linear())?
+    }
     if db.session.facts.repair_only { fail Error.Corrupt }
     fts_flush(mut db.session)?
     if db.session.pager.files.shm is .Some && db.shm.is_empty_linear() && db.shm_tried is .None { sync_shm_map(mut db) }
-    fresh_catalog(mut db.session)?
+    snapshot_catalog(mut db.session)?
     let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
     if db.session.frame_owner == 0 && db.session.pager.fast_paths && db.reads.len() > 0 && db.reads[0].stamp == schema_stamp(db.session) && db.reads[0].sql == sql &&
         db.reads[0].arity.to_u64() == params.len {
@@ -797,11 +821,13 @@ pub fn Database.write_tsv_params(mut db: Database, sql: str, params: [OwnedVal],
             release_session_locks(mut db.session)
         }
     }
-    ensure_fresh_session_in(mut db.session, db.shm.view_linear())?
+    if !(db.session.pager.edits.tx is .Deferred && deferred_local(sql)) {
+        ensure_fresh_session_in(mut db.session, db.shm.view_linear())?
+    }
     if db.session.facts.repair_only { fail Error.Corrupt }
     fts_flush(mut db.session)?
     if db.session.pager.files.shm is .Some && db.shm.is_empty_linear() && db.shm_tried is .None { sync_shm_map(mut db) }
-    fresh_catalog(mut db.session)?
+    snapshot_catalog(mut db.session)?
     let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
     let rows: Relation = relation()
     let out = Output.memory()

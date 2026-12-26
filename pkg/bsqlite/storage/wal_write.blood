@@ -12,7 +12,7 @@ namespace bsqlite;
 @derive(Copy, Eq)
 priv enum LogUse { Append, Keep, Retire }
 @derive(Copy)
-priv struct CheckpointResult { pub log: i64, pub installed: i64 }
+priv struct CheckpointResult { pub log: i64, pub installed: i64, pub busy: bool = false }
 
 /// Whole strides staged per WAL write: bounded, independent of the batch.
 priv const WW_BATCH_FRAMES: u64 = 64

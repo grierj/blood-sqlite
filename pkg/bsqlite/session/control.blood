@@ -114,17 +114,21 @@ priv fn empty_evidence_for(trusted: bool) -> Evidence {
     facts
 }
 
-priv fn write_session_in(path: str, scratch: str, trusted: bool, hash_key: std.crypto.SipKey) -> Session needs { std.sys.Fs } fails { Error } {
+priv fn write_session_in(
+    path: str, scratch: str, trusted: bool, hash_key: std.crypto.SipKey, wait_ns: u64 = OPEN_WAIT_NS,
+) -> Session needs { std.sys.Fs } fails { Error } {
     let is_wal: bool = main_is_wal(path)
     if shared_wal_supported() && is_wal {
-        return writer_session_in(acquire(path, .SharedWriter, scratch)?, trusted, hash_key)?
+        return writer_session_in(acquire(path, .SharedWriter, scratch, wait_ns)?, trusted, hash_key)?
     }
-    writer_session_in(acquire_in(path, .Exclusive, scratch, !is_wal && rollback_dynamic_supported())?, trusted, hash_key)?
+    writer_session_in(acquire_in(path, .Exclusive, scratch, !is_wal && rollback_dynamic_supported(), wait_ns)?, trusted, hash_key)?
 }
 
 /// Same as `write_session`, seeding the session with `hash_key`.
-priv fn write_session_with_key(path: str, scratch: str, hash_key: std.crypto.SipKey) -> Session needs { std.sys.Fs } fails { Error } {
-    write_session_in(path, scratch, false, hash_key)?
+priv fn write_session_with_key(
+    path: str, scratch: str, hash_key: std.crypto.SipKey, wait_ns: u64 = OPEN_WAIT_NS,
+) -> Session needs { std.sys.Fs } fails { Error } {
+    write_session_in(path, scratch, false, hash_key, wait_ns)?
 }
 
 /// A writer proves the snapshot before its first statement. An existing WAL
@@ -137,9 +141,11 @@ priv fn write_session(path: str, scratch: str) -> Session needs { std.sys.Fs } f
 }
 
 /// Same as `write_session_trusted`, seeding the session with `hash_key`.
-priv fn write_session_trusted_with_key(path: str, scratch: str, hash_key: std.crypto.SipKey) -> Session needs { std.sys.Fs } fails { Error } {
+priv fn write_session_trusted_with_key(
+    path: str, scratch: str, hash_key: std.crypto.SipKey, wait_ns: u64 = OPEN_WAIT_NS,
+) -> Session needs { std.sys.Fs } fails { Error } {
     if until_nul(scratch).len() != scratch.len() { fail Error.Usage }
-    write_session_in(path, scratch, true, hash_key)?
+    write_session_in(path, scratch, true, hash_key, wait_ns)?
 }
 
 /// Acquire a writer session without a full-database B-tree/freelist admission walk.
@@ -202,6 +208,13 @@ priv fn catalog_current(s: Session) -> bool {
 /// The catalog matches the live schema epoch, reloading it if a change,
 /// publication or rollback has moved the epoch since it was read.
 priv fn fresh_catalog(mut s: Session) needs { std.sys.Fs } fails { Error } {
+    if s.pager.edits.tx is .Deferred { ensure_fresh_session(mut s)? }
+    snapshot_catalog(mut s)?
+}
+
+/// Binding a prepared statement or evaluating a constant expression can use
+/// the catalog of the selected snapshot without starting a read transaction.
+priv fn snapshot_catalog(mut s: Session) needs { std.sys.Fs } fails { Error } {
     if catalog_current(s) { return }
     let cat = if writer_access(s.pager.lease.access) { ss_writer_catalog_with_key(mut s.pager, s.hash_key)? } else { read_catalog_with_key(mut s.pager, .Current, s.hash_key)? }
     s.catalog = .Some(cat)
@@ -242,10 +255,10 @@ priv fn refresh_session_state(mut s: Session, access: Access, changed: bool) nee
 
 /// Reload an idle reader or shared writer after another connection publishes.
 /// Acquires a statement read mark; the statement boundary releases it.
-priv fn ensure_fresh_session(mut s: Session) needs { std.sys.Fs } fails { Error } {
+priv fn ensure_fresh_session(mut s: Session, write: bool = false) needs { std.sys.Fs } fails { Error } {
     let none = no_shm_maps()
     defer drop_shm_maps(move none)
-    ensure_fresh_session_in(mut s, none.view_linear())?
+    ensure_fresh_session_in(mut s, none.view_linear(), write)?
 }
 
 /// `ensure_fresh_session`, sampling the index through `maps` when it is a live
@@ -391,7 +404,27 @@ priv fn ensure_rollback_write_in(mut s: Session, maps: [ShmMap]) needs { std.sys
     }
 }
 
-priv fn ensure_fresh_session_in(mut s: Session, maps: [ShmMap]) needs { std.sys.Fs } fails { Error } {
+/// BEGIN alone owns no snapshot. A first write waits for its writer lock
+/// before refreshing, so a commit during that wait is part of the new view.
+/// A failed lock attempt leaves the transaction deferred and retryable.
+priv fn ensure_fresh_session_in(mut s: Session, maps: [ShmMap], write: bool = false) needs { std.sys.Fs } fails { Error } {
+    if !(s.pager.edits.tx is .Deferred) { return refresh_idle_session(mut s, maps)? }
+    s.pager.edits.tx = .Auto
+    errdefer {
+        release_session_locks(mut s)
+        s.pager.edits.tx = .Deferred
+    }
+    if write && writer_access(s.pager.lease.access) && is_rollback_dynamic(s.pager) {
+        ensure_rollback_write_in(mut s, maps)?
+    } else {
+        if write && s.pager.lease.access is .SharedWriter { acquire_wal_write_lock(mut s.pager)? }
+        refresh_idle_session(mut s, maps)?
+    }
+    if !s.pager.tx_write_lock { arm_deferred_snapshot(mut s.pager)? }
+    begin_session(mut s, .Explicit)?
+}
+
+priv fn refresh_idle_session(mut s: Session, maps: [ShmMap]) needs { std.sys.Fs } fails { Error } {
     if in_transaction(s.pager) { return }
     if is_rollback_dynamic(s.pager) && s.pager.files.main is .Some {
         if !(s.pager.main_lock is .None) { return }
@@ -442,6 +475,11 @@ priv fn ensure_fresh_session_in(mut s: Session, maps: [ShmMap]) needs { std.sys.
 priv fn begin_session(mut s: Session, kind: Transaction) fails { Error } {
     if s.facts.repair_only { fail Error.Corrupt }
     begin(mut s.pager, kind)?
+    if s.insert.mark is .Some(m) && m.levels == 0 {
+        let edge = m
+        edge.levels = 1
+        s.insert.mark = .Some(edge)
+    }
     s.rollback_coverage.slots.clear()
     if !(kind is .Auto) && vs_proven(s.pager) {
         s.rollback_coverage.snapshot = s.pager.snap.id
@@ -453,7 +491,8 @@ priv fn begin_session(mut s: Session, kind: Transaction) fails { Error } {
     if s.rules.foreign_keys { debt_mark(mut s.rules.log, LevelId { raw: 0 }) }
 }
 
-priv fn mark_session(mut s: Session, move name: LevelName) -> LevelId fails { Error } {
+priv fn mark_session(mut s: Session, move name: LevelName) -> LevelId needs { std.sys.Fs } fails { Error } {
+    if s.pager.edits.tx is .Deferred { ensure_fresh_session(mut s)? }
     let level = push_mark(mut s.pager, move name)?
     if s.rules.foreign_keys { debt_mark(mut s.rules.log, level) }
     level
@@ -564,6 +603,14 @@ priv fn commit_session_after(mut s: Session, proof: NameProof) needs { std.sys.F
         abort_pager_keep_read(mut s)?
         finish_rules_with_key(mut s.rules, s.hash_key)
         return
+    }
+    // Claim the initial name before sealing. O_EXCL can lose to a peer
+    // without any publication, so the loser can still unwind normally.
+    if s.pager.lease.guard is .Absent && s.pager.edits.live != .Some(s.pager.snap.head) {
+        if (try uj_ensure_main(mut s.pager)) is .Err(e) {
+            if s.pager.edits.tx is .Auto { abort_session(mut s)? }
+            fail e
+        }
     }
     let mark = mark_restamp(s)
     let before_mutation = s.pager.mutation

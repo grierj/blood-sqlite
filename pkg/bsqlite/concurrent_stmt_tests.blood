@@ -254,7 +254,7 @@ test "concurrent: WAL read-mark stays pinned across sibling finish, local commit
             assert c1.active_readers == 1 && c1.session.pager.read_lock_held && !c1.session.pager.tx_write_lock
             assert cs_query_int(mut c1, "SELECT count(*) FROM log")? == 1
             // Another connection attempting TRUNCATE checkpoint is blocked while s1 is active.
-            assert (try c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(.Busy)
+            assert wc_checkpoint(mut c2, "PRAGMA wal_checkpoint(TRUNCATE)")?.0 == 1
             // Another connection commits a new row; c1's own autocommit write while s1 is
             // pinned to the older snapshot must fail Busy with EXT_BUSY_SNAPSHOT.
             let _ = c2.exec("INSERT INTO log(k, tag) VALUES(99, 'from_c2')")?
@@ -488,7 +488,7 @@ test "concurrent: explicit BEGIN (DEFERRED and IMMEDIATE) with COMMIT and ROLLBA
             assert !in_transaction(c1.session.pager)
             assert !c1.session.pager.tx_write_lock
             assert c1.active_readers == 1 && c1.session.pager.read_lock_held
-            assert (try c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(.Busy)
+            assert wc_checkpoint(mut c2, "PRAGMA wal_checkpoint(TRUNCATE)")?.0 == 1
             assert s2.step(mut c1)? == .Row && cs_int(s2, 0)? == 12
             assert s2.step(mut c1)? == .Done
             assert !c1.session.pager.read_lock_held
@@ -510,7 +510,7 @@ test "concurrent: explicit BEGIN (DEFERRED and IMMEDIATE) with COMMIT and ROLLBA
             let _ = ro.exec("COMMIT")?
             assert !in_transaction(ro.session.pager)
             assert ro.active_readers == 1 && ro.session.pager.read_lock_held
-            assert (try c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(.Busy)
+            assert wc_checkpoint(mut c2, "PRAGMA wal_checkpoint(TRUNCATE)")?.0 == 1
             rs.reset(mut ro)?
             assert !ro.session.pager.read_lock_held
             let _ = c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
@@ -768,7 +768,7 @@ test "concurrent: parked mutating PRAGMA preserves WAL read-mark and snapshot un
             assert c1.session.pager.read_lock_held
             assert (try c1.exec("SELECT count(*) FROM t")) is .Ok
             assert c1.session.pager.read_lock_held
-            assert (try c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(.Busy)
+            assert wc_checkpoint(mut c2, "PRAGMA wal_checkpoint(TRUNCATE)")?.0 == 1
 
             // Once the parked PRAGMA finishes, the read-mark drops and c1 sees row 6.
             assert prag.step(mut c1)? == .Done
@@ -832,7 +832,7 @@ test "concurrent: BEGIN IMMEDIATE RAISE(ROLLBACK) pins WAL read-mark before drop
             assert c1.session.pager.read_lock_held
             // Catalog stayed current after abort (B4) and peer TRUNCATE stays blocked (B3).
             assert cs_query_int(mut c1, "SELECT count(*) FROM t")? == 5
-            assert (try c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(.Busy)
+            assert wc_checkpoint(mut c2, "PRAGMA wal_checkpoint(TRUNCATE)")?.0 == 1
             let count = 1i64
             while s.step(mut c1)? == .Row { count += 1 }
             assert count == 5
@@ -1021,7 +1021,7 @@ test "concurrent: Database.close with active SELECT and RETURNING releases WAL l
         }
         let stepped = try s.step(mut c1)
         let blocked = stepped is .Ok && c1.active_readers == 1 && c1.session.pager.read_lock_held &&
-            (try c2.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(.Busy)
+            (try wc_checkpoint(mut c2, "PRAGMA wal_checkpoint(TRUNCATE)")) is .Ok((1, _, _))
         Database.close(move c1)
         release_statement(move s)
         if stepped is .Err(e) { fail e }
@@ -1455,7 +1455,7 @@ test "concurrent: pin_before_release_write and ensure_fresh_session verify pin.p
 
             let _ = c1.exec("COMMIT")?
             assert !c1.session.pager.tx_write_lock && c1.session.pager.read_lock_held
-            assert (try peer.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(.Busy)
+            assert wc_checkpoint(mut peer, "PRAGMA wal_checkpoint(TRUNCATE)")?.0 == 1
             s.reset(mut c1)?
         }
         let fs = cs_finish(move s, mut c1)

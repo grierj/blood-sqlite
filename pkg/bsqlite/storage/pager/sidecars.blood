@@ -189,6 +189,17 @@ priv fn probe_rollback_locked(mut p: Pager, main: FileRef, want_exclusive: bool)
     .Reload(RollbackReload { journal, wal, shm, is_now_wal })
 }
 
+/// An absent lease has no main identity to preserve. Admit the first real
+/// name, then let the ordinary locked refresh prove its header and sidecars.
+/// Never replace a descriptor or rebase private edits onto a peer's file.
+priv fn attach_created_main(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    if !(p.lease.guard is .Absent) || !is_rollback_dynamic(p) ||
+        !(p.phase is .Snapshot) || p.edits.levels.len() != 0 { return }
+    let .Some(st) = regular_stat(p.files.path)? else { return }
+    p.files.main = .Some(guard_open_main(p.files.path, p.lease.access, st)?)
+    p.lease.guard = .Watch
+}
+
 /// Acquire the rollback-mode main lock (or upgrade Shared -> Exclusive) and,
 /// when newly acquired from idle, prove main's identity and check whether a
 /// peer committed, left a hot journal, or switched the database to WAL mode.
@@ -285,6 +296,11 @@ priv fn refresh_rollback_pager(mut p: Pager, want_exclusive: bool) -> bool needs
                     }
                     attach_index(mut p)?
                     if next_access is .SharedWriter && !(p.lease.guard is .Live) { fail Error.Busy }
+                    // Do not discard the rollback snapshot if the pin already
+                    // names committed frames in a log we have yet to open.
+                    if p.files.wal is .None && p.lease.guard is .Live(pin) && pin.published.end != 0 {
+                        fail Error.Busy
+                    }
                     if p.lease.guard is .Watch {
                         // A reader unable to create the index stays in Watch. Verify no
                         // index appeared and hold the exclusive main range inside the
@@ -372,7 +388,10 @@ priv fn refresh_rollback_pager(mut p: Pager, want_exclusive: bool) -> bool needs
             p.main_lock = if wal_watch_excl { .Exclusive } else { .None }
             p.read_lock_held = p.lease.guard is .Live
             reload_snapshot(mut p, next_access)?
-            check_lease_names(p)?
+            // A live peer can create the first log after the header read.
+            // Attach it under the same identity and link checks as refresh.
+            adopt_live_wal_sidecar(mut p)?
+            check_lease_names_allow_new_wal(p)?
             if wal_watch_excl {
                 if !guard_try_slot(main.raw, .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })? {
                     fail Error.Io
@@ -390,6 +409,12 @@ priv fn refresh_rollback_pager(mut p: Pager, want_exclusive: bool) -> bool needs
     }
     if loaded is .Err(e) {
         p.wal_token = .None
+        if e is .Busy && p.phase is .Snapshot && p.lease.guard is .Live {
+            // The new lease is complete. Forget its token so the next
+            // statement must pin and reload before it can use this view.
+            release_tx_locks(mut p)
+            fail e
+        }
         p.phase = .Poisoned
         p.lock_exclusive_mode = false
         release_tx_locks(mut p)
@@ -509,13 +534,49 @@ priv fn refresh_writer_locked_in(mut p: Pager, maps: [ShmMap]) -> bool needs { s
     true
 }
 
-priv fn acquire(path: str, access: Access, scratch: str) -> Pager needs { std.sys.Fs } fails { Error } {
-    acquire_in(path, access, scratch, false)?
+priv fn acquire(path: str, access: Access, scratch: str, wait_ns: u64 = OPEN_WAIT_NS) -> Pager needs { std.sys.Fs } fails { Error } {
+    acquire_in(path, access, scratch, false, wait_ns)?
 }
 
-priv fn acquire_in(path: str, access: Access, scratch: str, shared_open: bool) -> Pager needs { std.sys.Fs } fails { Error } {
+/// The default `open_wait`: how long an open keeps asking while peers that are
+/// opening or committing are in the way.
+priv const OPEN_WAIT_NS: u64 = 250_000_000
+
+/// An `open_wait` in nanoseconds; zero and below mean one attempt.
+priv fn open_wait_ns(open_wait: std.time.Duration) -> u64 {
+    if open_wait.ns <= 0 { return 0 }
+    open_wait.ns.to_u64()
+}
+
+/// `acquire_once` again after a collision with a peer, from the start, so no
+/// lock is held while this opener sleeps. Any other refusal is returned at once.
+priv fn acquire_in(
+    path: str, access: Access, scratch: str, shared_open: bool, wait_ns: u64 = OPEN_WAIT_NS,
+) -> Pager needs { std.sys.Fs } fails { Error } {
+    let begun = std.perf.now_ns()
+    let deadline = begun + std.num.min(wait_ns, std.u64.MAX - begun)
+    let nap: u64 = GUARD_WAIT_MIN_NS
+    loop {
+        let contended = false
+        match (try acquire_once(path, access, scratch, shared_open, mut contended)) {
+            .Ok(p) => return p,
+            .Err(e) => {
+                let now = std.perf.now_ns()
+                if !contended || now >= deadline { fail e }
+                // The clock's low bits keep two openers from colliding in step.
+                guard_backoff_sleep(std.num.min(deadline - now, nap / 2 + now % nap))
+                nap = std.num.min(nap * 2, GUARD_WAIT_MAX_NS)
+            }
+        }
+    }
+}
+
+priv fn acquire_once(
+    path: str, access: Access, scratch: str, shared_open: bool, mut contended: bool,
+) -> Pager needs { std.sys.Fs } fails { Error } {
     let p = opening_pager(path, access, scratch)?
     errdefer Pager.close(move p)
+    errdefer contended = p.files.contended
     let (guard, held) = pin_files_in(mut p.files, access, shared_open)?
     p.lease.guard = guard
     p.main_lock = held
@@ -539,8 +600,9 @@ priv fn enable_rollback_dynamic(mut p: Pager) {
     }
 }
 
-pub fn Pager.open(path: str) -> Pager needs { std.sys.Fs } fails { Error } {
-    let p = acquire(path, .Reader, "")?
+/// `open_wait` is the same as in `Database.open`.
+pub fn Pager.open(path: str, open_wait: std.time.Duration = std.time.millis(250)) -> Pager needs { std.sys.Fs } fails { Error } {
+    let p = acquire(link_target(path)?, .Reader, "", open_wait_ns(open_wait))?
     // Direct open requires an existing name. A script may explicitly
     // acquire a virtual snapshot instead.
     if p.lease.guard is .Absent {
@@ -688,8 +750,31 @@ priv fn fetch_miss(mut p: Pager, id: PageId, at: VisibilityAt, hint: ReadHint, g
     fetch_miss_mode(mut p, id, at, hint, gen, false)?
 }
 
+/// Direct pager callers have already selected a page by number. Refuse
+/// their request if the first pin moved that snapshot. SQL instead refreshes
+/// the catalog and resolves page numbers after acquiring its snapshot.
+priv fn pin_deferred_pager(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    p.edits.tx = .Auto
+    errdefer {
+        release_tx_locks(mut p)
+        p.edits.tx = .Deferred
+    }
+    let deadline = guard_deadline(p)
+    if is_rollback_dynamic(p) && p.main_lock is .None && p.files.main is .Some(main) {
+        let file = main
+        acquire_rollback_from_idle(mut p, file, false, deadline)?
+        if !(probe_rollback_locked(mut p, file, false)? is .Unchanged) { fail Error.Busy }
+    } else if p.lease.guard is .Live {
+        repin_live_until(mut p, deadline)?
+        if !has_matching_read_pin(p) { fail Error.Busy }
+    }
+    arm_deferred_snapshot(mut p)?
+    begin(mut p, .Explicit)?
+}
+
 @inline
 priv fn fetch(mut p: Pager, id: PageId, at: VisibilityAt, hint: ReadHint) -> Ticket needs { std.sys.Fs } fails { Error } {
+    if p.edits.tx is .Deferred { pin_deferred_pager(mut p)? }
     let gen = 0u64
     let record_edit = false
     if at is .Current {

@@ -1,0 +1,301 @@
+namespace bsqlite
+
+test "a database behind a symbolic link opens, and its sidecars stand beside the real file" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("open-symlink")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        std.sys.Fs.create_dir("$root/real")?
+        std.sys.Fs.symlink("real/app.db", "$root/link.db")?
+        {
+            // The link leads to no file yet: the first commit makes it.
+            let db = Database.open_rw("$root/link.db")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x INT); INSERT INTO t VALUES(9)")?
+            assert std.sys.Fs.exists("$root/real/app.db-wal")?
+            assert std.sys.Fs.exists("$root/real/app.db-shm")?
+            assert !std.sys.Fs.exists("$root/link.db-wal")?
+            assert !std.sys.Fs.exists("$root/link.db-shm")?
+            let real = Database.open("$root/real/app.db")?
+            defer Database.close(move real)
+            assert wc_int(mut real, "SELECT x FROM t")? == 9
+        }
+        assert std.sys.Fs.lstat("$root/link.db")?.kind is .Symlink
+        let db = Database.open("$root/link.db")?
+        defer Database.close(move db)
+        assert db.query("SELECT x FROM t")?.rows.len() == 1
+    }
+}
+
+priv layer WcWalAppearsFs: std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at == 0u64 && len == DB_HEADER_LEN {
+            let name = if std.sys.Fs.exists("/probed")? { "/db-wal" } else { "/probed" }
+            if !std.sys.Fs.exists(name)? { std.sys.Fs.write(name, [])? }
+        }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "wal concurrency: a log created while joining a WAL switch" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let peer = Database.open_writer("/db", "/")?
+        defer Database.close(move peer)
+        let _ = peer.exec("PRAGMA journal_mode=DELETE")?
+        let db = Database.open_writer("/db", "/")?
+        defer Database.close(move db)
+        let _ = wc_int(mut db, "SELECT count(*) FROM t")?
+        let _ = peer.exec("PRAGMA journal_mode=WAL")?
+        provide { WcWalAppearsFs } { let _ = try wc_int(mut db, "SELECT count(*) FROM t") }
+        assert (try wc_int(mut db, "SELECT count(*) FROM t")) is .Ok(2)
+    }
+}
+
+test "no-op DDL checks the refreshed schema without competing for WAL write access" {
+    provide { std.sys.MemFs } {
+        let a = Database.open_rw("/db")?
+        defer Database.close(move a)
+        let _ = a.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(n INTEGER); CREATE INDEX i ON t(n)")?
+        let b = Database.open_rw("/db")?
+        defer Database.close(move b)
+        let index = "CREATE INDEX IF NOT EXISTS i ON t(n)"
+        let table = "CREATE TABLE IF NOT EXISTS t(n INTEGER)"
+        let _ = a.exec("BEGIN IMMEDIATE")?
+        for prefix in ["", "BEGIN;"] {
+            let _ = b.exec("$prefix$table; $index; DROP TABLE IF EXISTS missing")?
+            let _ = b.exec_params(index, [])?
+            assert (try b.exec("INSERT INTO t VALUES(1)")) is .Err(.Busy)
+            if b.is_in_transaction() { let _ = b.exec("ROLLBACK")? }
+        }
+        let st = b.prepare(index)?
+        let drop = try a.exec("ROLLBACK; DROP INDEX i; BEGIN IMMEDIATE")
+        let run = try st.step(mut b)
+        let _ = wc_finish_stmt(move st, mut b)
+        assert drop is .Ok && run is .Err(.Busy)
+        assert (try b.exec(index)) is .Err(.Busy)
+        let _ = b.exec(table)?
+    }
+}
+
+test "deferred BEGIN takes the first write snapshot after a peer commit in WAL and DELETE" {
+    if !rollback_dynamic_supported() { return }
+    for mode in ["WAL", "DELETE"] {
+        provide { std.sys.MemFs } {
+            let a = Database.open_rw("/db")?
+            defer Database.close(move a)
+            let _ = a.exec("PRAGMA journal_mode=$mode; CREATE TABLE t(n INTEGER)")?
+            let b = Database.open_rw("/db")?
+            defer Database.close(move b)
+            let _ = b.exec("BEGIN")?
+            assert b.is_in_transaction() && !b.session.pager.read_lock_held
+            let _ = a.exec("INSERT INTO t VALUES(1)")?
+            let _ = b.exec("INSERT INTO t VALUES(2); COMMIT")?
+            let _ = b.exec_params("BEGIN DEFERRED", [])?
+            let _ = b.exec("PRAGMA busy_timeout=0")?
+            assert wc_int(mut b, "SELECT 1")? == 1
+            assert !b.session.pager.read_lock_held
+            let _ = a.exec("INSERT INTO t VALUES(3)")?
+            let _ = b.exec_params("INSERT INTO t VALUES(?)", [.Int(4)])?
+            let _ = b.exec("COMMIT")?
+            assert wc_int(mut a, "SELECT sum(n) FROM t")? == 10
+        }
+    }
+}
+
+test "deferred reads pin on first step and a stale WAL snapshot cannot upgrade" {
+    provide { std.sys.MemFs } {
+        wc_seed("/db", "/")?
+        let a = Database.open_rw("/db")?
+        defer Database.close(move a)
+        let b = Database.open_rw("/db")?
+        defer Database.close(move b)
+        let _ = b.exec("BEGIN")?
+        let count = "SELECT count(*) FROM t"
+        let st = b.prepare(count)?
+        let first = try {
+            let _ = a.exec("INSERT INTO t VALUES(3,3)")?
+            if st.step(mut b)? != .Row { fail Error.Corrupt }
+            wc_stmt_int(st, 0)?
+        }
+        assert wc_finish_stmt(move st, mut b)
+        assert first is .Ok(3)
+        let _ = a.exec("INSERT INTO t VALUES(4,4)")?
+        assert wc_int(mut b, count)? == 3
+        assert (try b.exec("INSERT INTO t VALUES(5,5)")) is .Err(.Busy)
+        let _ = b.exec("ROLLBACK")?
+        assert wc_int(mut b, count)? == 4
+    }
+}
+
+test "checkpoint busy rows match SQLite for readers, a writer and a concurrent checkpoint" {
+    for mode in ["PASSIVE", "FULL", "RESTART", "TRUNCATE"] {
+        for holder in ["older", "end", "writer", "checkpoint"] {
+            provide { std.sys.MemFs } {
+                let a = Database.open_rw("/db")?
+                defer Database.close(move a)
+                let _ = a.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(n); INSERT INTO t VALUES(1)")?
+                let b = Database.open_rw("/db")?
+                defer Database.close(move b)
+                let sql = "PRAGMA wal_checkpoint($mode)"
+                if holder == "checkpoint" {
+                    assert try_shm_lock(a.session.pager, GUARD_WAL_CKPT_LOCK, 1)?
+                    defer release_shm_lock(mut a.session.pager, GUARD_WAL_CKPT_LOCK, 1)
+                    assert wc_checkpoint(mut b, sql)? == (1, -1, -1)
+                } else {
+                    if holder == "writer" { let _ = a.exec("BEGIN IMMEDIATE")? }
+                    else { let _ = a.exec("BEGIN; SELECT * FROM t")? }
+                    if holder == "older" { let _ = b.exec("INSERT INTO t VALUES(2)")? }
+                    let busy: i64 = if mode == "PASSIVE" || (mode == "FULL" && holder == "end") { 0 } else { 1 }
+                    let log: i64 = if holder == "older" { 4 } else { 3 }
+                    assert wc_checkpoint(mut b, sql)? == (busy, log, 3)
+                    let _ = a.exec("ROLLBACK")?
+                    assert wc_checkpoint(mut b, "PRAGMA wal_checkpoint(TRUNCATE)")? == (0, 0, 0)
+                }
+            }
+        }
+    }
+}
+
+test "an idle absent lease adopts a peer's database and refreshes its catalog" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("adopt-created")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.r#test.TempDir.path(tmp)}/db"
+        let early = Database.open_writer(path, "")?
+        defer Database.close(move early)
+        {
+            let peer = Database.open_writer(path, "")?
+            defer Database.close(move peer)
+            let _ = peer.exec("CREATE TABLE t(x); INSERT INTO t VALUES(1)")?
+        }
+        assert wc_int(mut early, "SELECT count(*) FROM t")? == 1
+        let _ = early.exec("INSERT INTO t VALUES(2)")?
+        assert wc_int(mut early, "SELECT sum(x) FROM t")? == 3
+    }
+}
+
+test "a private transaction on an absent lease can roll back after peer creation" {
+    provide { std.sys.MemFs } {
+        let early = Database.open_rw("/db")?
+        defer Database.close(move early)
+        let _ = early.exec("BEGIN; CREATE TABLE lost(x)")?
+        wc_seed("/db", "/")?
+        assert (try early.exec("COMMIT")) is .Err(.Busy)
+        let _ = early.exec("ROLLBACK")?
+        assert wc_int(mut early, "SELECT count(*) FROM t")? == 2
+        assert wc_int(mut early, "SELECT count(*) FROM sqlite_schema WHERE name='lost'")? == 0
+    }
+}
+
+/// Publish a winner exactly between the loser's name proof and O_EXCL.
+priv layer CreatePeerFirst: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == "/db" && how is .CreateNew {
+            std.sys.Fs.write(path, std.sys.Fs.read("/winner")?)?
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "losing initial creation at O_EXCL is retryable and preserves the winner" {
+    provide { std.sys.MemFs } {
+        {
+            let winner = Database.open_rw("/winner")?
+            defer Database.close(move winner)
+            let _ = winner.exec("CREATE TABLE t(n); INSERT INTO t VALUES(1)")?
+        }
+        let db = Database.open_rw("/db")?
+        defer Database.close(move db)
+        provide { CreatePeerFirst } {
+            assert (try db.exec("CREATE TABLE IF NOT EXISTS t(n)")) is .Err(.Busy)
+        }
+        assert !db.is_in_transaction()
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS t(n); INSERT INTO t VALUES(2)")?
+        assert wc_int(mut db, "SELECT sum(n) FROM t")? == 3
+    }
+}
+
+priv fn hold_exclusive(path: str, ready: std.sync.Atomic<u32>) needs { std.sys.Fs } fails { Error } {
+    errdefer ready.store(2u32, .Release)
+    let db = Database.open_rw(path)?
+    defer Database.close(move db)
+    let _ = db.exec("CREATE TABLE t(n); BEGIN EXCLUSIVE")?
+    ready.store(1u32, .Release)
+    for _ in 0..4000u64 {
+        if ready.load(.Acquire) == 3u32 { break }
+        guard_backoff_sleep(1_000_000)
+    }
+    guard_backoff_sleep(30_000_000)
+    let _ = db.exec("ROLLBACK")?
+}
+
+test "open_wait retries after a rollback-journal BEGIN EXCLUSIVE ends" {
+    if !rollback_dynamic_supported() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("open-exclusive")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.r#test.TempDir.path(tmp)}/db"
+        let ready = std.sync.Atomic.new<u32>(0u32)
+        let refused = false
+        let opened = false
+        let worker = false
+        scope {
+            let t = fork { hold_exclusive(path, ready)? }
+            for _ in 0..4000u64 {
+                if ready.load(.Acquire) != 0u32 { break }
+                guard_backoff_sleep(1_000_000)
+            }
+            refused = match (try Database.open_rw(path, std.time.millis(0))) {
+                .Ok(db) => { Database.close(move db); false },
+                .Err(e) => e is .Busy,
+            }
+            ready.store(3u32, .Release)
+            opened = match (try Database.open_rw(path, std.time.seconds(2))) {
+                .Ok(db) => { Database.close(move db); true },
+                .Err(_) => false,
+            }
+            worker = std.tasks.Task.join(move t) is .Ok
+        }
+        let _ = std.sync.Atomic.into_inner<u32>(move ready)
+        assert worker && refused && opened
+    }
+}
+
+/// Opens and closes `path` `rounds` times and counts the refusals.
+priv fn wc_reopen(path: str, rounds: u64) -> i32 needs { std.sys.Fs } {
+    let refused = 0i32
+    for _ in 0..rounds {
+        match (try Database.open(path)) {
+            .Ok(db) => Database.close(move db),
+            .Err(_) => refused += 1i32,
+        }
+    }
+    refused
+}
+
+test "wal concurrency: two openers of an unused database do not refuse each other" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("open-pair")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let scratch = std.r#test.TempDir.path(tmp)
+        let path = "$scratch/db"
+        wc_seed(path, scratch)?
+        let other = -9i32
+        let mine = -9i32
+        scope {
+            let t = fork { wc_reopen(path, 300u64) }
+            mine = wc_reopen(path, 300u64)
+            other = match std.tasks.Task.join(move t) {
+                .Ok(v) => v,
+                .Err(_) => -9i32,
+            }
+        }
+        assert mine == 0i32
+        assert other == 0i32
+    }
+}

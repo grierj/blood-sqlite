@@ -1283,9 +1283,9 @@ test "wal concurrency: read-only BEGIN and BEGIN DEFERRED pin snapshots and rele
         defer Database.close(move reader)
         let writer = Database.open_writer("/db", "/")?
         defer Database.close(move writer)
-        // BEGIN pins the pre-commit snapshot across concurrent writer commits.
+        // The first read after BEGIN pins the snapshot across writer commits.
         let _ = reader.exec("BEGIN")?
-        assert in_transaction(reader.session.pager) && reader.session.pager.read_lock_held
+        assert in_transaction(reader.session.pager) && !reader.session.pager.read_lock_held
         assert reader.session.pager.phase is .Snapshot && reader.session.pager.edits.live is .None
         assert wc_int(mut reader, "SELECT count(*) FROM t")? == 2
         let _ = writer.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(3, 30); COMMIT")?
@@ -1301,15 +1301,17 @@ test "wal concurrency: read-only BEGIN and BEGIN DEFERRED pin snapshots and rele
         let (busy2, log2, inst2) = wc_checkpoint(mut writer, "PRAGMA wal_checkpoint(TRUNCATE)")?
         assert busy2 == 0 && log2 == 0 && inst2 == 0
         assert wc_read("/db-wal")?.len() == 0
-        // BEGIN DEFERRED pins even when the writer commits before the reader's first SELECT.
+        // A commit before the first SELECT is visible. A later commit is not.
         let _ = reader.exec("BEGIN DEFERRED")?
-        assert in_transaction(reader.session.pager) && reader.session.pager.read_lock_held
+        assert in_transaction(reader.session.pager) && !reader.session.pager.read_lock_held
         let _ = writer.exec("INSERT INTO t VALUES(4, 40)")?
-        assert wc_int(mut reader, "SELECT count(*) FROM t")? == 3
-        assert wc_int(mut reader, "SELECT count(*) FROM t")? == 3
+        assert wc_int(mut reader, "SELECT count(*) FROM t")? == 4
+        assert reader.session.pager.read_lock_held
+        let _ = writer.exec("INSERT INTO t VALUES(5, 50)")?
+        assert wc_int(mut reader, "SELECT count(*) FROM t")? == 4
         let _ = reader.exec("ROLLBACK")?
         assert !in_transaction(reader.session.pager) && !reader.session.pager.read_lock_held
-        assert wc_int(mut reader, "SELECT count(*) FROM t")? == 4
+        assert wc_int(mut reader, "SELECT count(*) FROM t")? == 5
         let (busy3, log3, inst3) = wc_checkpoint(mut writer, "PRAGMA wal_checkpoint(TRUNCATE)")?
         assert busy3 == 0 && log3 == 0 && inst3 == 0
     }
@@ -1787,8 +1789,8 @@ test "wal concurrency: partial passive backfill keeps pages within mxSafe db_siz
         let reader = Database.open(path)?
         defer Database.close(move reader)
         let _ = reader.exec("BEGIN")?
-        assert reader.session.pager.read_lock_held
         assert wc_int(mut reader, "SELECT count(*) FROM t")? == rows
+        assert reader.session.pager.read_lock_held
         let _ = writer.exec("DELETE FROM t WHERE id > 2")?
         let _ = writer.exec("VACUUM MAIN")?
         let .Wal(log2) = writer.session.pager.snap.base else { fail Error.Corrupt }

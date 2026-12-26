@@ -151,10 +151,10 @@ priv fn open_and_configure_writer_once(
     let key = query_key(options.hash_key)
     let db = try {
         match options.scratch {
-            .None => if options.trusted { bsqlite.Database.open_rw_trusted_with_key(path, key)? }
-                else { bsqlite.Database.open_rw_with_key(path, key)? },
-            .Some(dir) => if options.trusted { bsqlite.Database.open_writer_trusted_with_key(path, dir, key)? }
-                else { bsqlite.Database.open_writer_with_key(path, dir, key)? },
+            .None => if options.trusted { bsqlite.Database.open_rw_trusted_with_key(path, key, std.time.millis(0))? }
+                else { bsqlite.Database.open_rw_with_key(path, key, std.time.millis(0))? },
+            .Some(dir) => if options.trusted { bsqlite.Database.open_writer_trusted_with_key(path, dir, key, std.time.millis(0))? }
+                else { bsqlite.Database.open_writer_with_key(path, dir, key, std.time.millis(0))? },
         }
     } catch {
         e => fail map_bs_error(e),
@@ -201,7 +201,7 @@ priv fn open_and_configure_reader_until(
 ) -> Conn needs { std.sys.Fs } fails { bsqlite.Error } {
     let wait = OPEN_WAIT_MIN_NS
     let db = loop {
-        match move (try bsqlite.Database.open_with_key(path, query_key(options.hash_key))) {
+        match move (try bsqlite.Database.open_with_key(path, query_key(options.hash_key), std.time.millis(0))) {
             .Ok(v) => break move v,
             .Err(e) => if !(e is .Busy) || !open_backoff_wait(deadline, mut wait) { fail e },
         }

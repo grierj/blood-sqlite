@@ -598,7 +598,7 @@ priv fn prepare_sql_checked(mut s: Session, text: str, form: ReadForm) -> Prepar
     if s.pager.fast_paths && form is .Compact && tok_is(text, first, "SELECT") {
         let syn = PointSyntax {}
         if parse_point_syntax(text, first, mut syn) {
-            fresh_catalog(mut s)?
+            snapshot_catalog(mut s)?
             let built: Option<PointPlan> = {
                 let .Some(cat) = s.catalog else { fail Error.Corrupt }
                 bind_point_syntax(page_count(s.pager), cat, text, syn)
@@ -636,7 +636,7 @@ priv fn prepare_sql_checked(mut s: Session, text: str, form: ReadForm) -> Prepar
     if read_stmt {
         let params = if has_tokens { inline_slots_from_tokens_with_key(sql, tokens.view_of(), s.hash_key)? } else { inline_number_slots_with_key(sql, s.hash_key)? }
         let arity = params.count
-        fresh_catalog(mut s)?
+        snapshot_catalog(mut s)?
         let .Some(cat) = s.catalog else { fail Error.Corrupt }
         let slots = SlotSource { uses: params.view(), base: .Some(0) }
         let q = empty_query()
@@ -711,7 +711,7 @@ priv fn prepare_sql_checked(mut s: Session, text: str, form: ReadForm) -> Prepar
         return PreparedSql { arity, page_access: false, writes: false, uses_clock, trusted_snapshot: false, stamp: schema_stamp(s), expire: s.expire, body, source: "", single_name, single_decl, columns, fragments, fast: .None, range_sum, hash_key: s.hash_key }
     }
     let params = number_slots_with_key(sql, s.hash_key)?
-    fresh_catalog(mut s)?
+    snapshot_catalog(mut s)?
     if tok_is(sql, first, "ALTER") { require_writer(mut s)?; prepare_names(mut s, text[0..extent.end])? }
     let .Some(cat) = s.catalog else { fail Error.Corrupt }
     let page_access = false
@@ -818,7 +818,10 @@ priv fn prepare_enter(mut db: Database) -> PrepareEntry needs { std.sys.Fs } fai
     }
     let unpinned_writer = prepare_unpinned_writer(db, active)
     let will_refresh = !active || unpinned_writer
-    prepare_check_lease(db, will_refresh)?
+    attach_created_main(mut db.session.pager)?
+    if !(db.session.pager.lease.guard is .Absent && in_transaction(db.session.pager)) {
+        prepare_check_lease(db, will_refresh)?
+    }
     PrepareEntry { active, unpinned_writer, will_refresh, saved_sql, saved_live }
 }
 
@@ -828,7 +831,7 @@ priv fn prepare_leave(mut db: Database, entry: PrepareEntry) needs { std.sys.Fs 
         db.session.pager.sql = entry.saved_sql
         db.session.pager.live_sql = entry.saved_live
     }
-    if entry.will_refresh && (db.session.pager.phase is .Poisoned || !in_transaction(db.session.pager)) {
+    if entry.will_refresh && (db.session.pager.phase is .Poisoned || db.session.pager.edits.tx is .Deferred || !in_transaction(db.session.pager)) {
         if entry.unpinned_writer && db.active_readers == 0 {
             release_tx_locks(mut db.session.pager)
         } else {
@@ -842,7 +845,13 @@ priv fn prepare_leave(mut db: Database, entry: PrepareEntry) needs { std.sys.Fs 
 @inline
 priv fn prepare_refresh(mut db: Database, entry: PrepareEntry, sql: str) needs { std.sys.Fs } fails { Error } {
     if entry.will_refresh {
-        ensure_fresh_session_in(mut db.session, db.shm.view_linear())?
+        // Preparing may need a current schema, but only stepping pins it.
+        let first = lex_at(sql, 0)
+        let prior = db.session.pager.edits.tx
+        if transaction_control(sql, first) || (prior is .Deferred && deferred_local(sql)) { return }
+        if prior is .Deferred { db.session.pager.edits.tx = .Auto }
+        defer { db.session.pager.edits.tx = prior }
+        refresh_idle_session(mut db.session, db.shm.view_linear())?
         if db.session.pager.files.shm is .Some && db.shm.is_empty_linear() && db.shm_tried is .None {
             sync_shm_map(mut db)
         }

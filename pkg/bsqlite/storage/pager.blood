@@ -180,6 +180,8 @@ priv struct Files {
     priv made_shm: bool = false,
     // This lease rebuilt the index from the log, so its pin races no writer.
     priv recovered: bool = false,
+    // A peer's brief lock, or its half-built index, is what refused this open.
+    priv contended: bool = false,
 }
 @derive(Copy, Eq)
 priv enum ReadSlot { Zero, Positive(u32, u32) }

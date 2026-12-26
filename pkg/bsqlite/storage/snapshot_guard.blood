@@ -40,7 +40,10 @@ priv fn pin_files_in(mut f: Files, access: Access, shared_open: bool) -> (Guard,
     let lock_exclusive: bool = (access is .Exclusive) && !shared_open
     match guard_try_main_lock(main.raw, lock_exclusive)? {
         .Acquired => (),
-        .Busy => fail Error.Busy,
+        .Busy => {
+            f.contended = true
+            fail Error.Busy
+        }
         .Lost => fail Error.Io,
     }
     let held: MainLock = if lock_exclusive { .Exclusive } else { .Shared }
@@ -62,7 +65,10 @@ priv fn pin_files_in(mut f: Files, access: Access, shared_open: bool) -> (Guard,
         if access is .Exclusive && !lock_exclusive {
             match guard_try_upgrade_main_exclusive(main.raw)? {
                 .Upgraded => { held = .Exclusive }
-                .Busy => fail Error.Busy,
+                .Busy => {
+                    f.contended = true
+                    fail Error.Busy
+                }
                 .Lost => fail Error.Io,
             }
         }
@@ -506,9 +512,15 @@ priv fn guard_claim_offline_index(raw: i32, name: str, pre: std.sys.Stat, span: 
 /// exclusive DMS. Takes the write/recover span and proves main is alone;
 /// failures release all locks, success hands them to attach_recover_shm.
 priv fn guard_attach_first_index(mut p: Pager, shm: FileRef, main: FileRef, size: u64, span: u64) needs { std.sys.Fs } fails { Error } {
-    guard_take_write_span(shm.raw, span)?
-    p.shm_needs_sole_owner = .Some(shm.id)
-    guard_prove_main_alone(shm, main, span)?
+    if (try {
+        guard_take_write_span(shm.raw, span)?
+        p.shm_needs_sole_owner = .Some(shm.id)
+        guard_prove_main_alone(shm, main, span)?
+    }) is .Err(e) {
+        // Another opener holds main or an index byte for a moment.
+        if e is .Busy { p.files.contended = true }
+        fail e
+    }
     attach_recover_shm(mut p, shm, size, true)?
 }
 
@@ -561,8 +573,18 @@ priv fn guard_pin_shm(mut f: Files, pre: std.sys.Stat, access: Access) -> Guard 
     // A read-only index cannot serialize recovery or install a read mark.
     if !writable { fail Error.Busy }
     match guard_join_shm_dms(f, raw, .Stat(pre), input_links(access))? {
-        .FirstOwner => guard_claim_offline_index(raw, f.shm_name, pre, span)?,
+        .FirstOwner => match (try guard_claim_offline_index(raw, f.shm_name, pre, span)) {
+            .Ok(guard) => guard,
+            .Err(e) => {
+                if e is .Busy { f.contended = true }
+                fail e
+            }
+        },
         .Live(pin) => .Live(pin),
+        .Contended => {
+            f.contended = true
+            fail Error.Busy
+        }
     }
 }
 
@@ -579,6 +601,8 @@ priv enum ShmJoin {
     /// Joined shared `GUARD_SQLITE_SHM_DMS`, released `GUARD_WAL_RECOVER_LOCK`,
     /// and pinned a live read mark.
     Live(LivePin),
+    /// A peer holds a lock this join needs, or is rewriting the header.
+    Contended,
 }
 
 /// Serialize first-owner detection and live join under `WAL_RECOVER_LOCK` so
@@ -587,7 +611,7 @@ priv fn guard_join_shm_dms(
     f: Files, raw: i32, expected: ShmIdentity, links: LinkPolicy,
 ) -> ShmJoin needs { std.sys.Fs } fails { Error } {
     if !guard_try_slot(raw, .RangeExclusive { start: GUARD_WAL_RECOVER_LOCK, len: 1 })? {
-        fail Error.Busy
+        return .Contended
     }
     let recover_held = true
     defer { if recover_held { guard_unlock_raw(raw, GUARD_WAL_RECOVER_LOCK, 1) } }
@@ -596,7 +620,7 @@ priv fn guard_join_shm_dms(
         return .FirstOwner
     }
     if !guard_try_slot(raw, .RangeShared { start: GUARD_SQLITE_SHM_DMS, len: 1 })? {
-        fail Error.Busy
+        return .Contended
     }
     // Once shared DMS is held, upgrade our own OFD lock: success proves the
     // exclusive owner vanished (recover the crash remnant); Busy proves a live
@@ -619,7 +643,7 @@ priv fn guard_join_shm_dms(
         try pin_live(fd, .ReadWrite, .Some(f.shm_name.clone()))
     }) {
         .Ok(value) => value,
-        .Err(e) => fail e,
+        .Err(e) => if e is .Busy { return .Contended } else { fail e },
     }
     .Live(pin)
 }

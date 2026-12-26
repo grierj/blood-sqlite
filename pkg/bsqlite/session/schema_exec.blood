@@ -386,25 +386,37 @@ priv fn accept_statement(mut s: Session, boundary: WriteBoundary) needs { std.sy
 /// An IF [NOT] EXISTS no-op changes neither the cookie nor the layout.
 priv fn change_schema(mut s: Session, sql: str) needs { std.sys.Fs } fails { Error } {
     require_writer(mut s)?
-    // Refresh catalog and layout under the write lock before planning the edit so a DDL
-    // that won the lock race is never overwritten; release_session_locks preserves pinned
-    // WAL read-marks when another reader on this session is active.
-    let auto_lock = acquire_auto_write_lock(mut s)?
-    defer {
-        if auto_lock && (s.pager.phase is .Poisoned || !in_transaction(s.pager)) {
-            release_session_locks(mut s)
-        }
-    }
     fresh_catalog(mut s)?
     prepare_names(mut s, sql)?
     let .Some(cat) = s.catalog else { fail Error.Corrupt }
     let edit = try { schema_edit(cat, s.layout, sql)? } catch {
         e => { if e is .Constraint { s.pager.err_ext = EXT_CONSTRAINT_UNIQUE }; fail e }
     }
-    run_schema_edit(mut s, edit)?
+    run_schema_edit(mut s, edit, sql)?
 }
 
-priv fn run_schema_edit(mut s: Session, edit: SchemaEdit) needs { std.sys.Fs } fails { Error } {
+/// The statement refresh already checked the catalog. A no-op needs no
+/// write boundary. Replan a real edit if the schema moved while waiting.
+priv fn run_schema_edit(mut s: Session, edit: SchemaEdit, sql: str) needs { std.sys.Fs } fails { Error } {
+    if edit is .NoChange { return }
+    let stamp = schema_stamp(s)
+    let auto_lock = acquire_auto_write_lock(mut s)?
+    defer {
+        if auto_lock && (s.pager.phase is .Poisoned || !in_transaction(s.pager)) {
+            release_session_locks(mut s)
+        }
+    }
+    if stamp != schema_stamp(s) {
+        fresh_catalog(mut s)?
+        prepare_names(mut s, sql)?
+        let .Some(cat) = s.catalog else { fail Error.Corrupt }
+        let next = schema_edit(cat, s.layout, sql)?
+        if next is .NoChange { return }
+        apply_locked_schema_edit(mut s, next)?
+    } else { apply_locked_schema_edit(mut s, edit)? }
+}
+
+priv fn apply_locked_schema_edit(mut s: Session, edit: SchemaEdit) needs { std.sys.Fs } fails { Error } {
     fts_flush(mut s)?
     stamp_sql_clock(mut s.pager)
     if edit is .Delta(delta) { execute_delta(mut s, delta.clone())?; return }
@@ -466,7 +478,7 @@ priv fn ss_state(p: Pager) -> Outcome {
 /// Look up or compile, bind, then run through the read interpreter. A
 /// fresh cacheable program is kept only after it ran.
 priv fn read_statement(mut s: Session, sql: str, header: bool, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
-    fresh_catalog(mut s)?
+    snapshot_catalog(mut s)?
     let .Some(cat) = s.catalog else { fail Error.Corrupt }
     let run = Run { destination: .Tsv, header, trusted_indexes: s.trusted }
     let rel: Relation = relation()
@@ -586,6 +598,29 @@ priv fn check_repair_statement(s: Session, sql: [u8], first: Token) fails { Erro
     }
 }
 
+/// A constant expression and a connection-local setting need no snapshot.
+/// Scan only while BEGIN is still deferred, including nested SELECTs.
+priv fn deferred_local(sql: [u8]) -> bool {
+    let first = lex_at(sql, 0)
+    if tok_is(sql, first, "PRAGMA") {
+        let .Ok(op) = try parse_control(sql) else { return false }
+        return !ss_reads_pages(op, sql, first) && !(op is .Pragma(.JournalMode | .PageSize | .Encoding))
+    }
+    if !is_read(sql, first) { return false }
+    let at = tok_after(first)
+    loop {
+        let t = lex_at(sql, at)
+        if t.kind == TK_END { return true }
+        if t.kind == TK_BAD || tok_is(sql, t, "FROM") || tok_is(sql, t, "IN") { return false }
+        at = tok_after(t)
+    }
+}
+
+priv fn transaction_control(sql: [u8], first: Token) -> bool {
+    tok_is(sql, first, "BEGIN") || tok_is(sql, first, "ROLLBACK") ||
+        tok_is(sql, first, "COMMIT") || tok_is(sql, first, "END")
+}
+
 /// Run one statement of a script in order. Reads see the live head.
 priv fn execute_one(mut s: Session, sql: str, header: bool, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
     clear_statement_error(mut s)
@@ -597,9 +632,10 @@ priv fn execute_one(mut s: Session, sql: str, header: bool, mut out: Output) -> 
 /// A script already found the top-level RETURNING boundary. Pass it to
 /// the INSERT compiler so it need not lex the entire VALUES list again.
 priv fn ss_execute(mut s: Session, sql: str, header: bool, mut out: Output, scanned: Option<InsertTail>) -> Outcome needs { std.sys.Fs } fails { Error } {
-    watch_lease(s.pager)?
     let b: [u8] = sql
     let t = lex_at(b, 0)
+    attach_created_main(mut s.pager)?
+    if !(s.pager.lease.guard is .Absent && tok_is(b, t, "ROLLBACK")) { watch_lease(s.pager)? }
     if t.kind == TK_END { return ss_state(s.pager) }
     let access = active_access(s)
     if !(access is .Idle) {
@@ -625,12 +661,13 @@ priv fn ss_execute(mut s: Session, sql: str, header: bool, mut out: Output, scan
             release_session_locks(mut s)
         }
     }
+    let no_snapshot = transaction_control(b, t) || (s.pager.edits.tx is .Deferred && deferred_local(b))
     if !in_transaction(s.pager) && writer_access(s.pager.lease.access) &&
         is_rollback_dynamic(s.pager) && s.pager.files.main is .Some &&
         ss_needs_exclusive_start(sql, b, t) {
         ensure_rollback_write(mut s)?
-    } else {
-        ensure_fresh_session(mut s)?
+    } else if !no_snapshot {
+        ensure_fresh_session(mut s, is_dml(b, t))?
     }
     check_repair_statement(s, b, t)?
     stamp_sql_clock(mut s.pager)
@@ -672,9 +709,7 @@ priv fn control_needs_exclusive_start(op: Control) -> bool {
 }
 
 priv fn ss_needs_exclusive_start(sql: str, b: [u8], t: Token) -> bool {
-    if is_dml(b, t) || tok_is(b, t, "CREATE") || tok_is(b, t, "DROP") || tok_is(b, t, "ALTER") {
-        return true
-    }
+    if is_dml(b, t) || tok_is(b, t, "ALTER") { return true }
     if tok_is(b, t, "VACUUM") || tok_is(b, t, "REINDEX") ||
         tok_is(b, t, "BEGIN") || tok_is(b, t, "PRAGMA") {
         return match (try parse_control(sql)).ok() {

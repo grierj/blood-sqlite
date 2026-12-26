@@ -658,7 +658,7 @@ priv fn start_on_owner(mut s: Session, mut st: Statement, kind: ActiveKind, skip
             plan_rules(mut s, root)?
         }
         .Join(_) => start_stmt_join(mut s, mut st)?,
-        .Schema(edit) => { run_schema_edit(mut s, edit.view())?; return .Done }
+        .Schema(edit) => { run_schema_edit(mut s, edit.view(), st.plan.source)?; return .Done }
         .Command(op) => {
             if op is .Pragma(.SetTrustedSchema(_)) {
                 watch_lease(s.pager)?
@@ -775,8 +775,9 @@ priv fn step_checked(mut s: Session, mut st: Statement, kind: ActiveKind, maps: 
         // refreshing and recompiling, so a schema change that won the wait is
         // observed and the plan is rebound against it.
         if !in_transaction(s.pager) {
-            let eager_rb = st.plan.writes || (st.plan.body is .Command(op) && control_needs_exclusive_start(op))
-            if st.plan.writes && s.pager.lease.access is .SharedWriter {
+            let prewrite = st.plan.writes && !(st.plan.body is .Schema)
+            let eager_rb = prewrite || (st.plan.body is .Command(op) && control_needs_exclusive_start(op))
+            if prewrite && s.pager.lease.access is .SharedWriter {
                 acquire_wal_write_lock(mut s.pager)?
                 pre_locked = true
             } else if eager_rb && is_rollback_dynamic(s.pager) && writer_access(s.pager.lease.access) && s.pager.files.main is .Some {
@@ -784,7 +785,10 @@ priv fn step_checked(mut s: Session, mut st: Statement, kind: ActiveKind, maps: 
                 pre_locked = true
             }
         }
-        ensure_fresh_session_in(mut s, maps)?
+        if !(st.plan.body is .Command(.Begin | .Commit | .Rollback | .RollbackTo)) &&
+            !(s.pager.edits.tx is .Deferred && deferred_local(st.plan.source)) {
+            ensure_fresh_session_in(mut s, maps, st.plan.body is .Data && st.plan.writes)?
+        }
         if s.facts.repair_only && !(st.plan.body is .Command(.Reindex | .Rollback | .RollbackTo)) { fail Error.Corrupt }
         let skip_fast_dml = skip_fast_dml_in
         let stale = if is_trusted_schema_plan(st.plan) {
@@ -799,7 +803,7 @@ priv fn step_checked(mut s: Session, mut st: Statement, kind: ActiveKind, maps: 
             skip_fast_dml = false
             if st.plan.uses_clock { s.pager.real_clock = saved_real_clock }
         }
-        fresh_catalog(mut s)?
+        snapshot_catalog(mut s)?
         if !(st.plan.body is .Command) && !st.plan.writes { fts_flush(mut s)? }
         if st.plan.page_access { ss_page_access(mut s) }
         if s.pager.fast_paths && st.plan.body is .Single(fast) {
@@ -813,7 +817,10 @@ priv fn step_checked(mut s: Session, mut st: Statement, kind: ActiveKind, maps: 
     // A resumed non-draining pull already checked the watch lease at entry;
     // resume_plan_in/resume_read_in never change lease.guard, and every physical
     // page fill calls check_read_lease (check_lease for Watch/Absent).
-    if !was_pull_read { check_watch_lease(s.pager)? }
+    if !was_pull_read {
+        if st.plan.body is .Command(.Rollback) { attach_created_main(mut s.pager)? }
+        check_watch_lease(s.pager)?
+    }
     else if s.pager.phase is .Poisoned { fail Error.Io }
     if result is .Row {
         if was_pull_read {
