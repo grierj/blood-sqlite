@@ -161,6 +161,10 @@ let applied = sql.migrate(migrations)?
 
 `sql.migrate` runs each new version in its own transaction and returns how many it applied. It records each version with a checksum in `schema_migrations`. Changing an applied migration fails with `MigrationMismatch`.
 
+For a SQLite table rebuild, start the migration with `PRAGMA foreign_keys = OFF;`. The SQLite adapter reserves the writer, disables enforcement before `BEGIN IMMEDIATE`, and runs `PRAGMA foreign_key_check` before committing. A violation rolls back the migration and its version record with `ForeignKeyViolation`. The adapter restores enforcement before releasing the writer, including on failure. An explicit `PRAGMA foreign_keys = ON;` is optional and must come last. Keep unrelated statements in a separate migration. Layers that cannot reserve the writer, including `InTx`, reject the rebuild with `Unsupported`.
+
+PostgreSQL migrations can include `CREATE FUNCTION` and `CREATE PROCEDURE` with `BEGIN ATOMIC ... END` bodies, and `CREATE RULE` with several actions in parentheses. Internal semicolons stay in the statement.
+
 ## Batches and middleware
 
 `sql.batch()` queues several queries and runs them in order with one call to the database layer. You must run or discard a batch; the compiler rejects code that drops one. On SQLite a batch isn't atomic, so if one query fails, earlier writes stay. Use `b.run_in(tx)` inside a transaction when it must be all or nothing.

@@ -98,10 +98,11 @@ pub enum SavepointOp {
     Rollback,
 }
 
-/// Single shared database capability service (10 monomorphic operations).
+/// Single shared database capability service (11 monomorphic operations).
 ///
 /// Six operations (`dialect`, `run`, `exec_script`, `begin`, `commit`, `rollback`) are required.
-/// Two public operations carry default bodies: `run_batch` delegates sequentially to `run` so
+/// Three public operations carry default bodies. `begin_sqlite_rebuild` fails closed by default,
+/// `run_batch` delegates sequentially to `run` so
 /// adapters and test doubles only override it to share a lock or pipeline, and `run_savepoint`
 /// lowers `Save`/`Release`/`Rollback` to `SAVEPOINT`/`RELEASE SAVEPOINT`/`ROLLBACK TO SAVEPOINT
 /// sp_<seq>` (rejecting `seq == 0`) so backends such as `sql.pg` can customize savepoint rollback
@@ -137,6 +138,12 @@ pub shareable service Db {
 
     fn exec_script(s: str) fails { Error }
     fn begin(mode: TxMode) -> u64 fails { Error }
+
+    /// Reserve one SQLite writer, suspend foreign keys before BEGIN IMMEDIATE, check all
+    /// references before commit, and restore enforcement before releasing the writer on
+    /// every exit. Adapters without this guarantee must refuse the operation.
+    fn begin_sqlite_rebuild() -> u64 fails { Error } { fail Error.Unsupported }
+
     fn commit(tx_id: u64) fails { Error }
     fn rollback(tx_id: u64) fails { Error }
 

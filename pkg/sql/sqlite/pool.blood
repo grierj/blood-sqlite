@@ -539,6 +539,12 @@ priv fn release_writer(pool: Pool, move conn: Conn, poison: bool) needs { std.sy
         let rb_failed = (try conn.body[0u64].db.exec("ROLLBACK")) is .Err(_)
         if rb_failed || conn.body[0u64].db.is_poisoned() || conn.body[0u64].db.is_in_transaction() { bad = true }
     }
+    // Includes failed BEGIN, implicit rollback, and explicit commit/rollback. Never
+    // hand a writer to the next waiter if enforcement could not be restored.
+    if !bad && conn.rebuild {
+        bad = (try conn.body[0].db.exec("PRAGMA foreign_keys = ON")).is_err()
+        conn.rebuild = false
+    }
     if bad {
         conn_close(move conn)
         replace_or_poison_writer(pool)
@@ -845,13 +851,22 @@ priv fn release_tx_conn(pool: Pool, move conn: Conn, bad: bool) needs { std.sys.
 }
 
 priv fn pool_begin(pool: Pool, mode: sql.TxMode) -> u64 needs { std.sys.Fs } fails { sql.Error } {
+    pool_begin_with(pool, mode, false)?
+}
+
+priv fn pool_begin_with(pool: Pool, mode: sql.TxMode, rebuild: bool) -> u64 needs { std.sys.Fs } fails { sql.Error } {
     if is_poisoned(pool) { fail sql.Error.Transaction }
     if std.sync.Atomic.load(pool.next_id, std.sync.Ordering.Relaxed) == 0u64 {
         fail sql.Error.Transaction
     }
     let conn = tx_connection(pool, mode)?
     conn.read_only = mode is .ReadOnly
-    match (try conn.body[0u64].db.exec(tx_begin_sql(mode))) {
+    conn.rebuild = rebuild
+    let started = try {
+        if rebuild { let _ = conn.body[0].db.exec("PRAGMA foreign_keys = OFF")? }
+        let _ = conn.body[0].db.exec(tx_begin_sql(mode))?
+    }
+    match started {
         .Ok(_) => (),
         .Err(e) => {
             let err = map_bs_error_for(conn.body[0u64].db, e)
@@ -939,11 +954,35 @@ priv fn finish_tx_res<T>(pool: Pool, id: u64, move conn: Conn, poisoned: bool, m
     match move res { .Ok(v) => move v, .Err(e) => fail e }
 }
 
+// The first row is enough to reject the rebuild, regardless of the row's contents.
+priv fn check_foreign_keys(mut db: bsqlite.Database) needs { std.sys.Fs } fails { sql.Error } {
+    let st = try { db.prepare("PRAGMA foreign_key_check")? } catch { e => fail map_bs_error_for(db, e) }
+    match (try st.step(mut db)) {
+        .Err(e) => fail cancel_stmt_err(move st, mut db, e),
+        .Ok(.Row) => {
+            cancel_stmt(move st, mut db)
+            fail sql.Error.ForeignKeyViolation
+        },
+        .Ok(.Done) => {
+            if (try bsqlite.Statement.finish_owned(move st, mut db)) is .Err(e) {
+                fail map_bs_error_for(db, e)
+            }
+        },
+    }
+}
+
 priv fn pool_commit(pool: Pool, tx_id: u64) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let ActiveTx { id, conn, poisoned } = lock_matching_tx(pool, tx_id)?
     if poisoned || conn.body[0u64].db.is_poisoned() {
         finish_tx_step(pool, id, move conn, true)
         fail sql.Error.Transaction
+    }
+    if conn.rebuild {
+        stamp_clock(mut conn.body[0].db)
+        if (try check_foreign_keys(mut conn.body[0].db)) is .Err(e) {
+            finish_tx_step(pool, id, move conn, false)
+            fail e
+        }
     }
     stamp_clock(mut conn.body[0u64].db)
     match (try conn.body[0u64].db.exec("COMMIT")) {

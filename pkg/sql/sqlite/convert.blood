@@ -11,7 +11,8 @@ priv fn map_bs_error(e: bsqlite.Error) -> sql.Error {
         .Busy => .Busy,
         .Constraint => .Constraint,
         .Sql { at } => .Syntax { at },
-        .NotFound => .NotFound,
+        // bsqlite reports unresolved schema names here. Row decoders own sql.Error.NotFound.
+        .NotFound => .Usage,
         .Mismatch => .Decode,
         .IntegerOverflow => .Decode,
         .Transaction => .Transaction,

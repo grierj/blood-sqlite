@@ -46,6 +46,10 @@ pub layer ReadOnly: Db needs { Db } {
         Db.begin(mode)?
     }
 
+    fn begin_sqlite_rebuild() -> u64 fails { Error } {
+        fail Error.Usage
+    }
+
     fn commit(tx_id: u64) fails { Error } {
         Db.commit(tx_id)?
     }
@@ -134,6 +138,10 @@ pub layer QueryBudget(max_queries: u64): Db, QueryBudgetCtrl needs { Db } {
 
     fn begin(mode: TxMode) -> u64 fails { Error } {
         Db.begin(mode)?
+    }
+
+    fn begin_sqlite_rebuild() -> u64 fails { Error } {
+        Db.begin_sqlite_rebuild()?
     }
 
     fn commit(tx_id: u64) fails { Error } {
@@ -268,6 +276,10 @@ pub layer SlowLog(threshold_ms: u64): Db needs { Db, std.sys.Clock, std.Log } {
 
     fn begin(mode: TxMode) -> u64 fails { Error } {
         Db.begin(mode)?
+    }
+
+    fn begin_sqlite_rebuild() -> u64 fails { Error } {
+        Db.begin_sqlite_rebuild()?
     }
 
     fn commit(tx_id: u64) fails { Error } {

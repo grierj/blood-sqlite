@@ -7,6 +7,7 @@ priv layer PoolDb(pool: Pool): sql.Db needs { std.sys.Fs, std.sys.Clock } {
     fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { pool_run_batch(pool, tx, ops)? }
     fn exec_script(s: str) fails { sql.Error } { pool_exec_script(pool, s)? }
     fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { pool_begin(pool, mode)? }
+    fn begin_sqlite_rebuild() -> u64 fails { sql.Error } { pool_begin_with(pool, .Immediate, true)? }
     fn commit(tx_id: u64) fails { sql.Error } { pool_commit(pool, tx_id)? }
     fn rollback(tx_id: u64) fails { sql.Error } { pool_rollback(pool, tx_id)? }
 }
@@ -165,6 +166,7 @@ pub layer Open(path: str, options: OpenOptions): sql.Db, Sqlite needs { std.sys.
     fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { pool_run_batch(pool, tx, ops)? }
     fn exec_script(s: str) fails { sql.Error } { pool_exec_script(pool, s)? }
     fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { pool_begin(pool, mode)? }
+    fn begin_sqlite_rebuild() -> u64 fails { sql.Error } { pool_begin_with(pool, .Immediate, true)? }
     fn commit(tx_id: u64) fails { sql.Error } { pool_commit(pool, tx_id)? }
     fn rollback(tx_id: u64) fails { sql.Error } { pool_rollback(pool, tx_id)? }
     fn pragma_i64(name: str) -> i64 fails { sql.Error } { pool_pragma_i64(pool, name)? }
@@ -188,6 +190,7 @@ pub layer Memory: sql.Db, Sqlite needs { std.sys.Clock } fails { sql.Error } {
     fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_run_batch(pool, tx, ops)? } }
     fn exec_script(s: str) fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_exec_script(pool, s)? } }
     fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_begin(pool, mode)? } }
+    fn begin_sqlite_rebuild() -> u64 fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_begin_with(pool, .Immediate, true)? } }
     fn commit(tx_id: u64) fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_commit(pool, tx_id)? } }
     fn rollback(tx_id: u64) fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_rollback(pool, tx_id)? } }
     fn pragma_i64(name: str) -> i64 fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_pragma_i64(pool, name)? } }
@@ -213,6 +216,7 @@ pub layer MemoryWith(options: MemoryOptions): sql.Db, Sqlite needs { std.sys.Clo
     fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_run_batch(pool, tx, ops)? } }
     fn exec_script(s: str) fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_exec_script(pool, s)? } }
     fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_begin(pool, mode)? } }
+    fn begin_sqlite_rebuild() -> u64 fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_begin_with(pool, .Immediate, true)? } }
     fn commit(tx_id: u64) fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_commit(pool, tx_id)? } }
     fn rollback(tx_id: u64) fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_rollback(pool, tx_id)? } }
     fn pragma_i64(name: str) -> i64 fails { sql.Error } { provide { std.sys.Fs.Empty } { pool_pragma_i64(pool, name)? } }

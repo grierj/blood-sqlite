@@ -2899,3 +2899,70 @@ test "migrate keeps SQLite CREATE TRIGGER blocks intact including nested CASE EN
         assert execs[2u64] == pg_after
     }
 }
+
+test "migrate preserves PostgreSQL BEGIN ATOMIC bodies and parenthesized rule actions" {
+    let stmts: Vec<str> = [
+        r#"CREATE FUNCTION add_order(p int) RETURNS int LANGUAGE sql BEGIN /* END; */ ATOMIC
+  INSERT INTO log VALUES ('a;b', p);
+  SELECT CASE WHEN p > 0 THEN 1 ELSE CASE p WHEN 0 THEN 2 END END;
+END"#,
+        r#"create or replace procedure "end".tidy(a text default (E'\';')) begin atomic -- END;
+  delete from log where "end" = $tag$ end; ) $tag$;
+  BEGIN ATOMIC SELECT (CASE WHEN true THEN 1 END); END;
+end"#,
+        r#"CREATE RULE r AS ON INSERT TO t DO ALSO (
+  INSERT INTO a VALUES ((1 + (2)), ')'); -- )
+  INSERT INTO b VALUES ($$);($$) /* ( /* ) */ ( */;
+  INSERT INTO c VALUES (';')
+)"#,
+        "CREATE TABLE spans (begin int, stop int)",
+        "CREATE FUNCTION begin(int) RETURNS int AS 'SELECT 1; SELECT 2' LANGUAGE sql",
+        "CREATE FUNCTION g(begin int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT begin + 1; END",
+        "INSERT INTO spans VALUES (1, 2)",
+    ]
+    provide { RecDb(.Postgres) } {
+        RecCtl.push_rows(make_rows(["version", "checksum"], []))
+        let up = std.text.join(stmts, ";\n")
+        assert sql.migrate([sql.Migration { version: 1, name: "pg_compound", up }])? == 1
+        let execs = rec_tx_execs(RecCtl.calls().view_of())
+        assert execs.len() == stmts.len() + 1
+        for i in 0..stmts.len() { assert execs[i] == stmts[i] }
+    }
+}
+
+test "migrate checks transaction control after compound PostgreSQL statements" {
+    provide { RecDb(.Postgres) } {
+        for stmt in [
+            "CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC SELECT 1; END",
+            "CREATE RULE r AS ON INSERT TO t DO (SELECT 1; SELECT 2)",
+        ] {
+            let m = sql.Migration { version: 1, name: "bad", up: "$stmt; COMMIT" }
+            assert (try sql.migrate([m])) is .Err(sql.Error.Usage)
+        }
+        assert RecCtl.calls().len() == 2
+    }
+    for dialect in [sql.Dialect.Duckdb, sql.Dialect.Sqlite] {
+        provide { RecDb(dialect) } {
+            let m = sql.Migration { version: 1, name: "bad", up: "SELECT (1; COMMIT; 2)" }
+            assert (try sql.migrate([m])) is .Err(sql.Error.Usage)
+        }
+    }
+}
+
+test "migrate requires the rebuild hook only on SQLite and fails closed without it" {
+    let m = sql.Migration { version: 1, name: "rebuild", up: "PRAGMA foreign_keys = OFF; DROP TABLE parent" }
+    provide { RecDb(.Sqlite) } {
+        RecCtl.push_rows(make_rows(["version", "checksum"], []))
+        assert (try sql.migrate([m.clone()])) is .Err(sql.Error.Unsupported)
+        assert rec_tx_execs(RecCtl.calls().view_of()).is_empty()
+    }
+    for dialect in [sql.Dialect.Postgres, sql.Dialect.Duckdb] {
+        provide { RecDb(dialect) } {
+            RecCtl.push_rows(make_rows(["version", "checksum"], []))
+            assert sql.migrate([m.clone()])? == 1
+            let execs = rec_tx_execs(RecCtl.calls().view_of())
+            assert execs[0] == "PRAGMA foreign_keys = OFF"
+            assert execs[1] == "DROP TABLE parent"
+        }
+    }
+}

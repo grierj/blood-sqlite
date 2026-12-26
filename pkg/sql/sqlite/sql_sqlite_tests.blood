@@ -169,7 +169,7 @@ priv fn check_error_and_mode_zero_alloc() -> bool {
         && map_bs_error(.Busy) == .Busy
         && map_bs_error(.Constraint) == .Constraint
         && map_bs_error(.Sql { at: 7u64 }) == .Syntax { at: 7u64 }
-        && map_bs_error(.NotFound) == .NotFound
+        && map_bs_error(.NotFound) == .Usage
         && map_bs_error(.Mismatch) == .Decode
         && map_bs_error(.IntegerOverflow) == .Decode
         && map_bs_error(.Transaction) == .Transaction
@@ -210,6 +210,19 @@ test "Pool satisfies Portable and Shareable and error mapping is zero-alloc" {
     assert ascii_eq_lower("wal", "wal")
     assert !ascii_eq_lower("delete", "wal")
     assert !ascii_eq_lower("wall", "wal")
+}
+
+test "missing schema names are Usage while a missing row is NotFound" {
+    provide { std.sys.Clock.Fixed, Memory } {
+        setup_todos()?
+        assert (try sql.query_one<Todo>("SELECT * FROM todos", [])) is .Err(sql.Error.NotFound)
+        assert sql.query_opt<Todo>("SELECT * FROM todos", [])? is .None
+        for bad in ["SELECT * FROM todoz", "SELECT typo AS id FROM todos"] {
+            assert (try sql.query_one<Todo>(bad, [])) is .Err(sql.Error.Usage)
+            assert (try sql.query_opt<Todo>(bad, [])) is .Err(sql.Error.Usage)
+        }
+        assert (try sql.exec("DROP INDEX no_such_index", [])) is .Err(sql.Error.Usage)
+    }
 }
 
 test "Memory CRUD, Row derive, scalars, RETURNING, and dialect" {
@@ -1523,7 +1536,7 @@ test "Memory and MemoryWith provide isolated in-memory databases and apply migra
             assert sql.scalar<i64>("SELECT count(*) FROM todos", [])? == 1i64
         }
         provide { Memory } {
-            assert err_of(try sql.scalar<i64>("SELECT count(*) FROM todos", [])) == .Some(sql.Error.NotFound)
+            assert err_of(try sql.scalar<i64>("SELECT count(*) FROM todos", [])) == .Some(sql.Error.Usage)
         }
 
         let migs: Vec<sql.Migration> = [
@@ -1538,7 +1551,7 @@ test "Memory and MemoryWith provide isolated in-memory databases and apply migra
         // Empty migrations list leaves schema_migrations uncreated.
         let empty_migs: Vec<sql.Migration> = []
         provide { MemoryWith(migrations: empty_migs) } {
-            assert err_of(try sql.scalar<i64>("SELECT count(*) FROM schema_migrations", [])) == .Some(sql.Error.NotFound)
+            assert err_of(try sql.scalar<i64>("SELECT count(*) FROM schema_migrations", [])) == .Some(sql.Error.Usage)
         }
         // Invalid migration fails cleanly and does not leak the pool.
         let bad_migs: Vec<sql.Migration> = [
@@ -1608,7 +1621,7 @@ test "WAL SqlitePool routes reads past held writer and cleans up dangling reader
         assert err_of(try pool_run_batch(p, .Auto, [
             sql.BatchOp { kind: .Query, sql: "BEGIN", params: [] },
             sql.BatchOp { kind: .Query, sql: "SELECT * FROM no_such_reader_table", params: [] },
-        ])) == .Some(sql.Error.NotFound)
+        ])) == .Some(sql.Error.Usage)
 
         // Reader is still alive, not stuck inside a transaction, and immediately usable.
         assert pool_reader_count(p) == 1u64
@@ -1692,7 +1705,7 @@ test "Memory and MemoryWith run without providing std.sys.Fs" {
         assert sql.scalar<i64>("SELECT x FROM iso", [])? == 7i64
     }
     provide { std.sys.Clock.Fixed, Memory } {
-        assert err_of(try sql.scalar<i64>("SELECT x FROM iso", [])) == .Some(sql.Error.NotFound)
+        assert err_of(try sql.scalar<i64>("SELECT x FROM iso", [])) == .Some(sql.Error.Usage)
     }
 
     let migs: Vec<sql.Migration> = [
@@ -1722,7 +1735,7 @@ test "Memory layer runs without std.sys.Fs and Open supports labeled options and
     }
     // Fresh Memory scope is isolated from the previous one.
     provide { std.sys.Clock.Fixed, Memory } {
-        assert err_of(try sql.scalar<i64>("SELECT count(*) FROM todos", [])) == .Some(sql.Error.NotFound)
+        assert err_of(try sql.scalar<i64>("SELECT count(*) FROM todos", [])) == .Some(sql.Error.Usage)
     }
 
     provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv } {
@@ -2904,8 +2917,111 @@ test "sql.migrate executes SQLite CREATE TRIGGER blocks end-to-end including nes
         ]
         provide { Memory } {
             assert (try sql.migrate(bad_unterm.view_of())) is .Err(_)
-            assert err_of(try sql.scalar<i64>("SELECT count(*) FROM t", [])) == .Some(sql.Error.NotFound)
+            assert err_of(try sql.scalar<i64>("SELECT count(*) FROM t", [])) == .Some(sql.Error.Usage)
             assert sql.scalar<i64>("SELECT count(*) FROM schema_migrations", [])? == 0i64
         }
+    }
+}
+
+priv fn parent_schema() -> sql.Migration {
+    sql.Migration { version: 1, name: "init", up: """
+        CREATE TABLE parent(id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE child(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id) ON DELETE CASCADE);
+        CREATE TABLE other(pid INTEGER REFERENCES parent(id) ON DELETE SET NULL);
+        INSERT INTO parent VALUES(1,'a'),(2,'b');
+        INSERT INTO child VALUES(10,1),(11,1),(12,2);
+        INSERT INTO other VALUES(2)
+    """ }
+}
+
+priv fn assert_parent_links() needs { sql.Db, Sqlite } fails { sql.Error } {
+    assert Sqlite.pragma_i64("foreign_keys")? == 1
+    assert sql.scalar<i64>("SELECT count(*) FROM child", [])? == 3
+    assert sql.scalar<i64>("SELECT pid FROM other", [])? == 2
+    assert (try sql.exec("INSERT INTO child VALUES(13,999)", [])) is .Err(sql.Error.ForeignKeyViolation)
+}
+
+test "SQLite rebuild preserves CASCADE and SET NULL children and restores enforcement" {
+    let rebuild = sql.Migration { version: 2, name: "name_not_null", up: """
+        PRAGMA foreign_keys = OFF;
+        CREATE TABLE parent_new(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+        INSERT INTO parent_new SELECT id, name FROM parent;
+        DROP TABLE parent;
+        ALTER TABLE parent_new RENAME TO parent
+    """ }
+    provide { std.sys.Clock.Fixed, MemoryWith(migrations: [parent_schema(), rebuild.clone()]) } {
+        assert_parent_links()?
+        assert sql.migrate([rebuild])? == 0
+        // Ordinary migrations still run with enforcement on.
+        let plain = sql.Migration { version: 3, name: "delete", up: """
+            -- PRAGMA foreign_keys = OFF;
+            SELECT 'PRAGMA foreign_keys = OFF';
+            DELETE FROM parent WHERE id = 1
+        """ }
+        assert sql.migrate([plain])? == 1
+        assert sql.scalar<i64>("SELECT count(*) FROM child", [])? == 1
+    }
+}
+
+test "SQLite rebuild rolls back violations, execution errors and automatic rollback before reuse" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Open("/rebuild.db", readers: 1, busy_ms: 0) } {
+        assert sql.migrate([parent_schema()])? == 1
+        let prefix = r#"-- suspend only for this migration
+            PrAgMa main."foreign_keys" /* toggle */ ('off');
+            DELETE FROM parent WHERE id = 2;"#
+        let broken = sql.Migration { version: 2, name: "broken", up: "$prefix PRAGMA foreign_keys = ON" }
+        assert (try sql.migrate([broken])) is .Err(sql.Error.ForeignKeyViolation)
+        assert_parent_links()?
+        let invalid = sql.Migration { version: 2, name: "invalid", up: "$prefix DROP TABLE missing" }
+        assert (try sql.migrate([invalid])) is .Err(sql.Error.Usage)
+        assert_parent_links()?
+        let abort = sql.Migration { version: 2, name: "abort", up: "$prefix INSERT OR ROLLBACK INTO parent VALUES(1,'dup')" }
+        assert (try sql.migrate([abort])) is .Err(sql.Error.UniqueViolation)
+        assert_parent_links()?
+        assert sql.scalar<i64>("SELECT count(*) FROM schema_migrations", [])? == 1
+        assert sql.scalar<i64>("SELECT count(*) FROM parent", [])? == 2
+        let valid = sql.Migration { version: 2, name: "fixed", up: "$prefix INSERT INTO parent VALUES(2,'c'); PRAGMA foreign_keys = ON" }
+        assert sql.migrate([valid])? == 1
+        assert_parent_links()?
+    }
+}
+
+test "SQLite rebuild reserves the writer until rollback and rejects partial suspension" {
+    provide { std.sys.Clock.Fixed, MemoryWith(busy_ms: 0) } {
+        for up in [
+            "SELECT 1; PRAGMA foreign_keys = OFF; DROP TABLE parent",
+            "PRAGMA foreign_keys = 0; PRAGMA foreign_keys = 1; SELECT 1",
+            "PRAGMA foreign_keys = OFF extra",
+        ] {
+            let m = sql.Migration { version: 1, name: "partial", up: up.clone() }
+            assert (try sql.migrate([m])) is .Err(sql.Error.Usage)
+        }
+        assert (try sql.scalar<i64>("SELECT count(*) FROM schema_migrations", [])) is .Err(sql.Error.Usage)
+        let id = sql.Db.begin_sqlite_rebuild()?
+        assert (try sql.exec("CREATE TABLE unrelated(id INT)", [])) is .Err(sql.Error.Busy)
+        assert (try Sqlite.pragma_i64("foreign_keys")) is .Err(sql.Error.Busy)
+        sql.Db.rollback(id)?
+        assert Sqlite.pragma_i64("foreign_keys")? == 1
+    }
+}
+
+test "SQLite rebuild restores enforcement after middleware interrupts the migration" {
+    provide { std.sys.Clock.Fixed, MemoryWith(busy_ms: 0) } {
+        assert sql.migrate([parent_schema()])? == 1
+        let m = sql.Migration { version: 2, name: "budget", up: "PRAGMA foreign_keys = 0; DELETE FROM parent; SELECT 1" }
+        provide { sql.QueryBudget(3) } {
+            assert (try sql.migrate([m])) is .Err(sql.Error.Usage)
+            assert sql.QueryBudgetCtrl.used() == 3
+        }
+        assert_parent_links()?
+        assert sql.scalar<i64>("SELECT count(*) FROM parent", [])? == 2
+        provide { sql.ReadOnly } {
+            assert (try sql.Db.begin_sqlite_rebuild()) is .Err(sql.Error.Usage)
+        }
+        let id = sql.Db.begin(.Immediate)?
+        provide { sql.InTx(id) } {
+            assert (try sql.Db.begin_sqlite_rebuild()) is .Err(sql.Error.Unsupported)
+        }
+        sql.Db.rollback(id)?
     }
 }
