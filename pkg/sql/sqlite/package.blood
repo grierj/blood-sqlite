@@ -1,6 +1,7 @@
 /// SQLite `sql.Db` adapter and pooled layers over `pkg/bsqlite` (`namespace sql.sqlite`).
 Package {
     name: "sql.sqlite"
+    version: "1.0.0"
     caps: [.Clock, .Fs, .Stdio]
     test_caps: [.Env, .Scheduler]
     test_deps: [Dep { name: "verify", source: .Blood }]

@@ -21,9 +21,9 @@ Package {
     name: "example"
     caps: [.Clock, .Fs, .Stdio]
     deps: [
-        Dep { name: "bsqlite", source: .Git { url: "https://github.com/grierj/blood-sqlite.git", branch: "master", path: "pkg/bsqlite" }, caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "sql", source: .Git { url: "https://github.com/grierj/blood-sqlite.git", branch: "master", path: "pkg/sql" }, caps: [.Clock] }
-        Dep { name: "sql.sqlite", source: .Git { url: "https://github.com/grierj/blood-sqlite.git", branch: "master", path: "pkg/sql/sqlite" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", source: .Git { url: "https://github.com/grierj/blood-sqlite.git", tag: "v1.0.0", path: "pkg/bsqlite" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql", source: .Git { url: "https://github.com/grierj/blood-sqlite.git", tag: "v1.0.0", path: "pkg/sql" }, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Git { url: "https://github.com/grierj/blood-sqlite.git", tag: "v1.0.0", path: "pkg/sql/sqlite" }, caps: [.Clock, .Fs, .Stdio] }
     ]
 }
 ```
