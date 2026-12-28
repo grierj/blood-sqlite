@@ -1,37 +1,85 @@
 namespace bsqlite.sql
 
-// Client 0 starts a checkout or transaction. Two other clients can repeatedly
-// queue, time out, and rejoin, including while a granted turn is in flight.
+// Formal proofs for the `WriterState` FIFO writer pool, `ForeignKeysLease`,
+// pooled WAL `ReadOnly` snapshots, pool poisoning, and O(1) sparse-queue compaction.
+
+// --- 1. Full Pool & WriterState protocol proof ---
+
 @derive(Copy, Eq, Hash)
-priv enum WriterLease { Idle, CheckedOut(u64), Deferred, Immediate, ReadOnly, Rebuild }
+priv enum WriterLease {
+    Idle,
+    CheckedOut(u64),
+    Deferred,
+    Immediate,
+    ReadOnly,
+    Fk(bool),
+}
+
+@derive(Copy, Eq, Hash)
+priv enum FkLeaseState {
+    Default,
+    Keep(bool),
+    Restore(bool),
+}
 
 @derive(Eq, Hash)
 priv struct PoolState {
     priv writer: WriterLease = .Idle,
-    priv idle: u64 = 1,
+    priv conn_count: u64 = 1,
+    priv reserved: u64 = 0,
     priv readers: u64 = 0,
+    priv live_readers: u64 = 0,
     priv poisoned: bool = false,
-    priv rebuild: bool = false,
+    priv base_fk: bool = true,
     priv fk: bool = true,
+    priv lease: FkLeaseState = .Default,
     priv queue: Vec<u64> = [],
-    priv wake: u64 = 0,
-    // Outstanding requests in arrival order, independent of wake delivery.
     priv pending: Vec<u64> = [],
 }
 
 @derive(Copy, Eq, Hash)
 priv enum PoolAction {
-    Checkout, Begin(WriterLease), Commit, Rollback, Release, Retire,
-    Read, FinishRead(u64), CancelRead(u64), RetireRead(u64), AttemptWrite,
-    Enqueue(u64), Timeout(u64), Collect(u64), ProbePoison,
+    Checkout,
+    Begin(WriterLease),
+    Commit,
+    Rollback,
+    Release,
+    Retire,
+    ProbeZero,
+    Read,
+    FinishRead,
+    CancelRead,
+    RetireRead,
+    AttemptWrite,
+    Enqueue(u64),
+    Timeout(u64),
+    Cancel(u64),
+    Collect(u64),
+    PoisonPool,
+    CollectPoisoned(u64),
+    PoisonReadRun,
+    PoisonReadCommit,
+    PoisonReadRollback,
+    ProbePoison,
 }
 
 @derive(Copy)
-priv enum PoolFault { None, SkipRestore, LostWake, DoubleRelease, Barge, Stalled }
+priv enum PoolFault {
+    None,
+    SkipRestore,
+    LostWake,
+    DoubleRelease,
+    Barge,
+    ZeroBarge,
+    LeakCancel,
+    UnforwardedCancel,
+    Stalled,
+}
 
 @derive(Copy)
 priv struct PoolSpec {
     priv slots: u64,
+    priv initial_fk: bool = true,
     priv fault: PoolFault = .None,
 }
 
@@ -42,41 +90,79 @@ priv fn forget_request(mut ids: Vec<u64>, id: u64) {
 }
 
 priv fn finish_lease(m: PoolSpec, mut n: PoolState, bad: bool) {
+    let prev_lease = n.lease
     n.writer = .Idle
-    // Retire covers a bad writer, including failure to restore FK enforcement.
-    // Retirement closes the bad connection. A file pool can replace it,
-    // whereas an in-memory database must fail closed and wake everyone.
-    if bad || !(m.fault is .SkipRestore) { n.fk = true }
-    n.rebuild = false
-    if bad && m.slots == 0 {
+    n.lease = .Default
+    if !bad {
+        match prev_lease {
+            .Restore(prior) => if !(m.fault is .SkipRestore) { n.fk = prior },
+            .Keep(_) | .Default => (),
+        }
+    } else if m.slots == 0 {
+        // An in-memory poisoned writer cannot be replaced; fail closed and drain waiters.
         n.poisoned = true
+        n.fk = n.base_fk
+        n.reserved = 0
         n.queue.clear()
         n.pending.clear()
         return
+    } else {
+        // File-backed replacement configures prior for Keep/Restore, or pool default ON.
+        match prev_lease {
+            .Default => {
+                n.base_fk = true
+                n.fk = true
+            }
+            .Keep(prior) | .Restore(prior) => {
+                n.fk = if m.fault is .SkipRestore { true } else { prior }
+            }
+        }
     }
-    n.idle += 1
-    if m.fault is .DoubleRelease { n.idle += 1 }
+    n.conn_count += 1
+    if m.fault is .DoubleRelease { n.conn_count += 1 }
     let index: u64 = if m.fault is .Barge && n.queue.len() > 1 { 1 } else { 0 }
-    n.wake = n.queue.try_remove(index) ?? 0
+    n.reserved = n.queue.try_remove(index) ?? 0
 }
 
 impl verify.Model<PoolState, PoolAction> for PoolSpec {
-    fn init(_m: Self, mut out: Vec<PoolState>) { out.push(PoolState {}) }
+    fn init(m: Self, mut out: Vec<PoolState>) {
+        out.push(PoolState {
+            live_readers: m.slots,
+            base_fk: m.initial_fk,
+            fk: m.initial_fk,
+        })
+    }
 
     fn actions(m: Self, s: PoolState, mut out: Vec<PoolAction>) {
-        if s.poisoned { out.push(.ProbePoison); return }
+        if s.poisoned {
+            if s.reserved != 0 {
+                out.push(.CollectPoisoned(s.reserved))
+            }
+            if s.readers > 0 {
+                out.push(.PoisonReadRun)
+                out.push(.PoisonReadCommit)
+                out.push(.PoisonReadRollback)
+            }
+            if s.reserved == 0 { out.push(.ProbePoison) }
+            return
+        }
+        if s.readers == 0 { out.push(.ProbeZero) }
         if s.readers < m.slots { out.push(.Read) }
-        for i in 0..s.readers {
-            out.push(.FinishRead(i))
-            out.push(.CancelRead(i))
-            out.push(.RetireRead(i))
+        if s.readers > 0 {
+            out.push(.FinishRead)
+            out.push(.CancelRead)
+            out.push(.RetireRead)
         }
         if s.readers > 0 || s.writer is .ReadOnly { out.push(.AttemptWrite) }
-        if s.writer is .Idle && s.wake == 0 {
+        if m.slots > 0 && s.readers == m.slots && s.writer is .Idle {
+            out.push(.PoisonPool)
+        }
+        if s.writer is .Idle && s.reserved == 0 {
             out.push(.Checkout)
             out.push(.Begin(.Deferred))
             out.push(.Begin(.Immediate))
-            out.push(.Begin(.Rebuild))
+            out.push(.Begin(.Fk(false)))
+            out.push(.Begin(.Fk(true)))
             if m.slots == 0 { out.push(.Begin(.ReadOnly)) }
             return
         }
@@ -88,7 +174,8 @@ impl verify.Model<PoolState, PoolAction> for PoolSpec {
         for id in 1..=2 {
             if s.pending.contains(id) {
                 out.push(.Timeout(id))
-                if s.wake == id { out.push(.Collect(id)) }
+                out.push(.Cancel(id))
+                if s.reserved == id { out.push(.Collect(id)) }
             } else if s.writer != WriterLease.CheckedOut(id) {
                 out.push(.Enqueue(id))
             }
@@ -98,33 +185,77 @@ impl verify.Model<PoolState, PoolAction> for PoolSpec {
     fn step(m: Self, s: PoolState, a: PoolAction) -> Option<PoolState> {
         let n = s.clone()
         match a {
-            .Checkout => { n.writer = .CheckedOut(0); n.idle -= 1 },
+            .Checkout => {
+                n.writer = .CheckedOut(0)
+                n.conn_count -= 1
+            }
             .Begin(mode) => {
                 n.writer = mode
-                n.idle -= 1
-                n.rebuild = mode is .Rebuild
-                n.fk = !n.rebuild
-            },
+                n.conn_count -= 1
+                if mode is .Fk(target) {
+                    n.lease = if s.fk == target { .Keep(s.fk) } else { .Restore(s.fk) }
+                    n.fk = target
+                }
+            }
             .Release | .Commit | .Rollback | .Retire => finish_lease(m, mut n, a is .Retire),
+            .ProbeZero => {
+                if m.fault is .ZeroBarge && s.reserved != 0 {
+                    n.reserved = 0
+                    n.conn_count -= 1
+                    n.writer = .CheckedOut(0)
+                }
+            }
             .Read => n.readers += 1,
-            .FinishRead(_) | .CancelRead(_) | .RetireRead(_) => n.readers -= 1,
+            .FinishRead | .CancelRead | .RetireRead => n.readers -= 1,
             .AttemptWrite | .ProbePoison => (),
-            .Enqueue(id) => { n.queue.push(id); n.pending.push(id) },
-            .Timeout(id) if id != s.wake => {
+            .Enqueue(id) => {
+                n.queue.push(id)
+                n.pending.push(id)
+            }
+            .Timeout(id) if id != s.reserved => {
                 forget_request(mut n.queue, id)
                 forget_request(mut n.pending, id)
-            },
+            }
+            .Cancel(id) if id != s.reserved => {
+                forget_request(mut n.queue, id)
+                forget_request(mut n.pending, id)
+            }
+            .Cancel(id) => {
+                forget_request(mut n.pending, id)
+                if m.fault is .LeakCancel {
+                    n.reserved = 0
+                    n.conn_count = 0
+                } else if m.fault is .UnforwardedCancel {
+                    n.reserved = 0
+                } else {
+                    n.reserved = n.queue.try_remove(0) ?? 0
+                }
+            }
             .Collect(_) if m.fault is .Stalled => (),
             .Timeout(id) | .Collect(id) => {
-                // Once removed by return_writer, even a racing timer must
-                // accept the reserved turn. It can no longer cancel.
-                n.wake = 0
+                // Once reserved by return_writer, even a racing timer observes WaitWake.Ready
+                // and claims the connection instead of dropping the reservation.
+                n.reserved = 0
                 if !(m.fault is .LostWake && a is .Timeout) {
                     n.writer = .CheckedOut(id)
-                    n.idle -= 1
+                    n.conn_count -= 1
                     forget_request(mut n.pending, id)
                 }
-            },
+            }
+            .PoisonPool => {
+                n.poisoned = true
+                n.queue.clear()
+                n.pending.clear()
+                if s.reserved != 0 { n.pending.push(s.reserved) }
+            }
+            .CollectPoisoned(id) => {
+                n.reserved = 0
+                forget_request(mut n.pending, id)
+            }
+            .PoisonReadRun | .PoisonReadCommit | .PoisonReadRollback => {
+                n.readers -= 1
+                n.live_readers -= 1
+            }
         }
         .Some(n)
     }
@@ -132,23 +263,49 @@ impl verify.Model<PoolState, PoolAction> for PoolSpec {
     fn check(m: Self, s: PoolState, mut broken: Vec<verify.FailureId>) {
         let held: u64 = if s.writer is .Idle { 0 } else { 1 }
         if s.poisoned {
-            if held + s.idle + s.wake + s.pending.len() != 0 {
+            if held != 0 || !s.queue.is_empty() {
                 broken.push(verify.FailureId.invariant("pool", .Custom("poison")))
             }
-        } else if held + s.idle != 1 || (held != 0 && s.wake != 0) {
-            broken.push(verify.FailureId.invariant("pool", .Custom("exclusive")))
+            if s.reserved == 0 && !s.pending.is_empty() {
+                broken.push(verify.FailureId.invariant("pool", .Custom("poison")))
+            }
+            if s.reserved != 0 && (s.conn_count != 1 || s.pending != [s.reserved]) {
+                broken.push(verify.FailureId.invariant("pool", .Custom("poison")))
+            }
+            if m.slots == 0 && (s.conn_count != 0 || s.reserved != 0) {
+                broken.push(verify.FailureId.invariant("pool", .Custom("poison")))
+            }
+        } else {
+            if held + s.conn_count != 1 || (held != 0 && s.reserved != 0) {
+                broken.push(verify.FailureId.invariant("pool", .Custom("exclusive")))
+            }
+            match s.writer {
+                .Fk(target) => {
+                    let want_lease: FkLeaseState = if s.base_fk == target {
+                        .Keep(s.base_fk)
+                    } else {
+                        .Restore(s.base_fk)
+                    }
+                    if s.fk != target || s.lease != want_lease {
+                        broken.push(verify.FailureId.invariant("pool", .Custom("foreign keys")))
+                    }
+                }
+                _ => {
+                    if s.fk != s.base_fk || !(s.lease is .Default) {
+                        broken.push(verify.FailureId.invariant("pool", .Custom("foreign keys")))
+                    }
+                }
+            }
+            let outstanding: Vec<u64> = []
+            if s.reserved != 0 { outstanding.push(s.reserved) }
+            for id in s.queue { outstanding.push(id) }
+            if outstanding != s.pending || (held == 0 && s.reserved == 0 && !s.queue.is_empty()) {
+                broken.push(verify.FailureId.invariant("pool", .Custom("FIFO")))
+            }
         }
-        if s.rebuild != (s.writer is .Rebuild) || s.fk == s.rebuild {
-            broken.push(verify.FailureId.invariant("pool", .Custom("foreign keys")))
-        }
-        if s.readers > m.slots || (m.slots != 0 && s.writer is .ReadOnly) {
+        if s.readers > s.live_readers || s.live_readers > m.slots
+            || (m.slots != 0 && s.writer is .ReadOnly) {
             broken.push(verify.FailureId.invariant("pool", .Custom("readers")))
-        }
-        let outstanding: Vec<u64> = []
-        if s.wake != 0 { outstanding.push(s.wake) }
-        for id in s.queue { outstanding.push(id) }
-        if outstanding != s.pending || (held == 0 && s.wake == 0 && !s.queue.is_empty()) {
-            broken.push(verify.FailureId.invariant("pool", .Custom("FIFO")))
         }
     }
 }
@@ -156,16 +313,39 @@ impl verify.Model<PoolState, PoolAction> for PoolSpec {
 impl verify.Named<PoolAction> for PoolSpec {
     fn action_name(_m: Self, a: PoolAction) -> str {
         match a {
-            .Checkout => "checkout", .Begin(_) => "begin", .Commit => "commit", .Rollback => "rollback",
-            .Release => "release", .Retire => "retire", .Read => "read", .FinishRead(_) => "commit reader",
-            .CancelRead(_) => "rollback reader", .RetireRead(_) => "retire reader", .AttemptWrite => "read-only write",
-            .Enqueue(_) => "enqueue", .Timeout(_) => "timeout", .Collect(_) => "collect", .ProbePoison => "poison",
+            .Checkout => "checkout",
+            .Begin(_) => "begin",
+            .Commit => "commit",
+            .Rollback => "rollback",
+            .Release => "release",
+            .Retire => "retire",
+            .ProbeZero => "probe zero",
+            .Read => "read",
+            .FinishRead => "commit reader",
+            .CancelRead => "rollback reader",
+            .RetireRead => "retire reader",
+            .AttemptWrite => "read-only write",
+            .Enqueue(_) => "enqueue",
+            .Timeout(_) => "timeout",
+            .Cancel(_) => "cancel",
+            .Collect(_) => "collect",
+            .PoisonPool => "poison pool",
+            .CollectPoisoned(_) => "collect poisoned",
+            .PoisonReadRun => "poisoned reader run",
+            .PoisonReadCommit => "poisoned reader commit",
+            .PoisonReadRollback => "poisoned reader rollback",
+            .ProbePoison => "poison",
         }
     }
 }
 
 @derive(Copy)
-priv enum PoolPred { Waiting(u64), ServedOrCancelled(u64), Granted(u64), Acquired(u64) }
+priv enum PoolPred {
+    Waiting(u64),
+    ServedOrCancelled(u64),
+    Granted(u64),
+    AcquiredOrCancelled(u64),
+}
 
 @derive(Copy, Eq)
 priv enum PoolLaw { Finish, Collect }
@@ -174,74 +354,51 @@ impl verify.Temporal<PoolState, PoolAction, PoolPred, PoolLaw> for PoolSpec {
     fn holds(_m: Self, p: PoolPred, s: PoolState) -> bool {
         match p {
             .Waiting(id) => s.pending.contains(id),
-            .Granted(id) => s.wake == id,
-            .Acquired(id) => s.writer == WriterLease.CheckedOut(id),
+            .Granted(id) => s.reserved == id,
+            .AcquiredOrCancelled(id) => s.writer == WriterLease.CheckedOut(id) || !s.pending.contains(id),
             .ServedOrCancelled(id) => s.writer == WriterLease.CheckedOut(id) || !s.pending.contains(id),
         }
     }
+
     fn law(_m: Self, a: PoolAction) -> Option<PoolLaw> {
         match a {
             .Commit | .Rollback | .Release => .Some(.Finish),
-            .Collect(_) => .Some(.Collect),
+            .Collect(_) | .CollectPoisoned(_) => .Some(.Collect),
             _ => .None,
         }
     }
+
     fn law_bit(_m: Self, law: PoolLaw) -> u8 { if law is .Finish { 0 } else { 1 } }
+
     fn properties(_m: Self, mut props: Vec<verify.Property<PoolPred>>, mut fair: Vec<verify.Fairness<PoolLaw>>) {
         for id in 1..=2 {
             props.push(.LeadsTo { trigger: .Waiting(id), response: .ServedOrCancelled(id) })
-            // A granted waiter has passed the cancellation point.
-            props.push(.LeadsTo { trigger: .Granted(id), response: .Acquired(id) })
+            props.push(.LeadsTo { trigger: .Granted(id), response: .AcquiredOrCancelled(id) })
         }
         fair.push(.Weak { law: .Finish })
         fair.push(.Weak { law: .Collect })
     }
 }
 
-priv fn pool_mutant(name: str, fault: PoolFault, kind: str) -> verify.BreakVerdict {
-    let sp = verify.spec<PoolSpec, PoolState, PoolAction>(PoolSpec { slots: 0, fault })
+priv fn pool_mutant(name: str, initial_fk: bool, fault: PoolFault, kind: str) -> verify.BreakVerdict {
+    let sp = verify.spec<PoolSpec, PoolState, PoolAction>(PoolSpec { slots: 0, initial_fk, fault })
     verify.breaks(name, sp.try_explore(.{}).verdict, kind: .Some(.Custom(kind.clone())))
 }
 
-test "Pool conserves writer turns, restores foreign keys and serves every surviving waiter" {
-    // This mutation preserves every safety invariant but can stutter
-    // forever on a fair collect, so only the temporal checker can catch it.
-    let stalled = verify.spec<PoolSpec, PoolState, PoolAction>(PoolSpec { slots: 0, fault: .Stalled })
-    let graph = stalled.explore(.{ deadlock: true })
-    verify.assert_all_break([
-        verify.breaks("stalled wake", stalled.try_liveness(graph, .{}), kind: .Some(.Liveness)),
-        pool_mutant("skipped FK restore", .SkipRestore, "foreign keys"),
-        pool_mutant("timeout lost a grant", .LostWake, "FIFO"),
-        pool_mutant("double release", .DoubleRelease, "exclusive"),
-        pool_mutant("second waiter barged", .Barge, "FIFO"),
-    ])
-    for slots in [0u64, 2] {
-        let sp = verify.spec<PoolSpec, PoolState, PoolAction>(PoolSpec { slots })
-        let space = sp.explore(.{ deadlock: true })
-        assert space.states_len() == (if slots == 0 { 35 } else { 87 })
-        sp.liveness(space, .{})
-        let sut = PoolSut { slots }
-        if slots == 0 || supports_wal_readers() {
-            sp.conform(space, mut sut, .{})
-            assert sut.prefixes.len() == space.generated_edges()
-        }
-    }
-}
-
 // A Sut is non-linear and pure. Replay its prefix on a fresh MemFs so that
-// every observation comes from real channels, flags, ActiveTxs and databases.
+// every observation comes from real WriterState mutexes, channels, ActiveTxs and databases.
 priv struct PoolSut {
     priv slots: u64,
+    priv initial_fk: bool = true,
     priv path: Vec<PoolAction> = [],
-    // conform resets before every edge. Reuse observations of identical
-    // prefixes. Each distinct path still runs from scratch on its own pool.
     priv prefixes: Map<Vec<PoolAction>, PoolState> = Map.new<Vec<PoolAction>, PoolState>(),
     priv seen: PoolState = PoolState {},
 }
 
-priv struct BlockedWriter {
-    priv id: u64,
-    priv waiter: WriterWaiter,
+priv linear struct BlockedWriter {
+    priv client_id: u64,
+    priv waiter_id: u64,
+    priv channel: std.sync.Channel<u8>,
 }
 
 priv struct PoolClients {
@@ -250,6 +407,8 @@ priv struct PoolClients {
     priv owner: u64 = 0,
     priv tx: u64 = 0,
     priv immediate: bool = false,
+    priv fk_tx: Option<bool> = .None,
+    priv base_fk: bool = true,
     priv readers: Vec<u64> = [],
 }
 
@@ -257,32 +416,81 @@ priv fn close_clients(move clients: PoolClients) needs { std.sys.Fs } {
     let PoolClients { held, blocked, .. } = move clients
     close_conn_vec(move held)
     for client in move blocked {
-        let BlockedWriter { waiter, .. } = move client
-        let WriterWaiter { ready, .. } = move waiter
-        std.sync.Shared.release(move ready)
+        let BlockedWriter { channel, .. } = move client
+        std.sync.Channel.release<u8>(move channel)
     }
 }
 
-priv fn resolve_waiter(p: Pool, mut clients: PoolClients, id: u64, timeout: bool) fails { sql.Error } {
+priv fn remove_blocked_client(mut clients: PoolClients, client_id: u64) -> BlockedWriter fails { sql.Error } {
     for i in 0..clients.blocked.len_linear() {
-        if clients.blocked.view_linear()[i].id != id { continue }
-        let .Some(client) = move clients.blocked.try_remove(i) else { fail sql.Error.Internal }
-        let BlockedWriter { waiter, .. } = move client
-        let WriterWaiter { ticket, ready } = move waiter
-        defer std.sync.Shared.release(move ready)
-        if timeout {
-            match (try cancel_writer_turn(p, ticket)) {
-                .Err(.Busy) => return,
-                .Err(e) => fail e,
-                .Ok(_) => (),
-            }
+        if clients.blocked.view_linear()[i].client_id == client_id {
+            let .Some(client) = move clients.blocked.try_remove(i) else { fail sql.Error.Internal }
+            return move client
         }
-        if !ready.with({ f: std.sync.WaitFlag => f.is_set() }) { fail sql.Error.Internal }
-        clients.held.push_linear(recv_pool_channel<Conn>(p, p.writer)?)
-        clients.owner = id
-        return
     }
     fail sql.Error.Internal
+}
+
+priv fn resolve_waiter(
+    p: Pool,
+    mut clients: PoolClients,
+    client_id: u64,
+    wake: WaitWake,
+    expect_ready_byte: bool,
+) needs { std.sys.Fs } fails { sql.Error } {
+    let client = remove_blocked_client(mut clients, client_id)?
+    let BlockedWriter { waiter_id, channel, .. } = move client
+    defer std.sync.Channel.release<u8>(move channel)
+    if expect_ready_byte {
+        if !(std.sync.Channel.recv_timeout<u8>(channel, 0) is .Ok(0)) {
+            fail sql.Error.Internal
+        }
+    }
+    let finish = std.sync.Mutex.with<WriterState, AcquireFinish>(p.writer, { mut state =>
+        finish_writer_acquire(mut state, waiter_id, wake)
+    })
+    match move finish {
+        .Acquired(conn) => {
+            if !(wake is .Ready) {
+                conn_close(move conn)
+                fail sql.Error.Internal
+            }
+            // Racing timeout on a reserved waiter must still have received the handoff byte.
+            if !expect_ready_byte {
+                if !(std.sync.Channel.recv_timeout<u8>(channel, 0) is .Ok(0)) {
+                    conn_close(move conn)
+                    fail sql.Error.Internal
+                }
+            }
+            clients.held.push_linear(move conn)
+            clients.owner = client_id
+        }
+        .Forward { error, notify } => {
+            notify_and_release_sink(move notify)
+            if !(wake is .Cancelled) || error != .Connection { fail sql.Error.Internal }
+        }
+        .Unlinked { error, drop_sink } => {
+            std.sync.Sink.release<u8>(move drop_sink)
+            // Dropping the sole sink must close the waiter's signal channel.
+            if !(std.sync.Channel.recv_timeout<u8>(channel, 0) is .Err(.Closed)) {
+                fail sql.Error.Internal
+            }
+            let want: sql.Error = match wake {
+                .Ready => .Busy,
+                .Cancelled => .Connection,
+                .Poisoned => .Transaction,
+            }
+            if error != want { fail sql.Error.Internal }
+        }
+        .Fail(error) => {
+            let want: sql.Error = match wake {
+                .Ready => .Busy,
+                .Cancelled => .Connection,
+                .Poisoned => .Transaction,
+            }
+            if error != want { fail sql.Error.Internal }
+        }
+    }
 }
 
 priv fn retire_tx(p: Pool, id: u64) needs { std.sys.Fs } fails { sql.Error } {
@@ -292,65 +500,203 @@ priv fn retire_tx(p: Pool, id: u64) needs { std.sys.Fs } fails { sql.Error } {
     if reader is .None { pool_rollback(p, id)? }
 }
 
-priv fn pool_apply(p: Pool, mut clients: PoolClients, a: PoolAction) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn probe_zero_wait(p: Pool, expect_idle: bool) needs { std.sys.Fs } fails { sql.Error } {
+    let attempt = std.sync.Mutex.try_with<WriterState, Result<Conn, sql.Error>>(p.writer, { mut state =>
+        if state.closed || is_poisoned(p) {
+            .Err(writer_closed_error(p))
+        } else {
+            match move writer_state_try_take_idle(mut state) {
+                .Some(conn) => .Ok(move conn),
+                .None => .Err(.Busy),
+            }
+        }
+    })
+    match move attempt {
+        .Some(.Ok(conn)) => {
+            release_writer(p, move conn, false)
+            if !expect_idle { fail sql.Error.Internal }
+        }
+        .Some(.Err(.Busy)) => {
+            if expect_idle { fail sql.Error.Internal }
+        }
+        .Some(.Err(e)) => fail e,
+        .None => fail sql.Error.Internal,
+    }
+}
+
+priv fn drain_poisoned_waiters(p: Pool, mut clients: PoolClients) fails { sql.Error } {
+    let reserved_wid: Option<u64> = std.sync.Mutex.with<WriterState, Option<u64>>(p.writer, { state =>
+        match state.slot {
+            .Reserved { id, .. } => .Some(id),
+            .Idle | .CheckedOut => .None,
+        }
+    })
+    let remaining = Vec.new_linear<BlockedWriter>()
+    while (move clients.blocked.try_remove(0)) is .Some(bw) {
+        if reserved_wid == .Some(bw.waiter_id) {
+            remaining.push_linear(move bw)
+        } else {
+            let BlockedWriter { channel, .. } = move bw
+            let closed = std.sync.Channel.recv_timeout<u8>(channel, 0) is .Err(.Closed)
+            std.sync.Channel.release<u8>(move channel)
+            if !closed {
+                for r in move remaining {
+                    let BlockedWriter { channel: ch, .. } = move r
+                    std.sync.Channel.release<u8>(move ch)
+                }
+                fail sql.Error.Internal
+            }
+        }
+    }
+    for r in move remaining { clients.blocked.push_linear(move r) }
+}
+
+priv fn pool_apply(
+    p: Pool,
+    slots: u64,
+    mut clients: PoolClients,
+    a: PoolAction,
+) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     match a {
         .Checkout => {
             clients.held.push_linear(acquire_writer(p)?)
             clients.owner = 0
-        },
+        }
         .Begin(mode) => {
+            clients.fk_tx = .None
             clients.tx = match mode {
                 .Deferred => pool_begin(p, .Deferred)?,
                 .Immediate => pool_begin(p, .Immediate)?,
                 .ReadOnly => pool_begin(p, .ReadOnly)?,
-                .Rebuild => {
-                    let (id, prior) = pool_begin_with_foreign_keys(p, .Off)?
-                    if prior != .On { fail sql.Error.Internal }
+                .Fk(target) => {
+                    let fk_mode: sql.ForeignKeysMode = if target { .On } else { .Off }
+                    let (id, prior) = pool_begin_with_foreign_keys(p, fk_mode)?
+                    let want_prior: sql.ForeignKeysMode = if clients.base_fk { .On } else { .Off }
+                    if prior != want_prior { fail sql.Error.Internal }
+                    clients.fk_tx = .Some(target)
                     id
-                },
+                }
                 _ => fail sql.Error.Internal,
             }
-            // Deferred and immediate are not distinguished on ActiveTx.
             clients.immediate = mode is .Immediate
-        },
+        }
         .Commit | .Rollback => {
             if a is .Commit { pool_commit(p, clients.tx)? } else { pool_rollback(p, clients.tx)? }
             clients.tx = 0
-        },
-        .Retire if clients.tx != 0 => { retire_tx(p, clients.tx)?; clients.tx = 0 },
+            clients.fk_tx = .None
+        }
+        .Retire if clients.tx != 0 => {
+            let default_lease = clients.fk_tx is .None
+            retire_tx(p, clients.tx)?
+            clients.tx = 0
+            clients.fk_tx = .None
+            if is_poisoned(p) { drain_poisoned_waiters(p, mut clients)? }
+            else if slots > 0 && default_lease { clients.base_fk = true }
+        }
         .Release | .Retire => {
             let .Some(conn) = move clients.held.try_remove(0) else { fail sql.Error.Internal }
+            let default_lease = conn.restore_fk is .Default
             release_writer(p, move conn, a is .Retire)
-        },
+            if is_poisoned(p) { drain_poisoned_waiters(p, mut clients)? }
+            else if (a is .Retire) && slots > 0 && default_lease { clients.base_fk = true }
+        }
+        .ProbeZero => {
+            let expect_idle = clients.tx == 0 && clients.held.is_empty_linear()
+                && clients.blocked.is_empty_linear()
+            probe_zero_wait(p, expect_idle)?
+        }
         .Read => clients.readers.push(pool_begin(p, .ReadOnly)?),
-        .FinishRead(i) | .CancelRead(i) | .RetireRead(i) => {
-            let .Some(id) = clients.readers.try_remove(i) else { fail sql.Error.Internal }
+        .FinishRead | .CancelRead | .RetireRead => {
+            let .Some(id) = clients.readers.try_remove(0) else { fail sql.Error.Internal }
             if a is .FinishRead { pool_commit(p, id)? }
             else if a is .CancelRead { pool_rollback(p, id)? }
             else { retire_tx(p, id)? }
-        },
+        }
         .AttemptWrite => {
             let id = clients.readers.get_cloned(0) ?? clients.tx
             if !((try pool_run(p, .In(id), .Exec, "CREATE TABLE forbidden(k)", [], 0)) is .Err(.Transaction)) {
                 fail sql.Error.Internal
             }
-        },
+        }
         .Enqueue(id) => {
-            let .Some(waiter) = move request_writer_turn(p)? else { fail sql.Error.Internal }
-            clients.blocked.push_linear(BlockedWriter { id, waiter: move waiter })
-        },
-        .Collect(id) | .Timeout(id) => resolve_waiter(p, mut clients, id, a is .Timeout)?,
+            let start = std.sync.Mutex.with<WriterState, AcquireStart>(p.writer, { mut state =>
+                if state.closed || is_poisoned(p) {
+                    .Fail(writer_closed_error(p))
+                } else {
+                    match move writer_state_try_take_idle(mut state) {
+                        .Some(conn) => .Acquired(move conn),
+                        .None => {
+                            let wid = next_writer_waiter_id(mut state)
+                            let channel = std.sync.Channel.new<u8>(1)
+                            let sink = std.sync.Channel.sink<u8>(channel)
+                            writer_state_push_waiter(mut state, WriterWaiter { id: wid, sink: move sink })
+                            .Wait { id: wid, channel: move channel, timeout_ns: p.busy_ns }
+                        }
+                    }
+                }
+            })
+            match move start {
+                .Wait { id: waiter_id, channel, .. } => {
+                    clients.blocked.push_linear(BlockedWriter {
+                        client_id: id,
+                        waiter_id,
+                        channel: move channel,
+                    })
+                }
+                .Acquired(conn) => { conn_close(move conn); fail sql.Error.Internal }
+                .Fail(e) => fail e,
+            }
+        }
+        .Collect(id) => resolve_waiter(p, mut clients, id, .Ready, true)?,
+        .Timeout(id) => resolve_waiter(p, mut clients, id, .Ready, false)?,
+        .Cancel(id) => resolve_waiter(p, mut clients, id, .Cancelled, false)?,
+        .PoisonPool => {
+            mark_poisoned(p)
+            drain_poisoned_waiters(p, mut clients)?
+        }
+        .CollectPoisoned(id) => resolve_waiter(p, mut clients, id, .Poisoned, false)?,
+        .PoisonReadRun => {
+            let .Some(id) = clients.readers.try_remove(0) else { fail sql.Error.Internal }
+            if !((try pool_run(p, .In(id), .Query, "SELECT 1", [], 0)) is .Err(.Transaction)) {
+                fail sql.Error.Internal
+            }
+        }
+        .PoisonReadCommit => {
+            let .Some(id) = clients.readers.try_remove(0) else { fail sql.Error.Internal }
+            if !((try pool_commit(p, id)) is .Err(.Transaction)) {
+                fail sql.Error.Internal
+            }
+        }
+        .PoisonReadRollback => {
+            let .Some(id) = clients.readers.try_remove(0) else { fail sql.Error.Internal }
+            pool_rollback(p, id)?
+        }
         .ProbePoison => {
             match move (try acquire_writer(p)) {
                 .Err(.Transaction) => (),
-                .Ok(c) => { conn_close(move c); fail sql.Error.Internal },
+                .Ok(c) => { conn_close(move c); fail sql.Error.Internal }
                 .Err(e) => fail e,
             }
             for mode in [sql.TxMode.Deferred, .Immediate, .ReadOnly] {
                 if !((try pool_begin(p, mode)) is .Err(.Transaction)) { fail sql.Error.Internal }
             }
-            if !((try pool_begin_with_foreign_keys(p, .Off)) is .Err(.Transaction)) { fail sql.Error.Internal }
-        },
+            for fk_mode in [sql.ForeignKeysMode.Off, .On] {
+                if !((try pool_begin_with_foreign_keys(p, fk_mode)) is .Err(.Transaction)) {
+                    fail sql.Error.Internal
+                }
+            }
+            if !((try pool_run(p, .Auto, .Query, "SELECT 1", [], 0)) is .Err(.Transaction)) {
+                fail sql.Error.Internal
+            }
+        }
+    }
+}
+
+priv fn lease_to_state(lease: ForeignKeysLease) -> FkLeaseState {
+    match lease {
+        .Default => .Default,
+        .Keep(m) => .Keep(m is .On),
+        .Restore(m) => .Restore(m is .On),
     }
 }
 
@@ -359,37 +705,155 @@ priv fn observe_conn(mut conn: Conn, active: bool, mut seen: PoolState) needs { 
         fail sql.Error.Internal
     }
     if !active && conn.read_only { fail sql.Error.Internal }
-    seen.rebuild = conn.restore_fk is .Restore(.On)
+    seen.lease = lease_to_state(conn.restore_fk)
     let (rows, _) = run_stmt(mut conn.body[0].db, "PRAGMA foreign_keys", [], .Rows, false)?
     seen.fk = decode_scalar_i64_rows(rows)? == 1
 }
 
-priv fn observe_writer(p: Pool, mut clients: PoolClients, mut seen: PoolState) needs { std.sys.Fs } fails { sql.Error } {
+priv fn inspect_writer_slot(mut slot: WriterSlot) -> Result<(FkLeaseState, bool), sql.Error> needs { std.sys.Fs } {
+    let current = move slot
+    match move current {
+        .Idle(conn) => {
+            let tmp = PoolState {}
+            let res = try observe_conn(mut conn, false, mut tmp)
+            slot = .Idle(move conn)
+            match res {
+                .Ok(_) => .Ok((tmp.lease, tmp.fk)),
+                .Err(e) => .Err(e),
+            }
+        }
+        .Reserved { id, conn } => {
+            let tmp = PoolState {}
+            let res = try observe_conn(mut conn, false, mut tmp)
+            slot = .Reserved { id, conn: move conn }
+            match res {
+                .Ok(_) => .Ok((tmp.lease, tmp.fk)),
+                .Err(e) => .Err(e),
+            }
+        }
+        .CheckedOut => {
+            slot = .CheckedOut
+            .Err(.Internal)
+        }
+    }
+}
+
+priv fn observe_writer_state(
+    p: Pool,
+    mut clients: PoolClients,
+    mut seen: PoolState,
+) needs { std.sys.Fs } fails { sql.Error } {
     if p.active.len() != 1 { fail sql.Error.Internal }
+    let blocked = clients.blocked.view_linear()
+    let (closed, has_slot_conn, reserved_wid, queue_wids) = std.sync.Mutex.with<
+        WriterState,
+        (bool, bool, Option<u64>, Vec<u64>),
+    >(p.writer, { state =>
+        // Verify internal O(1) head-pointer invariants on the live WriterState.
+        if state.waiter_count == 0 {
+            if state.head != 0 || state.waiters.len() != 0 {
+                return (state.closed, false, .None, [std.u64.MAX])
+            }
+        } else {
+            if state.head >= state.waiters.len() || state.waiters[state.head] is .None {
+                return (state.closed, false, .None, [std.u64.MAX])
+            }
+            for i in 0..state.head {
+                if !(state.waiters[i] is .None) {
+                    return (state.closed, false, .None, [std.u64.MAX])
+                }
+            }
+        }
+        let wids: Vec<u64> = []
+        for i in state.head..state.waiters.len() {
+            if state.waiters[i] is .Some(w) { wids.push(w.id) }
+        }
+        if wids.len() != state.waiter_count {
+            return (state.closed, false, .None, [std.u64.MAX])
+        }
+        let (has_conn, res_id): (bool, Option<u64>) = match state.slot {
+            .Idle(_) => (true, .None),
+            .Reserved { id, .. } => (true, .Some(id)),
+            .CheckedOut => (false, .None),
+        }
+        (state.closed, has_conn, res_id, wids)
+    })
+    if queue_wids.len() == 1 && queue_wids[0] == std.u64.MAX { fail sql.Error.Internal }
+    if closed != seen.poisoned { fail sql.Error.Internal }
+    seen.conn_count = if has_slot_conn { 1 } else { 0 }
+
+    // Map reserved waiter_id and queued waiter_ids back to logical client IDs.
+    if reserved_wid is .Some(rwid) {
+        let mapped: u64 = 0
+        for client in blocked {
+            if client.waiter_id == rwid { mapped = client.client_id }
+        }
+        if mapped == 0 { fail sql.Error.Internal }
+        seen.reserved = mapped
+    }
+    for wid in queue_wids {
+        let mapped: u64 = 0
+        for client in blocked {
+            if client.waiter_id == wid { mapped = client.client_id }
+        }
+        if mapped == 0 { fail sql.Error.Internal }
+        seen.queue.push(mapped)
+    }
+    for client in blocked {
+        if seen.poisoned {
+            if reserved_wid != .Some(client.waiter_id) { fail sql.Error.Internal }
+            seen.pending.push(client.client_id)
+        } else {
+            seen.pending.push(client.client_id)
+            if reserved_wid == .Some(client.waiter_id) {
+                if client.channel.len() != 1 { fail sql.Error.Internal }
+            } else {
+                if client.channel.len() != 0 || client.channel.is_closed() {
+                    fail sql.Error.Internal
+                }
+            }
+        }
+    }
+
+    // Observe active tx or checked-out/idle/reserved connection FK + lease state.
     match move lock_active(p)? {
         .Some(tx) => {
             defer put_active(p.active, .Some(move tx))
-            if tx.id != clients.tx || tx.id == 0 || tx.poisoned || !clients.held.is_empty_linear() { fail sql.Error.Internal }
-            seen.writer = if tx.conn.read_only { .ReadOnly } else if tx.conn.restore_fk is .Restore(.On) { .Rebuild }
-                else if clients.immediate { .Immediate } else { .Deferred }
+            if tx.id != clients.tx || tx.id == 0 || tx.poisoned || !clients.held.is_empty_linear() {
+                fail sql.Error.Internal
+            }
+            seen.writer = if tx.conn.read_only {
+                .ReadOnly
+            } else if clients.fk_tx is .Some(target) {
+                .Fk(target)
+            } else if clients.immediate {
+                .Immediate
+            } else {
+                .Deferred
+            }
             observe_conn(mut tx.conn, true, mut seen)?
-        },
+        }
         .None => {
             put_active(p.active, .None)
             if clients.tx != 0 || clients.held.len_linear() > 1 { fail sql.Error.Internal }
             if !clients.held.is_empty_linear() {
                 seen.writer = .CheckedOut(clients.owner)
                 observe_conn(mut clients.held[0], false, mut seen)?
-            } else if seen.idle == 1 {
-                let .Ok(conn) = move p.writer.try_recv() else { fail sql.Error.Internal }
-                defer return_or_close(p.writer, move conn)
-                observe_conn(mut conn, false, mut seen)?
+            } else if has_slot_conn && !seen.poisoned {
+                // Temporarily inspect the connection inside WriterSlot without disturbing FIFO state.
+                let slot_check: Result<(FkLeaseState, bool), sql.Error> = std.sync.Mutex.with<
+                    WriterState,
+                    Result<(FkLeaseState, bool), sql.Error>,
+                >(p.writer, { mut state => inspect_writer_slot(mut state.slot) })
+                let (lease, fk) = slot_check?
+                seen.lease = lease
+                seen.fk = fk
             }
-        },
+        }
     }
 }
 
-priv fn observe_readers(p: Pool, clients: PoolClients) -> u64 needs { std.sys.Fs } fails { sql.Error } {
+priv fn observe_readers(p: Pool, clients: PoolClients) -> (u64, u64) needs { std.sys.Fs } fails { sql.Error } {
     let slots = p.reader_slots.view_linear()
     let active: Vec<u64> = []
     for i in 0..slots.len() {
@@ -399,67 +863,63 @@ priv fn observe_readers(p: Pool, clients: PoolClients) -> u64 needs { std.sys.Fs
             .None => {
                 put_active(slots[i].active, .None)
                 if id != 0 { fail sql.Error.Internal }
-            },
+            }
             .Some(tx) => {
                 defer put_active(slots[i].active, .Some(move tx))
                 if tx.id != id || id == 0 || tx.poisoned || !tx.conn.read_only || !(tx.conn.restore_fk is .Default)
                     || tx.conn.reader != .Some(i) || !tx.conn.body[0].db.is_in_transaction()
-                    || active.contains(id) || !clients.readers.contains(id) || clients.tx == id { fail sql.Error.Internal }
+                    || active.contains(id) || !clients.readers.contains(id) || clients.tx == id {
+                    fail sql.Error.Internal
+                }
                 active.push(id)
-            },
-        }
-    }
-    if active.len() != clients.readers.len() || p.readers.len() + active.len() != slots.len()
-        || pool_reader_count(p) != slots.len() { fail sql.Error.Internal }
-    active.len()
-}
-
-priv fn observe_turns(p: Pool, clients: PoolClients, mut seen: PoolState) fails { sql.Error } {
-    let blocked = clients.blocked.view_linear()
-    for client in blocked {
-        let ready = client.waiter.ready.with({ f: std.sync.WaitFlag => f.is_set() })
-        if seen.poisoned {
-            if !ready { fail sql.Error.Internal }
-        } else {
-            seen.pending.push(client.id)
-            if ready {
-                if seen.wake != 0 { fail sql.Error.Internal }
-                seen.wake = client.id
             }
         }
     }
-    let (held, queue) = p.turns.with({ mut q: WriterQueue =>
-        let ids: Vec<u64> = []
-        for w in q.waiters.view_linear() {
-            for client in blocked {
-                if client.waiter.ticket == w.ticket { ids.push(client.id) }
-            }
-        }
-        if ids.len() != q.waiters.len_linear() { fail sql.Error.Internal }
-        (q.held, ids)
-    })
-    if !seen.poisoned && held != (seen.wake != 0 || !(seen.writer is .Idle)) { fail sql.Error.Internal }
-    seen.queue = queue
+    let live = pool_reader_count(p)
+    if active.len() != clients.readers.len() || p.readers.len() + active.len() != live {
+        fail sql.Error.Internal
+    }
+    (active.len(), live)
 }
 
-priv fn replay_pool(slots: u64, path: Vec<PoolAction>) -> PoolState needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn replay_pool(
+    slots: u64,
+    initial_fk: bool,
+    path: Vec<PoolAction>,
+) -> PoolState needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let p = if slots == 0 { pool_open_memory(100)? } else { pool_open("/proof.db", slots, 100)? }
     defer pool_close(move p)
     if pool_reader_count(p) != slots { fail sql.Error.Internal }
-    let clients = PoolClients {}
+    if !initial_fk {
+        pool_pragma_exec(p, "foreign_keys = OFF")?
+    }
+    let clients = PoolClients { base_fk: initial_fk }
     defer close_clients(move clients)
-    for a in path { pool_apply(p, mut clients, a)? }
-    let seen = PoolState { idle: p.writer.len(), poisoned: is_poisoned(p) }
-    if seen.poisoned != p.writer.is_closed() { fail sql.Error.Internal }
-    observe_writer(p, mut clients, mut seen)?
-    seen.readers = observe_readers(p, clients)?
-    observe_turns(p, clients, mut seen)?
+    for a in path { pool_apply(p, slots, mut clients, a)? }
+    let seen = PoolState {
+        poisoned: is_poisoned(p),
+        base_fk: clients.base_fk,
+        fk: clients.base_fk,
+    }
+    observe_writer_state(p, mut clients, mut seen)?
+    let (active_readers, live_readers) = observe_readers(p, clients)?
+    seen.readers = active_readers
+    seen.live_readers = live_readers
     seen
 }
 
 impl verify.Sut<PoolState, PoolAction> for PoolSut {
-    fn reset(mut sut: Self) { sut.path.clear(); sut.seen = PoolState {} }
+    fn reset(mut sut: Self) {
+        sut.path.clear()
+        sut.seen = PoolState {
+            live_readers: sut.slots,
+            base_fk: sut.initial_fk,
+            fk: sut.initial_fk,
+        }
+    }
+
     fn observe(sut: Self) -> PoolState { sut.seen.clone() }
+
     fn apply(mut sut: Self, a: PoolAction) fails { verify.Refused } {
         sut.path.push(a)
         if sut.prefixes.lookup(sut.path) is .Some(seen) {
@@ -467,8 +927,324 @@ impl verify.Sut<PoolState, PoolAction> for PoolSut {
             return
         }
         provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-            sut.seen = replay_pool(sut.slots, sut.path) catch { _ => fail verify.Refused {} }
+            sut.seen = replay_pool(sut.slots, sut.initial_fk, sut.path) catch { _ => fail verify.Refused {} }
             sut.prefixes.insert(sut.path.clone(), sut.seen.clone())
         }
+    }
+}
+
+test "Pool proves WriterState FIFO, cancel forwarding, zero-wait, and FK leases (in-memory)" {
+    let stalled = verify.spec<PoolSpec, PoolState, PoolAction>(PoolSpec { slots: 0, fault: .Stalled })
+    let graph = stalled.explore(.{ deadlock: true })
+    verify.assert_all_break([
+        verify.breaks("stalled wake", stalled.try_liveness(graph, .{}), kind: .Some(.Liveness)),
+        pool_mutant("skipped FK restore (ON->OFF)", true, .SkipRestore, "foreign keys"),
+        pool_mutant("skipped FK restore (OFF->ON)", false, .SkipRestore, "foreign keys"),
+        pool_mutant("timeout lost a grant", true, .LostWake, "FIFO"),
+        pool_mutant("double release", true, .DoubleRelease, "exclusive"),
+        pool_mutant("second waiter barged", true, .Barge, "FIFO"),
+        pool_mutant("zero-wait barged", true, .ZeroBarge, "FIFO"),
+        pool_mutant("leaked cancel reservation", true, .LeakCancel, "exclusive"),
+        pool_mutant("unforwarded cancel reservation", true, .UnforwardedCancel, "FIFO"),
+    ])
+
+    for initial_fk in [true, false] {
+        let sp = verify.spec<PoolSpec, PoolState, PoolAction>(PoolSpec { slots: 0, initial_fk })
+        let space = sp.explore(.{ deadlock: true })
+        sp.liveness(space, .{})
+        let sut = PoolSut { slots: 0, initial_fk }
+        sp.conform(space, mut sut, .{})
+        assert sut.prefixes.len() == space.generated_edges()
+    }
+}
+
+test "Pool proves WAL ReadOnly snapshots, FK replacement preservation, and poisoned reader rejection" {
+    if !supports_wal_readers() { return }
+    for (slots, initial_fk) in [(2u64, true), (1u64, false)] {
+        let sp = verify.spec<PoolSpec, PoolState, PoolAction>(PoolSpec { slots, initial_fk })
+        let space = sp.explore(.{ deadlock: true })
+        sp.liveness(space, .{})
+        let sut = PoolSut { slots, initial_fk }
+        sp.conform(space, mut sut, .{})
+        assert sut.prefixes.len() == space.generated_edges()
+    }
+}
+
+// --- 2. Exhaustive O(1) head-pointer & sparse-queue compaction proof over real WriterState ---
+
+@derive(Eq, Hash)
+priv struct QueueShape {
+    priv slots: Vec<bool> = [],
+    priv head: u64 = 0,
+    priv after_remove: bool = false,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum QueueAction {
+    Push,
+    Pop,
+    Remove(u64),
+}
+
+@derive(Copy)
+priv enum QueueFault {
+    None,
+    SkipCompact,
+    StaleHead,
+    WrongFifo,
+}
+
+@derive(Copy)
+priv struct WriterQueueSpec {
+    priv max_len: u64 = WRITER_WAITERS_COMPACT_MIN,
+    priv max_live: u64 = 5,
+    priv fault: QueueFault = .None,
+}
+
+priv fn live_in_shape(s: QueueShape) -> u64 {
+    let count: u64 = 0
+    for live in s.slots { if live { count += 1 } }
+    count
+}
+
+priv fn compact_shape(mut s: QueueShape, fault: QueueFault) {
+    let live = live_in_shape(s)
+    if live == 0 {
+        s.slots.clear()
+        s.head = 0
+        return
+    }
+    if !(fault is .StaleHead) {
+        while s.head < s.slots.len() && !s.slots[s.head] {
+            s.head += 1
+        }
+    }
+    let len = s.slots.len()
+    if !(fault is .SkipCompact) && len >= WRITER_WAITERS_COMPACT_MIN && live <= len - live {
+        let next: Vec<bool> = []
+        for _ in 0..live { next.push(true) }
+        s.slots = next
+        s.head = 0
+    }
+}
+
+impl verify.Model<QueueShape, QueueAction> for WriterQueueSpec {
+    fn init(_m: Self, mut out: Vec<QueueShape>) { out.push(QueueShape {}) }
+
+    fn actions(m: Self, s: QueueShape, mut out: Vec<QueueAction>) {
+        let live = live_in_shape(s)
+        if s.slots.len() < m.max_len && live < m.max_live {
+            out.push(.Push)
+        }
+        if live > 0 {
+            out.push(.Pop)
+            for k in 0..live {
+                out.push(.Remove(k))
+            }
+        }
+    }
+
+    fn step(m: Self, s: QueueShape, a: QueueAction) -> Option<QueueShape> {
+        let n = s.clone()
+        match a {
+            .Push => {
+                n.slots.push(true)
+                n.after_remove = false
+            }
+            .Pop => {
+                if n.head < n.slots.len() { n.slots[n.head] = false }
+                compact_shape(mut n, m.fault)
+                n.after_remove = true
+            }
+            .Remove(k) => {
+                let seen: u64 = 0
+                for i in n.head..n.slots.len() {
+                    if n.slots[i] {
+                        if seen == k {
+                            n.slots[i] = false
+                            break
+                        }
+                        seen += 1
+                    }
+                }
+                compact_shape(mut n, m.fault)
+                n.after_remove = true
+            }
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: QueueShape, mut broken: Vec<verify.FailureId>) {
+        let live = live_in_shape(s)
+        if live == 0 {
+            if s.head != 0 || !s.slots.is_empty() {
+                broken.push(verify.FailureId.invariant("queue", .Custom("empty")))
+            }
+            return
+        }
+        if s.head >= s.slots.len() || !s.slots[s.head] {
+            broken.push(verify.FailureId.invariant("queue", .Custom("head")))
+        }
+        for i in 0..s.head {
+            if s.slots[i] {
+                broken.push(verify.FailureId.invariant("queue", .Custom("head")))
+            }
+        }
+        if s.after_remove && s.slots.len() >= WRITER_WAITERS_COMPACT_MIN && live <= s.slots.len() - live {
+            broken.push(verify.FailureId.invariant("queue", .Custom("compact")))
+        }
+    }
+}
+
+impl verify.Named<QueueAction> for WriterQueueSpec {
+    fn action_name(_m: Self, a: QueueAction) -> str {
+        match a {
+            .Push => "push",
+            .Pop => "pop",
+            .Remove(_) => "remove",
+        }
+    }
+}
+
+priv struct WriterQueueSut {
+    priv fault: QueueFault = .None,
+    priv path: Vec<QueueAction> = [],
+    priv prefixes: Map<Vec<QueueAction>, QueueShape> = Map.new<Vec<QueueAction>, QueueShape>(),
+    priv seen: QueueShape = QueueShape {},
+}
+
+priv fn replay_writer_queue(
+    path: Vec<QueueAction>,
+    fault: QueueFault,
+) -> QueueShape needs { std.sys.Fs } fails { verify.Refused } {
+    let db = bsqlite.Database.open_memory_rw() catch { _ => fail verify.Refused {} }
+    let state = writer_state_new(conn_new(move db, 0))
+    defer writer_state_close(move state)
+
+    let expected_ids: Vec<u64> = []
+    let channels: Vec<(u64, std.sync.Channel<u8>)> = Vec.new_linear<(u64, std.sync.Channel<u8>)>()
+    defer {
+        for pair in move channels {
+            let (_, ch) = move pair
+            std.sync.Channel.release<u8>(move ch)
+        }
+    }
+
+    for step_idx in 0..path.len() {
+        let a = path[step_idx]
+        let is_last = step_idx + 1 == path.len()
+        match a {
+            .Push => {
+                let wid = next_writer_waiter_id(mut state)
+                let ch = std.sync.Channel.new<u8>(1)
+                let sink = std.sync.Channel.sink<u8>(ch)
+                writer_state_push_waiter(mut state, WriterWaiter { id: wid, sink: move sink })
+                expected_ids.push(wid)
+                channels.push_linear((wid, move ch))
+            }
+            .Pop => {
+                let want_idx: u64 = if is_last && (fault is .WrongFifo) && expected_ids.len() > 1 { 1 } else { 0 }
+                let .Some(want_id) = expected_ids.try_remove(want_idx) else { fail verify.Refused {} }
+                let .Some(waiter) = move writer_state_pop_waiter(mut state) else { fail verify.Refused {} }
+                let WriterWaiter { id: got_id, sink } = move waiter
+                std.sync.Sink.release<u8>(move sink)
+                if got_id != want_id { fail verify.Refused {} }
+                // Releasing the popped waiter's sole Sink must close its paired Channel<u8>.
+                let closed = false
+                for i in 0..channels.len_linear() {
+                    if channels.view_linear()[i].0 == got_id {
+                        let .Some((_, ch)) = move channels.try_remove(i) else { fail verify.Refused {} }
+                        closed = std.sync.Channel.recv_timeout<u8>(ch, 0) is .Err(.Closed)
+                        std.sync.Channel.release<u8>(move ch)
+                        break
+                    }
+                }
+                if !closed { fail verify.Refused {} }
+            }
+            .Remove(k) => {
+                let .Some(target_id) = expected_ids.try_remove(k) else { fail verify.Refused {} }
+                let .Some(sink) = move remove_writer_waiter(mut state, target_id) else {
+                    fail verify.Refused {}
+                }
+                std.sync.Sink.release<u8>(move sink)
+                let closed = false
+                for i in 0..channels.len_linear() {
+                    if channels.view_linear()[i].0 == target_id {
+                        let .Some((_, ch)) = move channels.try_remove(i) else { fail verify.Refused {} }
+                        closed = std.sync.Channel.recv_timeout<u8>(ch, 0) is .Err(.Closed)
+                        std.sync.Channel.release<u8>(move ch)
+                        break
+                    }
+                }
+                if !closed { fail verify.Refused {} }
+            }
+        }
+    }
+
+    // Verify exact FIFO ID order, waiter_count, head, and live bitmap on the real WriterState.
+    if state.waiter_count != expected_ids.len() { fail verify.Refused {} }
+    let observed_ids: Vec<u64> = []
+    let slots: Vec<bool> = []
+    for i in 0..state.waiters.len() {
+        match state.waiters[i] {
+            .Some(w) => {
+                slots.push(true)
+                observed_ids.push(w.id)
+            }
+            .None => slots.push(false),
+        }
+    }
+    if observed_ids != expected_ids { fail verify.Refused {} }
+    let after_remove = !path.is_empty() && !(path[path.len() - 1] is .Push)
+    QueueShape { slots, head: state.head, after_remove }
+}
+
+impl verify.Sut<QueueShape, QueueAction> for WriterQueueSut {
+    fn reset(mut sut: Self) { sut.path.clear(); sut.seen = QueueShape {} }
+    fn observe(sut: Self) -> QueueShape { sut.seen.clone() }
+    fn apply(mut sut: Self, a: QueueAction) fails { verify.Refused } {
+        sut.path.push(a)
+        if sut.prefixes.lookup(sut.path) is .Some(seen) {
+            sut.seen = seen
+            return
+        }
+        provide { std.sys.Fs.Empty } {
+            sut.seen = replay_writer_queue(sut.path, sut.fault)?
+            sut.prefixes.insert(sut.path.clone(), sut.seen.clone())
+        }
+    }
+}
+
+test "WriterState sparse queue preserves O(1) head, compaction threshold, FIFO order, and ID wrap" {
+    let skip_compact = verify.spec<WriterQueueSpec, QueueShape, QueueAction>(
+        WriterQueueSpec { fault: .SkipCompact },
+    )
+    let stale_head = verify.spec<WriterQueueSpec, QueueShape, QueueAction>(
+        WriterQueueSpec { fault: .StaleHead },
+    )
+    let sp = verify.spec<WriterQueueSpec, QueueShape, QueueAction>(WriterQueueSpec {})
+    let space = sp.explore(.{ deadlock: true })
+    assert space.states_len() >= 300
+
+    let wrong_fifo = WriterQueueSut { fault: .WrongFifo }
+    verify.assert_all_break([
+        verify.breaks("skipped compaction", skip_compact.try_explore(.{}).verdict, kind: .Some(.Custom("compact"))),
+        verify.breaks("stale head pointer", stale_head.try_explore(.{}).verdict, kind: .Some(.Custom("head"))),
+        verify.breaks("wrong FIFO pop", sp.try_conform(space, mut wrong_fifo, .{}), kind: .Some(.ConformRefused)),
+    ])
+
+    let sut = WriterQueueSut {}
+    sp.conform(space, mut sut, .{})
+    assert sut.prefixes.len() == space.generated_edges()
+
+    // Also prove waiter ID wraparound across u64.MAX -> 0 -> 1.
+    provide { std.sys.Fs.Empty } {
+        let db = bsqlite.Database.open_memory_rw()?
+        let state = writer_state_new(conn_new(move db, 0))
+        defer writer_state_close(move state)
+        state.next_waiter_id = std.u64.MAX
+        assert next_writer_waiter_id(mut state) == std.u64.MAX
+        assert next_writer_waiter_id(mut state) == 0
+        assert next_writer_waiter_id(mut state) == 1
     }
 }

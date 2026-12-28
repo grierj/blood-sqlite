@@ -185,7 +185,7 @@ test "poisoned reader transactions retire and replace their slot" {
 }
 
 priv fn queued_writers(pool: Pool) -> u64 {
-    pool.turns.with(|mut q: WriterQueue| -> u64 { q.waiters.len_linear() })
+    std.sync.Mutex.with<WriterState, u64>(pool.writer, { state => state.waiter_count })
 }
 
 priv fn wait_for_writer(pool: Pool) -> bool {
