@@ -1,0 +1,87 @@
+namespace bsqlite
+
+// Enumerate every list of up to four keys over A, a, a-space and b.
+// Repeated handles, case folds and trailing-space folds are independent.
+@derive(Copy, Eq, Hash, Show)
+priv struct KeyList { priv bits: u32 = 0, priv len: u32 = 0 }
+
+@derive(Copy, Eq, Show)
+priv enum DedupFault { Sound, BinaryOnly, DropLast, Repeat, Reverse }
+
+@derive(Copy)
+priv struct DedupSpec { priv fault: DedupFault }
+
+impl verify.Named<u32> for DedupSpec {
+    fn action_name(_m: Self, a: u32) -> str { "append $a" }
+}
+
+// The oracle ranks represent both equality classes and their relative
+// order. They are independent of compare(), rtrim_len() and the index sort.
+priv fn dedup_matches(s: KeyList, coll: Collation, desc: bool, fault: DedupFault) -> bool {
+    let ranks: [u32; 4] = match coll {
+        .Binary => [0, 1, 2, 3],
+        .NoCase => [0, 0, 1, 2],
+        .RTrim => [0, 1, 1, 2],
+        .Unknown => return false,
+    }
+    let mask = 0u32
+    let vals: Vec<Val> = []
+    for i in 0..s.len {
+        let k = (s.bits >> (2 * i)) & 3
+        mask |= 1u32 << ranks[k]
+        vals.push(.LitText { off: 2 * k, len: if k == 2 { 2 } else { 1 } })
+    }
+    let key = IndexKey { column: 0, coll: if fault == .BinaryOnly { .Binary } else { coll }, desc }
+    if !sort_dedup_unique_class(b"A_a_a b_", .Text, key, mut vals) { return false }
+    if fault == .DropLast && !vals.is_empty() { vals.truncate(vals.len() - 1) }
+    if fault == .Repeat && !vals.is_empty() { let v = vals[0]; vals.push(v) }
+    if fault == .Reverse { vals.reverse() }
+    let prev: Option<u32> = .None
+    for v in vals {
+        let .LitText { off, len } = v else { return false }
+        if off >= 8 || off % 2 != 0 { return false }
+        // Singletons need no comparisons, so RTRIM may leave their padding intact.
+        if off == 4 {
+            if len != 2 && !(coll is .RTrim && len == 1) { return false }
+        } else if len != 1 { return false }
+        let rank = ranks[off / 2]
+        let bit = 1u32 << rank
+        if (mask & bit) == 0 { return false }
+        mask ^= bit
+        if prev is .Some(p) && (if desc { p <= rank } else { p >= rank }) { return false }
+        prev = .Some(rank)
+    }
+    mask == 0
+}
+
+impl verify.Model<KeyList, u32> for DedupSpec {
+    fn init(_m: Self, mut out: Vec<KeyList>) { out.push(KeyList {}) }
+    fn actions(_m: Self, s: KeyList, mut out: Vec<u32>) {
+        if s.len < 4 { for i in 0..4u32 { out.push(i) } }
+    }
+    fn step(_m: Self, s: KeyList, a: u32) -> Option<KeyList> {
+        .Some(KeyList { bits: (s.bits << 2) | a, len: s.len + 1 })
+    }
+    fn check(m: Self, s: KeyList, mut broken: Vec<verify.FailureId>) {
+        for coll in [Collation.Binary, Collation.NoCase, Collation.RTrim] {
+            for desc in [false, true] {
+                if !dedup_matches(s, coll, desc, m.fault) {
+                    broken.push(verify.FailureId.invariant("dedup", .Custom("$coll desc=$desc")))
+                }
+            }
+        }
+    }
+}
+
+test "WITHOUT ROWID keys preserve membership and strict index order" {
+    let sp = verify.spec<DedupSpec, KeyList, u32>(DedupSpec { fault: .Sound })
+    let found = sp.try_explore(.{})
+    found.verdict.assert_proved()
+    assert found.verdict is .Proved { stats: .Graph { states: 341, edges: 340, depth: 4, .. } }
+    let gates: Vec<verify.BreakVerdict> = []
+    for fault in [DedupFault.BinaryOnly, DedupFault.DropLast, DedupFault.Repeat, DedupFault.Reverse] {
+        let mutant = verify.spec<DedupSpec, KeyList, u32>(DedupSpec { fault })
+        gates.push(verify.breaks("$fault", mutant.try_explore(.{}).verdict, op: .Some("dedup")))
+    }
+    verify.assert_all_break(gates)
+}

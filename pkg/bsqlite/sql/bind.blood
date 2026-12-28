@@ -199,11 +199,24 @@ priv fn bind_defaults_at(mut q: Query, t: TableRef, now_ns: i64) fails { Error }
     }
 }
 
+/// True for an unaliased derived table (`Parser.nested` sets `sql.len > 0` for
+/// valid UTF-8 SQL), which has no qualifier name in SQLite.
+priv fn source_is_unnamed(src: Source) -> bool { src.alias is .None && src.sql.len > 0 }
+
+/// Owned qualifier name for `OuterScope`, or `.None` for an unaliased derived table.
+priv fn source_qualifier(src: Source) -> Option<str> {
+    if source_is_unnamed(src) { return .None }
+    .Some((src.alias ?? src.name).clone())
+}
+
 /// SQLite resolves a declared column before its pseudo-rowid names. An alias
 /// replaces (does not supplement) the original table name for qualification.
 priv fn qualifier_matches(src: Source, qualifier: str) -> bool {
-    if src.alias is .Some(alias) { return name_eq(alias, qualifier) }
-    name_eq(src.name, qualifier)
+    !source_is_unnamed(src) && name_eq(src.alias ?? src.name, qualifier)
+}
+
+priv fn outer_qual_matches(outer: OuterScope, qualifier: str) -> bool {
+    !outer.unnamed && name_eq(outer.name, qualifier)
 }
 
 priv fn in_scope_str(q: Query, source: u32, qualifier: Option<str>, require_main: bool) -> bool {
@@ -238,7 +251,7 @@ priv fn resolve_column_mode(q: Query, t: TableRef, name: str, qualifier: Option<
             row_count += 1
             continue
         }
-        if c.visibility is .Merged | .MergedHidden && qualifier is .None { continue }
+        if c.visibility is .Merged | .MergedHidden && (qualifier is .None || found is .Some) { continue }
         if !name_eq(c.name, name) { continue }
         if found is .Some { fail Error.Ambiguous }
         found = .Some(ExprKind.Col(i.to_u32()))
@@ -281,21 +294,98 @@ priv fn resolve_name(q: Query, t: TableRef, name: str, qualifier: Option<StrSpan
     resolve_name_str(q, t, name, qual, require_main)?
 }
 
-priv fn expand_stars(mut q: Query, t: TableRef) fails { Error } {
+/// ASCII case-insensitive order matching `name_eq` (unlike `NOCASE`, does not stop at NUL).
+priv fn name_cmp(a: str, b: str) -> Ordering {
+    for i in 0..std.num.min(a.len, b.len) {
+        let ord = std.text.ascii_lower(a.byte(i)).cmp(std.text.ascii_lower(b.byte(i)))
+        if !(ord is .Equal) { return ord }
+    }
+    a.len.cmp(b.len)
+}
+
+/// SQLite expands `*`/`x.*` as `zDb.zTab.zCol` (`main` for schema objects and TVFs, `*` for
+/// CTEs and derived tables; unaliased derived tables bind by slot). Returns empty (0 allocs)
+/// unless two sources share `(zDb, zTab)`; else maps each column to its target or `u32.MAX`.
+priv fn star_dup_remap(q: Query, t: TableRef) -> Vec<u32> {
+    let ns: u64 = q.sources.len()
+    let rep: Vec<u32> = []
+    for i in 1..ns {
+        let si: Source = q.sources[i]
+        if source_is_unnamed(si) { continue }
+        let inm: str = si.alias ?? si.name
+        let im: bool = si.is_main_table || !(si.tvf_kind is .None)
+        for j in 0..i {
+            let sj: Source = q.sources[j]
+            if im == (sj.is_main_table || !(sj.tvf_kind is .None)) && qualifier_matches(sj, inm) {
+                if rep.len() == 0 { rep = Vec.filled(ns, std.u32.MAX) }
+                rep[j] = j.to_u32(); rep[i] = j.to_u32(); break
+            }
+        }
+    }
+    if rep.len() == 0 || t.cols.len == 0 { return [] }
+    let order: Vec<u32> = []
+    for i in 0..t.cols.len {
+        let c: ColSpec = t.cols[i]
+        if c.source.to_u64() < ns && rep[c.source] != std.u32.MAX && !(c.visibility is .Rowid) {
+            order.push(i.to_u32())
+        }
+    }
+    order.sort_by(|a: u32, b: u32| -> Ordering {
+        let ca: ColSpec = t.cols[a]
+        let cb: ColSpec = t.cols[b]
+        let ro = rep[ca.source].cmp(rep[cb.source])
+        if !(ro is .Equal) { return ro }
+        let no = name_cmp(ca.name, cb.name)
+        if !(no is .Equal) { return no }
+        let so = ca.source.cmp(cb.source)
+        if !(so is .Equal) { return so }
+        a.cmp(b)
+    })
+    let remap: Vec<u32> = Vec.with_capacity(t.cols.len)
+    for i in 0..t.cols.len { remap.push(i.to_u32()) }
+    let k: u64 = 0
+    while k < order.len() {
+        let first: u32 = order[k]
+        let cf: ColSpec = t.cols[first]
+        let end: u64 = k + 1
+        let ambig: bool = false
+        while end < order.len() {
+            let ce: ColSpec = t.cols[order[end]]
+            if rep[ce.source] != rep[cf.source] || !name_eq(ce.name, cf.name) { break }
+            if ce.source != cf.source && !(ce.visibility is .Merged | .MergedHidden) { ambig = true }
+            end += 1
+        }
+        for m in k..end {
+            let idx: u32 = order[m]
+            if ambig { remap[idx] = std.u32.MAX } else if t.cols[idx].source != cf.source { remap[idx] = first }
+        }
+        k = end
+    }
+    remap
+}
+
+priv fn expand_stars(mut q: Query, t: TableRef) -> Vec<(u32, u32)> fails { Error } {
     let expanded: Vec<ProjCol> = []
+    let labels: Vec<(u32, u32)> = []
+    let remap: Vec<u32> = []
+    let remap_ready: bool = false
     q.cols.reverse()
     while (try q.cols.pop()).ok() is .Some(col) {
         if !col.is_star {
             expanded.push(move col)
             continue
         }
+        if !remap_ready { remap = star_dup_remap(q, t); remap_ready = true }
         let qualifier: Option<StrSpan> = q.exprs[col.expr.raw].qualifier
         let before: u64 = expanded.len()
         for i in 0..t.cols.len {
             let c: ColSpec = t.cols[i]
             if !in_scope(q, c.source, qualifier, false) || (c.visibility is .Rowid | .Hidden | .MergedHidden) { continue }
-            if c.visibility is .Merged | .MergedHidden && qualifier is .None { continue }
-            let e: ExprId = push_node(mut q, ExprKind.Col(i.to_u32()))
+            if c.visibility is .Merged && qualifier is .None { continue }
+            let target: u32 = if remap.len() > 0 { remap[i] } else { i.to_u32() }
+            if target == std.u32.MAX { fail Error.Ambiguous }
+            if target != i.to_u32() && c.name != t.cols[target].name { labels.push((expanded.len().to_u32(), i.to_u32())) }
+            let e: ExprId = push_node(mut q, ExprKind.Col(target))
             // bind_query fills every bare column's label from the table column below.
             expanded.push(ProjCol { expr: e, alias: .None, label: "", is_star: false })
         }
@@ -303,6 +393,7 @@ priv fn expand_stars(mut q: Query, t: TableRef) fails { Error } {
         if expanded.len() > 32_767 { fail Error.Unsupported }
     }
     q.cols = expanded
+    labels
 }
 
 priv fn ordinal_target(q: Query, n: i64, at: u32) -> ExprId fails { Error } {
@@ -328,9 +419,9 @@ priv struct OuterBind {
 priv fn is_trigger_qual_str(q: Query, qualifier: Option<str>, in_main: bool) -> bool {
     if in_main { return false }
     let .Some(qs) = qualifier else { return false }
-    if q.outer is .Some(o) && o.require_qualifier && name_eq(qs, o.name) { return true }
+    if q.outer is .Some(o) && o.require_qualifier && outer_qual_matches(o, qs) { return true }
     for o in q.outer_extra {
-        if o.require_qualifier && name_eq(qs, o.name) { return true }
+        if o.require_qualifier && outer_qual_matches(o, qs) { return true }
     }
     false
 }
@@ -346,7 +437,7 @@ priv fn is_trigger_qual(q: Query, qualifier: Option<StrSpan>, in_main: bool) -> 
 priv fn outer_scope_match_idx(outer: OuterScope, q: Query, name: str, qualifier: Option<StrSpan>, in_main: bool) -> Option<u64> {
     if in_main && (outer.require_qualifier || !outer.from_main) { return .None }
     if outer.require_qualifier && qualifier is .None { return .None }
-    if qualifier is .Some(span) && !name_eq(span_str(q.lits.view_of(), span), outer.name) { return .None }
+    if qualifier is .Some(span) && !outer_qual_matches(outer, span_str(q.lits.view_of(), span)) { return .None }
     let qualified: bool = qualifier is .Some
     for i in 0..outer.cols.len() {
         let c: ColSpec = outer.cols[i]
@@ -396,7 +487,7 @@ priv fn outer_consider(o: OuterScope, slot: OuterSlot, q: Query, name: str, qual
             } else if cand.depth == cur.depth {
                 if cand.implicit_rowid != cur.implicit_rowid {
                     if !cand.implicit_rowid { best = .Some(cand); ambiguous = false }
-                } else {
+                } else if cand.implicit_rowid || !(o.cols[col_idx].visibility is .Merged | .MergedHidden) {
                     ambiguous = true
                 }
             }
@@ -453,11 +544,11 @@ priv fn outer_col_slot(outer: OuterScope, name: str) -> Option<u32> {
 
 priv fn outer_trigger_col_slot(q: Query, qualifier: Option<str>, name: str) -> Option<u32> {
     let .Some(qs) = qualifier else { return .None }
-    if q.outer is .Some(o) && o.require_qualifier && name_eq(qs, o.name) {
+    if q.outer is .Some(o) && o.require_qualifier && outer_qual_matches(o, qs) {
         return outer_col_slot(o, name)
     }
     for o in q.outer_extra {
-        if o.require_qualifier && name_eq(qs, o.name) {
+        if o.require_qualifier && outer_qual_matches(o, qs) {
             return outer_col_slot(o, name)
         }
     }
@@ -505,7 +596,9 @@ priv fn apply_outer_bind(mut q: Query, i: u64, ov: OuterBind) fails { Error } {
     q.uses_outer = true
     if !ov.from_trigger && ov.depth < q.min_non_trig_depth { q.min_non_trig_depth = ov.depth }
     if ov.depth < q.min_outer_depth { q.min_outer_depth = ov.depth }
-    if ov.parent_col != std.u32.MAX { q.outer_refs.push((ov.depth, ov.parent_col)) }
+    if ov.parent_col != std.u32.MAX || q.lexical_probe {
+        q.outer_refs.push((ov.depth, ov.parent_col))
+    }
     if q.sites.len() > 0 && ov.track_table is .Some(ti) {
         q.outer_track.push(OuterTrackSite { expr: i.to_u32(), table: ti, col: ov.track_col, aliased: ov.track_aliased })
     }
@@ -672,8 +765,8 @@ priv fn bind_check_tvf_arg(q: Query, e: ExprId, max_col: u64, depth: u32) -> boo
 @derive(Copy)
 priv enum ExprScanMode {
     FnOrAgg,
-    EpHasFunc,
     EmptyInSub,
+    AnySub,
     EpCollInclAgg,
     Reaches(ExprId),
     UnqualAlias(u64),
@@ -683,49 +776,27 @@ priv fn expr_matches_mode(q: Query, e: ExprId, depth: u32, mode: ExprScanMode) -
     if depth >= MAX_EXPR_DEPTH { return match mode { .Reaches(_) => false, _ => true } }
     if mode is .Reaches(target) && e == target { return true }
     if mode is .EpCollInclAgg && e.raw < q.facts.len() && q.facts[e.raw].ep_collate { return true }
-    if e.raw >= q.exprs.len() { return mode is .EpHasFunc }
+    if e.raw >= q.exprs.len() { return mode is .AnySub }
+    if mode is .AnySub && find_sub_by_target(q, e) is .Some { return true }
     if mode is .EmptyInSub && (q.exprs[e.raw].hint & EXPR_HINT_EMPTY_IN_SUB) != 0 { return true }
     if mode is .EpCollInclAgg && q.exprs[e.raw].collate is .Some { return true }
-    if mode is .EpHasFunc {
-        if q.exprs[e.raw].collate is .Some { return false }
-        if !(q.exprs[e.raw].kind is .SetTest(_)) {
-            if find_sub_by_target(q, e) is .Some(si) {
-                let sub = q.subqueries[si]
-                if sub.row_count >= 2 && sub.row_pair == 0 {
-                    let n: u64 = sub_arg_count(sub)
-                    let base: u64 = sub.row_first.to_u64()
-                    if !expr_args_in_bounds(q.args.len(), base, n) { return true }
-                    for k in 0..n {
-                        if expr_matches_mode(q, q.args[base + k], depth + 1, mode) { return true }
-                    }
-                    return false
-                }
-                if sub.kind is .Membership(pe, _) {
-                    return expr_matches_mode(q, pe, depth + 1, mode)
-                }
-                return false
-            }
-        }
-    }
     if mode is .UnqualAlias(ci) && q.exprs[e.raw].kind is .Name(sp) {
         if q.exprs[e.raw].qualifier is .None && ci < q.cols.len() {
             if q.cols[ci].alias is .Some(alias) { return name_eq(span_str(q.lits.view_of(), sp), alias) }
         }
         return false
     }
-    let is_fn: bool = mode is .FnOrAgg | .EpHasFunc
-    let deep: bool = match mode { .EmptyInSub | .Reaches(_) | .UnqualAlias(_) => true, _ => false }
+    if mode is .FnOrAgg && expr_kind_is_fn(q.exprs[e.raw].kind) { return true }
+    let deep: bool = match mode { .EmptyInSub | .AnySub | .Reaches(_) | .UnqualAlias(_) => true, _ => false }
     let next = depth + 1
     match q.exprs[e.raw].kind {
         .Agg(i) => {
-            if is_fn { return true }
             let spec: AggArg = q.agg_args[i]
             (spec.arg is .Some(a) && expr_matches_mode(q, a, next, mode)) ||
                 (spec.separator is .Some(s) && expr_matches_mode(q, s, next, mode)) ||
                 (deep && spec.filter is .Some(fl) && expr_matches_mode(q, fl, next, mode))
         }
         .Win(i) => {
-            if is_fn { return true }
             let w: WinExpr = q.windows[i]
             if w.func is .Agg {
                 if (w.agg.arg is .Some(a) && expr_matches_mode(q, a, next, mode)) ||
@@ -749,24 +820,16 @@ priv fn expr_matches_mode(q: Query, e: ExprId, depth: u32, mode: ExprScanMode) -
             false
         }
         .Call(c) => {
-            if is_fn && !(c.func is .Cast | .SearchedCase | .SimpleCase | .BitNot) { return true }
             for k in 0..c.count.to_u64() {
                 if expr_matches_mode(q, q.args[c.first.to_u64() + k], next, mode) { return true }
             }
             false
         }
-        .Like(x) => {
-            if is_fn { return true }
-            expr_matches_mode(q, x.operand, next, mode) ||
-                expr_matches_mode(q, x.pattern, next, mode) ||
-                (x.escape is .Some(es) && expr_matches_mode(q, es, next, mode))
-        }
-        .Bin(x) => {
-            if is_fn && (x.op == OP_ARROW || x.op == OP_ARROW2) { return true }
-            expr_matches_mode(q, x.lhs, next, mode) || expr_matches_mode(q, x.rhs, next, mode)
-        }
-        .Alias(x) => if mode is .EpHasFunc { false } else { expr_matches_mode(q, x, next, mode) },
-        .Neg(x) | .Not(x) | .Positive(x) => expr_matches_mode(q, x, next, mode),
+        .Like(x) => expr_matches_mode(q, x.operand, next, mode) ||
+            expr_matches_mode(q, x.pattern, next, mode) ||
+            (x.escape is .Some(es) && expr_matches_mode(q, es, next, mode)),
+        .Bin(x) => expr_matches_mode(q, x.lhs, next, mode) || expr_matches_mode(q, x.rhs, next, mode),
+        .Alias(x) | .Neg(x) | .Not(x) | .Positive(x) => expr_matches_mode(q, x, next, mode),
         .IsNull(x) => expr_matches_mode(q, x.operand, next, mode),
         .And(a, b) | .Or(a, b) => expr_matches_mode(q, a, next, mode) || expr_matches_mode(q, b, next, mode),
         .Between(x) => expr_matches_mode(q, x.operand, next, mode) ||
@@ -783,8 +846,7 @@ priv fn expr_matches_mode(q: Query, e: ExprId, depth: u32, mode: ExprScanMode) -
                 return if x.id == std.u32.MAX { expr_matches_mode(q, x.probe, next, mode) } else { !(mode is .Reaches(_)) }
             }
             if visit_probe && expr_matches_mode(q, x.probe, next, mode) { return true }
-            let lim: u64 = if mode is .EpHasFunc && x.kind is .RowListIn { q.sets[x.id].width.to_u64() } else { n }
-            for k in 0..lim {
+            for k in 0..n {
                 if expr_matches_mode(q, q.args[base + k], next, mode) { return true }
             }
             false
@@ -798,25 +860,13 @@ priv fn expr_has_fn_or_agg(q: Query, e: ExprId, depth: u32) -> bool {
 }
 
 priv fn expr_has_ep_func(q: Query, e: ExprId, depth: u32) -> bool {
-    expr_matches_mode(q, e, depth, .EpHasFunc)
+    let memo = std.BTreeMap.new<EvalKey, EpMemo>()
+    ep_has_func_in(q, e, depth, .Off, mut memo)
 }
 
 priv fn empty_in_has_ep_func(q: Query, e: ExprId) -> bool {
-    if e.raw.to_u64() >= q.exprs.len() { return true }
-    match q.exprs[e.raw].kind {
-        .InList(x) => expr_has_ep_func(q, x.operand, 0),
-        .SetTest(x) => {
-            let .Some((base, n, visit_probe)) = set_test_children(q, x) else {
-                return if x.id == std.u32.MAX { expr_has_ep_func(q, x.probe, 0) } else { true }
-            }
-            if visit_probe && expr_has_ep_func(q, x.probe, 0) { return true }
-            for k in 0..n {
-                if expr_has_ep_func(q, q.args[base + k], 0) { return true }
-            }
-            false
-        }
-        _ => expr_has_ep_func(q, e, 0),
-    }
+    let memo = std.BTreeMap.new<EvalKey, EpMemo>()
+    empty_in_has_ep_func_in(q, e, .Off, mut memo)
 }
 
 priv fn expr_has_empty_in_sub(q: Query, e: ExprId, depth: u32) -> bool {
@@ -827,6 +877,141 @@ priv fn expr_has_ep_coll_incl_agg(q: Query, e: ExprId, depth: u32) -> bool {
     expr_matches_mode(q, e, depth, .EpCollInclAgg)
 }
 
+priv fn merge_scope_ref(a: ScopeRef, b: ScopeRef) -> ScopeRef {
+    match (a, b) {
+        (.Empty, x) | (x, .Empty) => x,
+        (.Local, .Local) => .Local,
+        (.Outer, .Outer) => .Outer,
+        (.Local, .Outer) | (.Outer, .Local) | (.Mixed, _) | (_, .Mixed) => .Mixed,
+    }
+}
+
+priv fn sub_row_scope_ref(q: Query, sub: Subquery, extra_probe: Option<ExprId>, depth: u32) -> ScopeRef fails { Error } {
+    let s = ScopeRef.Empty
+    let saw_extra = false
+    if sub.row_pair == 2 {
+        let lhs = sub.row_first.to_u64()
+        if lhs >= q.exprs.len() { fail .Corrupt }
+        s = expr_scope_ref(q, expr_id(lhs), depth)?
+        saw_extra = extra_probe is .Some(pe) && pe.raw == sub.row_first
+    } else if sub.row_count >= 2 && sub.row_pair == 0 {
+        let n = sub_arg_count(sub)
+        let base = sub.row_first.to_u64()
+        if !expr_args_in_bounds(q.args.len(), base, n) { fail .Corrupt }
+        for k in 0..n {
+            let arg = q.args[base + k]
+            if extra_probe is .Some(pe) && pe.raw == arg.raw { saw_extra = true }
+            s = merge_scope_ref(s, expr_scope_ref(q, arg, depth)?)
+        }
+    }
+    if !saw_extra && extra_probe is .Some(pe) {
+        s = merge_scope_ref(s, expr_scope_ref(q, pe, depth)?)
+    }
+    s
+}
+
+/// Classify whether `e` reaches local columns, non-trigger outer columns, both,
+/// or neither. Trigger `NEW`/`OLD` slots stay `.Empty` because they do not lift;
+/// folded `.CmpCol` nodes collapse `.Mixed` to `.Local` because callers only
+/// test `is .Outer`.
+priv fn expr_scope_ref(q: Query, e: ExprId, depth: u32) -> ScopeRef fails { Error } {
+    if depth >= MAX_EXPR_DEPTH { fail .Unsupported }
+    if e.raw.to_u64() >= q.exprs.len() { fail .Corrupt }
+    let node: ExprNode = q.exprs[e.raw]
+    let next = depth + 1
+    let sub_hint = EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN
+    let sub_idx: Option<u64> = if (node.hint & sub_hint) != 0 || node.kind is .SetTest | .Lit {
+        find_sub_by_target(q, e)
+    } else {
+        .None
+    }
+    let acc: ScopeRef = if node.from_outer && node.outer_col == NO_TRIGGER_OUTER_COL {
+        .Outer
+    } else if sub_idx is .Some(si) {
+        let sub = q.subqueries[si]
+        if sub.per_row { fail .Unsupported }
+        let s = sub.scope_ref
+        if node.kind is .Lit {
+            s = merge_scope_ref(s, expr_scope_ref(q, sub.probe, next)?)
+            let extra: Option<ExprId> = if sub.kind is .Membership(pe, _) { .Some(pe) } else { .None }
+            s = merge_scope_ref(s, sub_row_scope_ref(q, sub, extra, next)?)
+        }
+        s
+    } else {
+        .Empty
+    }
+    let child: ScopeRef = match node.kind {
+        .Col | .Rowid | .CmpCol => .Local,
+        .Alias(x) | .Neg(x) | .Not(x) | .Positive(x) => expr_scope_ref(q, x, next)?,
+        .IsNull(x) => expr_scope_ref(q, x.operand, next)?,
+        .And(a, b) | .Or(a, b) => {
+            merge_scope_ref(expr_scope_ref(q, a, next)?, expr_scope_ref(q, b, next)?)
+        }
+        .Bin(x) => {
+            merge_scope_ref(expr_scope_ref(q, x.lhs, next)?, expr_scope_ref(q, x.rhs, next)?)
+        }
+        .Between(x) => {
+            let s = merge_scope_ref(
+                expr_scope_ref(q, x.operand, next)?, expr_scope_ref(q, x.lo, next)?,
+            )
+            merge_scope_ref(s, expr_scope_ref(q, x.hi, next)?)
+        }
+        .Like(x) => {
+            let s = merge_scope_ref(
+                expr_scope_ref(q, x.operand, next)?, expr_scope_ref(q, x.pattern, next)?,
+            )
+            if x.escape is .Some(es) { merge_scope_ref(s, expr_scope_ref(q, es, next)?) } else { s }
+        }
+        .InList(x) => {
+            // SQLite folds empty `IN ()` to 0 without attributing operand refs to an aggregate.
+            if x.count == 0 { return acc }
+            let s = expr_scope_ref(q, x.operand, next)?
+            for k in 0..x.count.to_u64() {
+                s = merge_scope_ref(s, expr_scope_ref(q, q.args[x.first.to_u64() + k], next)?)
+            }
+            s
+        }
+        .Call(c) => {
+            let s = ScopeRef.Empty
+            for k in 0..c.count.to_u64() {
+                s = merge_scope_ref(s, expr_scope_ref(q, q.args[c.first.to_u64() + k], next)?)
+            }
+            s
+        }
+        .SetTest(x) => {
+            if x.kind is .RowListIn(_, 0) { return acc }
+            let .Some((base, n, visit_probe)) = set_test_children(q, x) else {
+                if x.id == std.u32.MAX {
+                    let probe_ref = if sub_idx is .Some(si) {
+                        sub_row_scope_ref(q, q.subqueries[si], .Some(x.probe), next)?
+                    } else {
+                        expr_scope_ref(q, x.probe, next)?
+                    }
+                    return merge_scope_ref(acc, probe_ref)
+                }
+                fail .Corrupt
+            }
+            let s = if visit_probe { expr_scope_ref(q, x.probe, next)? } else { ScopeRef.Empty }
+            for k in 0..n {
+                s = merge_scope_ref(s, expr_scope_ref(q, q.args[base + k], next)?)
+            }
+            s
+        }
+        .Lit | .Truth | .Star | .Extension | .Name | .Agg | .Win => .Empty,
+    }
+    merge_scope_ref(acc, child)
+}
+
+/// True when an aggregate names at least one non-trigger outer column and no
+/// column of `q` itself. In SQL that aggregate belongs to an enclosing query.
+priv fn agg_uses_only_outer(q: Query, spec: AggArg) -> bool fails { Error } {
+    let s = ScopeRef.Empty
+    if spec.arg is .Some(e) { s = merge_scope_ref(s, expr_scope_ref(q, e, 0)?) }
+    if spec.separator is .Some(e) { s = merge_scope_ref(s, expr_scope_ref(q, e, 0)?) }
+    if spec.filter is .Some(e) { s = merge_scope_ref(s, expr_scope_ref(q, e, 0)?) }
+    s is .Outer
+}
+
 /// Combine facts in source order: the leftmost explicit COLLATE wins.
 priv fn depend(mut facts: ExprFacts, q: Query, e: ExprId) fails { Error } {
     if e.raw >= q.facts.len() { fail Error.Corrupt }
@@ -834,8 +1019,6 @@ priv fn depend(mut facts: ExprFacts, q: Query, e: ExprId) fails { Error } {
     if child.depth >= MAX_EXPR_DEPTH { fail Error.Unsupported }
     if child.depth + 1 > facts.depth { facts.depth = child.depth + 1 }
     if child.need > facts.need { facts.need = child.need }
-    if child.local_ref { facts.local_ref = true }
-    if child.outer_ref { facts.outer_ref = true }
     if child.aggregate { facts.aggregate = true }
     if child.window { facts.window = true }
     if !facts.ep_collate {
@@ -847,8 +1030,6 @@ priv fn depend(mut facts: ExprFacts, q: Query, e: ExprId) fails { Error } {
 priv fn expression_facts(q: Query, t: TableRef, node: ExprNode) -> ExprFacts fails { Error } {
     let f: ExprFacts = ExprFacts {
         aff: node.affinity,
-        local_ref: node.kind is .Col | .Rowid | .CmpCol,
-        outer_ref: node.from_outer && node.outer_col == NO_TRIGGER_OUTER_COL,
         explicit: node.collate,
         ep_collate: node.collate is .Some,
         declared: node.register_coll,
@@ -863,7 +1044,8 @@ priv fn expression_facts(q: Query, t: TableRef, node: ExprNode) -> ExprFacts fai
                 if n > f.need { f.need = n }
             } else { f.need = tree_slot(t, ci) }
             f.aff = column_affinity(t, ci)
-            f.declared = .Some(col.coll)
+            // Rowid aliases and hidden join rowids carry no default collation.
+            if col_rowid_source(t, node.kind) is .None { f.declared = .Some(col.coll) }
         }
         .Rowid => f.aff = .Integer,
         .Alias(e) => {
@@ -955,22 +1137,14 @@ priv fn expression_facts(q: Query, t: TableRef, node: ExprNode) -> ExprFacts fai
         }
         .Agg(i) => {
             let spec: AggArg = q.agg_args[i]
-            // SQLite assigns the aggregate to the nearest scope referenced
-            // by its inputs (including FILTER). A constant input stays local.
-            let inputs: [Option<ExprId>; 3] = [spec.arg, spec.separator, spec.filter]
-            let local = false
-            let outer = false
-            for input in inputs {
-                if input is .Some(e) {
-                    let arg = q.facts[e.raw]
-                    if arg.aggregate { fail Error.Unsupported }
-                    local = local || arg.local_ref
-                    outer = outer || arg.outer_ref
-                }
+            if spec.arg is .Some(e) && q.facts[e.raw].aggregate { fail Error.Unsupported }
+            if spec.separator is .Some(e) && q.facts[e.raw].aggregate { fail Error.Unsupported }
+            if spec.filter is .Some(e) && q.facts[e.raw].aggregate { fail Error.Unsupported }
+            if q.uses_outer && agg_uses_only_outer(q, spec)? {
+                if !q.lexical_probe { fail .Unsupported }
+            } else {
+                f.aggregate = true
             }
-            // Per-row evaluation cannot aggregate the enclosing query's rows.
-            if outer && !local { fail Error.Unsupported }
-            f.aggregate = true
         }
         .Win(wi) => {
             // SQLite propagates the leftmost explicit COLLATE (EP_Collate) from window
@@ -1016,6 +1190,17 @@ priv fn comparison_coll(q: Query, a: ExprId, b: ExprId) -> Collation {
     x.declared ?? (y.declared ?? Collation.Binary)
 }
 
+/// Return the index-safe left-side affinity `eff` such that
+/// `compare(a, eff, b, .None, ...)` equals `compare(a, col_aff, b, lit_aff, ...)`
+/// without widening a non-numeric column to numeric or a `.None` column to `.Text`.
+priv fn folded_comparison_affinity(col_aff: Affinity, lit_aff: Affinity) -> Option<Affinity> {
+    match coercion(col_aff, lit_aff) {
+        .Number => if numeric_affinity(col_aff) { .Some(col_aff) } else { .None },
+        .Text => if col_aff is .Text { .Some(.Text) } else { .None },
+        .Direct => if col_aff is .Text { .Some(.Blob) } else { .Some(col_aff) },
+    }
+}
+
 priv fn fold_comparison(q: Query, t: TableRef, bn: ExprBin) -> Option<ExprKind> {
     if bn.op < CMP_EQ || bn.op > CMP_GE { return .None }
     let lk: ExprKind = q.exprs[bn.lhs.raw].kind
@@ -1030,22 +1215,15 @@ priv fn fold_comparison(q: Query, t: TableRef, bn: ExprBin) -> Option<ExprKind> 
     }
     let lit_node: ExprNode = q.exprs[lit_id.raw]
     let .Lit(lit) = lit_node.kind else { return .None }
-    let ci: u32 = match col { .Col(c) => c, .Rowid => ROWID_COL, _ => return .None }
-    let aff = column_affinity(t, ci)
-    let other = q.facts[lit_id.raw].aff
-    if !(other is .None) {
-        if !lit_node.from_outer || lit_node.outer_col != NO_TRIGGER_OUTER_COL { return .None }
-        // CmpCol compares against an affinity-less literal. Numeric keys
-        // already force numeric comparison. Otherwise two declared columns
-        // compare as-is, so never introduce a numeric-to-text conversion.
-        if !numeric_affinity(aff) {
-            if numeric_affinity(other) || aff is .None { return .None }
-            if aff is .Text && (is_num(lit) || t.root == 0) { return .None }
-        }
-    }
     // Keep subquery targets unfolded so provenance checks retain the target link and hint.
     if (lit_node.hint & EXPR_HINT_SCALAR_SUB) != 0 || find_sub_by_target(q, lit_id) is .Some { return .None }
-    .Some(ExprKind.CmpCol(CmpCol { col: ci, op, lit, aff, coll: comparison_coll(q, bn.lhs, bn.rhs) }))
+    let ci: u32 = match col { .Col(c) => c, .Rowid => ROWID_COL, _ => return .None }
+    let col_aff = column_affinity(t, ci)
+    let .Some(aff) = folded_comparison_affinity(col_aff, q.facts[lit_id.raw].aff) else {
+        return .None
+    }
+    let coll = comparison_coll(q, bn.lhs, bn.rhs)
+    .Some(ExprKind.CmpCol(CmpCol { col: ci, op, lit, aff, coll }))
 }
 
 priv fn record_need(mut q: Query, e: ExprId, sample: bool) {
@@ -1058,7 +1236,7 @@ priv fn record_need(mut q: Query, e: ExprId, sample: bool) {
 /// No name lookup, recursive slot walk, or aggregate discovery in the scan loop.
 priv fn bind_query(mut q: Query, t: TableRef) fails { Error } {
     if q.facts.len() > 0 { fail Error.Usage }
-    expand_stars(mut q, t)?
+    let star_labels = expand_stars(mut q, t)?
     let derived_names: Vec<Option<StrSpan>> = []
     if q.derived {
         derived_names.reserve(q.cols.len())
@@ -1097,12 +1275,12 @@ priv fn bind_query(mut q: Query, t: TableRef) fails { Error } {
                 lengths[arg.raw] = if c.func is .Length { .Length } else { .Octets }
             }
         }
-        if !q.has_per_row_sub {
-            if node.kind is .Bin(bn) {
-                if fold_comparison(q, t, bn) is .Some(k) { q.exprs[i].kind = k }
-            } else if node.kind is .Like(la) {
-                if fold_like(q, la) is .Some(next) { q.exprs[i].kind = ExprKind.Like(next) }
-            }
+        // Both folders exclude subquery targets. Independent literal bounds
+        // still need folding so per-row projections can seek the outer row.
+        if node.kind is .Bin(bn) {
+            if fold_comparison(q, t, bn) is .Some(k) { q.exprs[i].kind = k }
+        } else if node.kind is .Like(la) {
+            if fold_like(q, la) is .Some(next) { q.exprs[i].kind = ExprKind.Like(next) }
         }
         q.facts.push(f)
     }
@@ -1206,6 +1384,7 @@ priv fn bind_query(mut q: Query, t: TableRef) fails { Error } {
             if q.cols[i].label != rowid_name { q.cols[i].label = rowid_name.clone() }
         }
     }
+    for (pi, ci) in star_labels { q.cols[pi].label = t.cols[ci].name.clone() }
     if q.having is .Some(e) { record_need(mut q, e, true) }
     for i in 0..q.order.len() {
         let e: ExprId = q.order[i].expr
@@ -1215,7 +1394,8 @@ priv fn bind_query(mut q: Query, t: TableRef) fails { Error } {
     if q.has_agg || has_win(q) || uses_generated { q.need_cmp = q.need }
     // Any ordinary use of the same physical slot wins over a length
     // request. Generated expressions and window rows can read other slots.
-    if !lengths.is_empty() && !uses_generated && !has_win(q) && !q.has_per_row_sub {
+    if !lengths.is_empty() && !uses_generated && !has_win(q) && !q.has_per_row_sub &&
+        refine_length_args(q, mut lengths) {
         q.length_slots = Vec.filled(q.need, FieldDemand.Octets)
         for i in 0..q.exprs.len() {
             if q.exprs[i].from_outer { continue }
@@ -1241,11 +1421,9 @@ priv fn bind_query(mut q: Query, t: TableRef) fails { Error } {
 /// its serial type and offset; its bytes can go from an overflow page to the sink.
 /// Referencing that projection by alias reintroduces its evaluation demand.
 priv fn resident_slots(q: Query, t: TableRef) -> Vec<bool> {
-    let slots: Vec<bool> = []
-    for _ in 0..q.need_cmp { slots.push(false) }
+    let slots = Vec.filled(q.need_cmp, false)
     if q.need_cmp == 0 { return slots }
-    let bare: Vec<bool> = []
-    for _ in q.exprs { bare.push(false) }
+    let bare = Vec.filled(q.exprs.len(), false)
     if q.stream {
         for c in q.cols { bare[c.expr.raw] = true }
         for node in q.exprs { if node.kind is .Alias(e) { bare[e.raw] = false } }
@@ -1255,10 +1433,90 @@ priv fn resident_slots(q: Query, t: TableRef) -> Vec<bool> {
         return slots
     }
     for i in 0..q.exprs.len() {
-        if q.exprs[i].kind is .Col(ci) && !bare[i] {
+        if bare[i] { continue }
+        let kind = q.exprs[i].kind
+        if kind is .Col(ci) {
             let end: u64 = tree_slot(t, ci)
+            if end > 0 && end <= q.need_cmp { slots[end - 1] = true }
+        } else if kind is .CmpCol(x) && x.col != ROWID_COL {
+            let end = tree_slot(t, x.col)
             if end > 0 && end <= q.need_cmp { slots[end - 1] = true }
         }
     }
     slots
+}
+
+priv fn apply_slot_demand(mut q: Query, t: TableRef) {
+    q.resident = resident_slots(q, t)
+    // Derived filters may have introduced value consumers since bind_query.
+    if !q.length_slots.is_empty() {
+        for node in q.exprs {
+            if node.kind is .Alias(e) && q.exprs[e.raw].kind is .Col(ci) {
+                let end = tree_slot(t, ci)
+                if end > 0 && end <= q.length_slots.len() { q.length_slots[end - 1] = .Value }
+            }
+        }
+    }
+}
+
+/// An expression shared with a non-length consumer needs the actual value.
+/// Keep octet_length distinct so TEXT can also use its serial width.
+priv fn refine_length_args(q: Query, mut lengths: Vec<FieldDemand>) -> bool {
+    if !q.stream {
+        for c in q.cols { lengths[c.expr.raw] = .Value }
+    }
+    if q.filter is .Some(e) { lengths[e.raw] = .Value }
+    if q.defer_filter is .Some(e) { lengths[e.raw] = .Value }
+    if q.having is .Some(e) { lengths[e.raw] = .Value }
+    for e in q.group_by { lengths[e.raw] = .Value }
+    for o in q.order { lengths[o.expr.raw] = .Value }
+    for spec in q.agg_args {
+        if spec.arg is .Some(e) { lengths[e.raw] = .Value }
+        if spec.separator is .Some(e) { lengths[e.raw] = .Value }
+        if spec.filter is .Some(e) { lengths[e.raw] = .Value }
+    }
+    for node in q.exprs {
+        match node.kind {
+            // In-range .Extension is a leaf parameter slot (matching expression_facts); reject out-of-range IDs.
+            .Extension(id) => if id.to_u64() >= q.operands.len() { return false },
+            .Alias(a) | .Neg(a) | .Not(a) | .Positive(a) => lengths[a.raw] = .Value,
+            .Bin(b) => {
+                lengths[b.lhs.raw] = .Value
+                lengths[b.rhs.raw] = .Value
+            }
+            .And(a, b) | .Or(a, b) => {
+                lengths[a.raw] = .Value
+                lengths[b.raw] = .Value
+            }
+            .IsNull(b) => lengths[b.operand.raw] = .Value,
+            .InList(x) => {
+                lengths[x.operand.raw] = .Value
+                let base = x.first.to_u64()
+                for k in 0..x.count.to_u64() { lengths[q.args[base + k].raw] = .Value }
+            }
+            .SetTest(x) => {
+                let .Some((base, count, visit_probe)) = set_test_children(q, x) else { return false }
+                if visit_probe { lengths[x.probe.raw] = .Value }
+                for k in 0..count { lengths[q.args[base + k].raw] = .Value }
+            }
+            .Between(x) => {
+                lengths[x.operand.raw] = .Value
+                lengths[x.lo.raw] = .Value
+                lengths[x.hi.raw] = .Value
+            }
+            .Like(x) => {
+                lengths[x.operand.raw] = .Value
+                lengths[x.pattern.raw] = .Value
+                if x.escape is .Some(e) { lengths[e.raw] = .Value }
+            }
+            .Call(c) => {
+                if !((c.func is .Length | .Octets) && c.count == 1) {
+                    let base = c.first.to_u64()
+                    for k in 0..c.count.to_u64() { lengths[q.args[base + k].raw] = .Value }
+                }
+            }
+            .CmpCol(_) | .Lit(_) | .Col(_) | .Rowid | .Star | .Truth(_) | .Agg(_) | .Win(_) | .Name(_) => (),
+        }
+    }
+    true
 }

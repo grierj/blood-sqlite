@@ -1,0 +1,18 @@
+namespace bsqlite
+
+test "only the first negation of a positive zero literal keeps the sign bit" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        for expr in ["-0.0", "-(+0e0)", "-1e-999", "(-0.0) COLLATE BINARY"] {
+            assert db.query("SELECT $expr")?.cell(0, 0) is .Some(.Real(f)) && f.to_bits() == std.f64.SIGN
+        }
+        for expr in ["-(-0.0)", "- - -0.0", "-(0.0 COLLATE BINARY)", "-(SELECT 0.0)"] {
+            assert db.query("SELECT $expr")?.cell(0, 0) is .Some(.Real(f)) && f.to_bits() == 0
+        }
+        let param = db.query_params("SELECT -?", [.Real(0.0)])?
+        assert param.cell(0, 0) is .Some(.Real(f)) && f.to_bits() == 0
+        let _ = db.exec("CREATE TABLE t(a REAL, b INT AS (-a) STORED) STRICT; INSERT INTO t(a) VALUES(0.0)")?
+        assert connection_int(mut db, "SELECT b FROM t")? == 0
+    }
+}

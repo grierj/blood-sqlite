@@ -74,7 +74,7 @@ priv fn bind_row_set(mut q: Query, sub_i: u64, target: ExprId, probe: ExprId, ki
                 for j in 0..k { keys.push(subquery_value(row.vals[j], mut q.lits)?) }
             }
             for j in 0..k {
-                if rel_in_has_agg_ep(rel, j) { fail Error.Unsupported }
+                if !q.lexical_probe && rel_in_has_agg_ep(rel, j) { fail Error.Unsupported }
                 cols_coll.push(rel_in_coll(rel, j))
             }
         }
@@ -103,7 +103,7 @@ priv fn bind_row_set(mut q: Query, sub_i: u64, target: ExprId, probe: ExprId, ki
             for j in 0..k { keys.push(subquery_value(row.vals[j], mut q.lits)?) }
         }
         for j in 0..k {
-            if rel_in_has_agg_ep(rel, j) { fail Error.Unsupported }
+            if !q.lexical_probe && rel_in_has_agg_ep(rel, j) { fail Error.Unsupported }
             cols_coll.push(rel_in_coll(rel, j))
             cols_explicit.push(rel_in_explicit(rel, j))
         }
@@ -149,7 +149,7 @@ priv fn bind_set(mut q: Query, target: ExprId, probe: ExprId, kind: TestKind, in
         }
     }
     let id: u32 = q.sets.len().to_u32()
-    if kind is .In && rel_in_has_agg_ep(rel, k) { fail Error.Unsupported }
+    if !q.lexical_probe && kind is .In && rel_in_has_agg_ep(rel, k) { fail Error.Unsupported }
     let coll: Collation = if kind is .In && k < rel.in_coll.len() { rel.in_coll[k] } else { rel.cols[k].coll }
     let coll_explicit: bool = if kind is .In { rel_in_explicit(rel, k) } else { false }
     let aff: Affinity = if kind is .In { rel_in_aff(rel, k) } else { rel.cols[k].affinity }
@@ -268,20 +268,12 @@ priv fn sub_in_non_order(q: Query, target: ExprId) -> bool {
 }
 
 priv fn sub_in_tvf_arg(q: Query, target: ExprId) -> bool {
-    let root: ExprId = enclosing_sub_target(q, target)
-    for src in q.sources {
-        if !(src.tvf_kind is .None) {
-            for ae in src.tvf_args {
-                if expr_reaches(q, ae, root, 0) { return true }
-            }
-        }
-    }
-    false
+    sub_tvf_arg_source(q, target) is .Some
 }
 
 priv fn clone_outer_null(o: OuterScope) -> OuterScope {
     OuterScope {
-        name: o.name.clone(),
+        name: o.name.clone(), unnamed: o.unnamed,
         cols: o.cols.clone(),
         vals: Vec.filled(o.cols.len(), OwnedVal.Null),
         rowid: 0,
@@ -295,17 +287,19 @@ priv fn clone_outer_null(o: OuterScope) -> OuterScope {
     }
 }
 
-priv fn sub_refs_enclosing_alias(mut p: Pager, q: Query, other: Subquery, alias: str, s: Schema, mut env: Scope, depth: u64) -> bool needs { std.sys.Fs } {
+/// Return true if `other` may reference the enclosing projection alias `alias`.
+priv fn sub_refs_enclosing_alias(
+    mut p: Pager,
+    q: Query,
+    other: Subquery,
+    alias: str,
+    s: Schema,
+    mut env: Scope,
+    depth: u64,
+) -> bool needs { std.sys.Fs } {
     if !sql_contains_ident_ci(other.sql, alias) { return false }
     if depth >= 16 || spec_work_exhausted(env) { return true }
-    let src_depth: u32 = match env.outer {
-        .Some(po) => if po.depth >= std.u32.MAX - 64 { return true } else { po.depth + 1 },
-        .None => 0u32,
-    }
-    for pe in env.outer_extra {
-        if pe.depth >= std.u32.MAX - 64 { return true }
-        if pe.depth + 1 > src_depth { src_depth = pe.depth + 1 }
-    }
+    let .Some(src_depth) = next_outer_depth(env) else { return true }
     let synth_depth: u32 = src_depth + 1
     charge_spec_work(mut env, 1)
     let snap = save_spec_scope(env)
@@ -313,57 +307,11 @@ priv fn sub_refs_enclosing_alias(mut p: Pager, q: Query, other: Subquery, alias:
     let saved_outer = std.mem.replace(mut env.outer, .None)
     let saved_extra = std.mem.replace(mut env.outer_extra, [])
     let probe_res = try {
-        let probe_extra: Vec<OuterScope> = []
-        if saved_outer is .Some(o) { probe_extra.push(clone_outer_null(o)) }
-        for o in saved_extra { probe_extra.push(clone_outer_null(o)) }
         // Expose q's own FROM sources at src_depth (below synth_depth) with NULL values
         // so outer-column references alongside a local alias do not fail with NotFound.
-        for si in 0..q.sources.len() {
-            let psrc = q.sources[si]
-            let sname: str = psrc.alias ?? psrc.name
-            let scols: Vec<ColSpec> = []
-            let without_rid: bool = true
-            let rid_alias: Option<u32> = .None
-            let from_main: bool = false
-            if !(psrc.tvf_kind is .None) {
-                let trel = tvf_description(psrc.tvf_kind)
-                for c in move trel.cols {
-                    if c.visibility is .Rowid { without_rid = false } else { scols.push(move c) }
-                }
-            } else if psrc.sql.len == 0 && (psrc.in_main || lookup_cte(env, psrc.name) is .None) && s.table_index(psrc.name) is .Some(ti) {
-                let tbl: Table = s.tables[ti]
-                scols = tbl.cols.clone()
-                without_rid = tbl.without_rowid
-                rid_alias = tbl.rowid_alias
-                from_main = true
-            } else {
-                env.outer = if saved_outer is .Some(o) { .Some(clone_outer_null(o)) } else { .None }
-                let tmp_ex: Vec<OuterScope> = []
-                for o in saved_extra { tmp_ex.push(clone_outer_null(o)) }
-                env.outer_extra = move tmp_ex
-                let desc = describe_source_cols(mut p, s, mut env, q.sources[si], depth)
-                env.outer = .None
-                env.outer_extra = []
-                let .Some((dcols, is_main)) = move desc else { fail Error.NotFound }
-                from_main = is_main
-                for dc in move dcols {
-                    if dc.visibility is .Rowid { without_rid = false } else { scols.push(move dc) }
-                }
-            }
-            for uc in psrc.using_cols {
-                for ci in 0..scols.len() {
-                    if name_eq(scols[ci].name, uc) {
-                        scols[ci].visibility = if scols[ci].visibility is .Hidden | .MergedHidden { .MergedHidden } else { .Merged }
-                    }
-                }
-            }
-            let nc: u64 = scols.len()
-            probe_extra.push(OuterScope {
-                name: sname.clone(), cols: move scols, vals: Vec.filled(nc, OwnedVal.Null),
-                rowid: 0, without_rowid: without_rid, depth: src_depth, rowid_alias: rid_alias,
-                require_qualifier: false, from_main,
-            })
-        }
+        let probe_extra = build_parent_null_scopes(
+            mut p, q, s, mut env, saved_outer, saved_extra.view_of(), src_depth, depth,
+        )?
         // Expose non-clashing sibling projection aliases at src_depth so referencing a
         // sibling alias inside a subquery does not fail with NotFound and trigger a false hit.
         let sib_cols: Vec<ColSpec> = []
@@ -390,12 +338,12 @@ priv fn sub_refs_enclosing_alias(mut p: Pager, q: Query, other: Subquery, alias:
         if sib_cols.len() > 0 {
             let nc: u64 = sib_cols.len()
             probe_extra.push(OuterScope {
-                name: "", cols: move sib_cols, vals: Vec.filled(nc, OwnedVal.Null),
+                name: "", unnamed: true, cols: move sib_cols, vals: Vec.filled(nc, OwnedVal.Null),
                 rowid: 0, without_rowid: true, depth: src_depth, require_qualifier: false, from_main: false,
             })
         }
         let synth = OuterScope {
-            name: "",
+            name: "", unnamed: true,
             cols: [result_column(alias.clone(), .None, .Binary, 0)],
             vals: [.Null],
             rowid: 0,
@@ -637,8 +585,9 @@ priv fn literal_text_len(v: Val) -> u64 {
 /// against the single shared `budget`.
 priv fn safe_concat_len(q: Query, e: ExprId, cols: [ColSpec], depth: u32, param_fails: bool, mut budget: u64) -> Option<u64> {
     if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return .None }
-    match q.exprs[e.raw].kind {
-        .Lit(v) => .Some(literal_text_len(v)),
+    let node = q.exprs[e.raw]
+    match node.kind {
+        .Lit(v) => if lit_node_may_fail(node.json_lit, v) { .None } else { .Some(literal_text_len(v)) },
         .Truth(_) => .Some(1),
         .Alias(x) | .Positive(x) => safe_concat_len(q, x, cols, depth + 1, param_fails, mut budget),
         .Neg(x) => if expr_tmp_ok(q, x, cols, depth + 1, param_fails, .Bound, mut budget) { .Some(32) } else { .None },
@@ -652,7 +601,7 @@ priv fn safe_concat_len(q: Query, e: ExprId, cols: [ColSpec], depth: u32, param_
             budget -= total
             .Some(total)
         }
-        .Bin(x) if x.op != OP_ARROW && x.op != OP_ARROW2 => {
+        .Bin(x) if !bin_op_may_fail(x.op) => {
             if expr_tmp_ok(q, x.lhs, cols, depth + 1, param_fails, .Bound, mut budget) &&
                 expr_tmp_ok(q, x.rhs, cols, depth + 1, param_fails, .Bound, mut budget) { .Some(32) }
             else { .None }
@@ -671,10 +620,11 @@ priv fn safe_concat_len(q: Query, e: ExprId, cols: [ColSpec], depth: u32, param_
 /// cumulative `||` writes fit inside the single shared `budget`.
 priv fn expr_tmp_ok(q: Query, e: ExprId, cols: [ColSpec], depth: u32, param_fails: bool, scope: TmpScope, mut budget: u64) -> bool {
     if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return false }
-    let kind = q.exprs[e.raw].kind
-    if expr_col_is_virtual(q, kind, cols) is .Some(v) { return !v }
-    match kind {
-        .Lit(_) | .Truth(_) | .Rowid => true,
+    let node = q.exprs[e.raw]
+    if expr_col_may_fail(q, node.kind, cols) is .Some(v) { return !v }
+    match node.kind {
+        .Lit(v) => !lit_node_may_fail(node.json_lit, v),
+        .Truth(_) | .Rowid => true,
         .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) =>
             expr_tmp_ok(q, x, cols, depth + 1, param_fails, scope, mut budget),
         .IsNull(x) => expr_tmp_ok(q, x.operand, cols, depth + 1, param_fails, scope, mut budget),
@@ -683,7 +633,7 @@ priv fn expr_tmp_ok(q: Query, e: ExprId, cols: [ColSpec], depth: u32, param_fail
             expr_tmp_ok(q, y, cols, depth + 1, param_fails, scope, mut budget),
         .Bin(x) if x.op == OP_CONCAT =>
             safe_concat_len(q, e, cols, depth, param_fails, mut budget) is .Some,
-        .Bin(x) => x.op != OP_ARROW && x.op != OP_ARROW2 &&
+        .Bin(x) => !bin_op_may_fail(x.op) &&
             expr_tmp_ok(q, x.lhs, cols, depth + 1, param_fails, scope, mut budget) &&
             expr_tmp_ok(q, x.rhs, cols, depth + 1, param_fails, scope, mut budget),
         .Between(x) =>
@@ -1211,7 +1161,13 @@ priv fn col_aff_kind_of(q: Query, e: ExprId, depth: u32) -> ColAffKind {
     if depth >= MAX_EXPR_DEPTH { return .Unknown }
     let aff: Affinity = q.facts[e.raw].aff
     if aff is .Text { return .Text }
-    if numeric_affinity(aff) { return .Num }
+    if numeric_affinity(aff) {
+        let node = q.exprs[e.raw]
+        if node.collate is .None && node.kind is .Call(c) && c.func is .Cast {
+            return .CastNum
+        }
+        return .Num
+    }
     if aff is .Blob { return .Blob }
     if (q.exprs[e.raw].hint & EXPR_HINT_SCALAR_SUB) != 0 { return .Unknown }
     match q.exprs[e.raw].kind {
@@ -1264,9 +1220,9 @@ priv fn col_aff_kind_of(q: Query, e: ExprId, depth: u32) -> ColAffKind {
 
 priv fn merge_aff_kind(a: ColAffKind, b: ColAffKind) -> ColAffKind {
     match a {
-        .AnyNull => b,
+        .AnyNull => if b is .CastNum { .Num } else { b },
         .Text => if b is .Text | .AnyNull { .Text } else { .Blob },
-        .Num => if b is .Num | .AnyNull { .Num } else { .Blob },
+        .Num | .CastNum => if b is .Num | .CastNum | .AnyNull { .Num } else { .Blob },
         .Blob | .Unknown => .Blob,
     }
 }
@@ -1275,7 +1231,11 @@ priv fn merge_col_affinity(a_decl: Affinity, a_kind: ColAffKind, b_decl: Affinit
     let kind: ColAffKind = merge_aff_kind(a_kind, b_kind)
     if a_decl is .None && b_decl is .None { return (.None, kind) }
     if a_decl is .Blob || b_decl is .Blob || kind is .Blob | .Unknown { return (.Blob, .Blob) }
-    let decl: Affinity = if !(a_decl is .None) { a_decl } else { b_decl }
+    let decl: Affinity = if !(a_decl is .None) {
+        if a_kind is .CastNum { .Numeric } else { a_decl }
+    } else {
+        b_decl
+    }
     if decl is .Text {
         if kind is .Text | .AnyNull { (.Text, .Text) } else { (.Blob, .Blob) }
     } else if numeric_affinity(decl) {
@@ -1316,7 +1276,9 @@ priv fn values_row_plain(q: Query, row: [ExprId], require_no_aff: bool) -> bool 
         if require_no_aff && !(f.aff is .None) { return false }
         if expr_has_col_ref(q, e, 0) { return false }
         for sub in q.subqueries {
-            if !sub_only_in_empty_row_in(q, sub.target) && expr_reaches(q, e, sub.target, 0) { return false }
+            if expr_reaches(q, e, sub.target, 0) && !sub_only_in_empty_row_in(q, sub.target) {
+                return false
+            }
         }
     }
     true
@@ -1348,4 +1310,18 @@ priv fn compound_wraps_order(q: Query) -> bool {
         if q.exprs[o.expr.raw].collate is .Some { return true }
     }
     false
+}
+
+/// Index of the `FROM` TVF source whose argument contains `target`, if any.
+priv fn sub_tvf_arg_source(q: Query, target: ExprId) -> Option<u64> {
+    let root: ExprId = enclosing_sub_target(q, target)
+    for si in 0..q.sources.len() {
+        let src = q.sources[si]
+        if !(src.tvf_kind is .None) {
+            for ae in src.tvf_args {
+                if expr_reaches(q, ae, root, 0) { return .Some(si) }
+            }
+        }
+    }
+    .None
 }

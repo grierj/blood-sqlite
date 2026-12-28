@@ -229,14 +229,22 @@ priv fn choose_index(s: Schema, q: Query, t: TableRef) -> Option<IndexPlan> fail
 /// Rank again only after an over-budget probe. Exclude completed probes by
 /// physical root so a retry can never scan the same tree twice.
 priv fn choose_remaining_index(s: Schema, q: Query, t: TableRef, tried: [u32], candidates: Option<[u64]> = .None) -> Option<IndexPlan> fails { Error } {
+    choose_index_with(s, q, t, .None, .None, tried, candidates)?.0
+}
+
+priv fn choose_index_with(
+    s: Schema, q: Query, t: TableRef, disj: Option<DisjunctiveLimit>, existing: Option<IndexPlan>,
+    tried: [u32] = [], candidates: Option<[u64]> = .None,
+) -> (Option<IndexPlan>, Option<DisjunctiveIndex>) fails { Error } {
+    let best_disj: Option<DisjunctiveIndex> = .None
     if t.root == 0 {
         for src in q.sources { if src.hint is .Force { fail Error.Unsupported } }
-        return .None
+        return (.None, .None)
     }
     let src: Source = q.sources[0]
     let forced: bool = src.hint is .Force
     let order_only = q.filter is .None && q.limit is .Some && !q.order.is_empty()
-    if src.hint is .Table || (!forced && q.filter is .None && !order_only) { return .None }
+    if src.hint is .Table || (!forced && q.filter is .None && !order_only) { return (.None, .None) }
     let best: Option<IndexPlan> = .None
     let best_score: u64 = 0
     let count = match candidates { .Some(cs) => cs.len, .None => s.indexes.len() }
@@ -258,6 +266,15 @@ priv fn choose_remaining_index(s: Schema, q: Query, t: TableRef, tried: [u32], c
             continue
         }
         let tail: IndexTail = if t.without_rowid { .Primary(i) } else { .Rowid }
+        if disj is .Some(lim) && q.filter is .Some(fe) {
+            if !t.without_rowid || forced || (s.table_index(src.name) is .Some(ti) &&
+                s.tables[ti].cluster is .Some(cluster) && cluster.ordered) {
+                let cand = IndexCandidate { tail, root: ix.root, arity: ix.layout.arity, is_unique: ix.unique }
+                consider_disjunctive(q, t, cand, ix.layout.keys.view_of(), fe, lim, existing, mut best_disj)
+            }
+            if forced { return (.None, move best_disj) }
+            continue
+        }
         let plan: IndexPlan = IndexPlan {
             tail, root: ix.root, arity: ix.layout.arity, access: .All,
             all_stripped: !is_partial && q.filter is .None && ix.layout.keys.len() > 0,
@@ -269,7 +286,7 @@ priv fn choose_remaining_index(s: Schema, q: Query, t: TableRef, tried: [u32], c
             }
             plan.all_stripped = expr_all_stripped(q, fe, strip)
         }
-        if forced { return .Some(plan) }
+        if forced { return (.Some(plan), move best_disj) }
         let cap = if t.without_rowid { std.u64.MAX } else { MAX_INDEX_IDS }
         let ordered = !q.order.is_empty() && q.limit is .Some && plan.all_stripped && !has_second_phase(plan) &&
             match_keys_order_limit(q, t, ix.layout.keys.view_of(), plan.access, cap) is .Some
@@ -285,9 +302,16 @@ priv fn choose_remaining_index(s: Schema, q: Query, t: TableRef, tried: [u32], c
     // no index row in sqlite_schema. Reuse the same narrowing and cursor path.
     if t.without_rowid && s.table_index(src.name) is .Some(ti) {
         let table = s.tables[ti]
+        if disj is .Some(lim) && q.filter is .Some(fe) {
+            if src.hint is .Force(name) && !is_clustered_pk_index(s, table, name)? { fail Error.NotFound }
+            if table.cluster is .Some(cluster) && cluster.ordered {
+                let cand = IndexCandidate { tail: .Clustered(ti), root: t.root, arity: cluster.terms.len(), is_unique: true }
+                consider_disjunctive(q, t, cand, cluster.terms.view_of(), fe, lim, existing, mut best_disj)
+            }
+            return (.None, move best_disj)
+        }
         if src.hint is .Force(name) {
-            let number = if table.cluster is .Some(cluster) { cluster.number } else { write_table_with_key_mode(table.sql, s.hash_key, .DeferUnsupported)?.primary_index }
-            if number is .Some(n) && name_eq(name, ddl_auto_name(src.name, n)) {
+            if is_clustered_pk_index(s, table, name)? {
                 if table.cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
                     let plan = IndexPlan {
                         tail: .Clustered(ti), root: t.root, arity: cluster.terms.len(), access: .All,
@@ -301,9 +325,9 @@ priv fn choose_remaining_index(s: Schema, q: Query, t: TableRef, tried: [u32], c
                             plan.all_stripped = expr_all_stripped(q, fe, strip)
                         }
                     }
-                    return .Some(plan)
+                    return (.Some(plan), move best_disj)
                 }
-                return .None
+                return (.None, .None)
             }
         } else if q.filter is .Some(fe) && table.cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
             let strip = ExprStripSet {}
@@ -324,7 +348,7 @@ priv fn choose_remaining_index(s: Schema, q: Query, t: TableRef, tried: [u32], c
         }
     }
     if forced { fail Error.NotFound }
-    best
+    (best, move best_disj)
 }
 
 /// Selects a parameterized index plan for `select_plan`, returning the plan and
@@ -658,5 +682,68 @@ priv fn same_lit_exact(lits: [u8], a: Val, b: Val) -> bool {
             _ => false,
         },
         _ => false,
+    }
+}
+
+/// True when `name` matches `table`'s `WITHOUT ROWID` clustered primary autoindex.
+priv fn is_clustered_pk_index(s: Schema, table: Table, name: str) -> bool fails { Error } {
+    if !table.without_rowid { return false }
+    let number = if table.cluster is .Some(cluster) {
+        cluster.number
+    } else {
+        write_table_with_key_mode(table.sql, s.hash_key, .DeferUnsupported)?.primary_index
+    }
+    number is .Some(n) && name_eq(name, ddl_auto_name(table.name, n))
+}
+
+/// True when `table` has a declared index or `WITHOUT ROWID` primary autoindex named `name`.
+priv fn table_has_index(s: Schema, table: Table, name: str) -> bool fails { Error } {
+    for ix in s.indexes {
+        if name_eq(ix.table, table.name) && name_eq(ix.name, name) { return true }
+    }
+    is_clustered_pk_index(s, table, name)?
+}
+
+@derive(Copy)
+priv struct IndexCandidate {
+    priv tail: IndexTail,
+    priv root: u32,
+    priv arity: u64,
+    priv is_unique: bool,
+}
+
+/// Prefer a disjunctive plan only when no index was chosen, the chosen index
+/// scans all entries, or the disjunctive plan strictly extends the same index's
+/// equality prefix (for example `a = 1 AND b IN (2, 3)`).
+priv fn disjunctive_admitted(root: u32, eq_count: u64, existing: Option<IndexPlan>) -> bool {
+    match existing {
+        .None => true,
+        .Some(ix) => ix.access is .All ||
+            (root == ix.root && eq_count > plan_ord_start(ix.access)),
+    }
+}
+
+priv fn consider_disjunctive(
+    q: Query, t: TableRef, cand: IndexCandidate, keys: [IndexKey], fe: ExprId,
+    lim: DisjunctiveLimit, existing: Option<IndexPlan>, mut best: Option<DisjunctiveIndex>,
+) {
+    let strip = ExprStripSet {}
+    let .Some(nk) = narrow_keys_with(q, t, keys, fe, false, .Some(lim), mut strip) else { return }
+    let .Some((in_slot, values)) = move nk.in_slot else { return }
+    if !disjunctive_admitted(cand.root, nk.spec.eq_count.to_u64(), existing) { return }
+    let sc = if values.len() == 0 {
+        std.u64.MAX
+    } else {
+        access_score(pack_access(nk.spec), cand.tail is .Clustered, cand.is_unique, keys.len())
+    }
+    let beats = match best {
+        .None => true,
+        .Some(prev) => sc > prev.score || (sc == prev.score && values.len() < prev.values.len()),
+    }
+    if beats {
+        best = .Some(DisjunctiveIndex {
+            tail: cand.tail, root: cand.root, arity: cand.arity,
+            spec: nk.spec, in_slot, values: move values, score: sc,
+        })
     }
 }

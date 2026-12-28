@@ -268,10 +268,7 @@ priv fn table_ref_of(table: Table) -> TableRef from { table } {
 }
 
 priv fn build_source_scan(q: Query, table: Table, start: u64, width: u64) -> SourceScan fails { Error } {
-    let has_rowid: bool = !table.without_rowid
-    let ncols: u64 = table.cols.len()
-    let demand: Vec<bool> = Vec.filled(ncols, false)
-    let need_rowid: bool = false
+    let demand = SourceDemand { cols: Vec.filled(table.cols.len(), false), rowid: false }
     for node in q.exprs {
         let gcol: Option<u32> = match node.kind {
             .Col(ci) => .Some(ci),
@@ -279,18 +276,10 @@ priv fn build_source_scan(q: Query, table: Table, start: u64, width: u64) -> Sou
             _ => .None,
         }
         if gcol is .Some(ci) {
-            let cu: u64 = ci.to_u64()
-            if cu >= start && cu < start + width {
-                let local: u64 = cu - start
-                if has_rowid && local == 0 {
-                    need_rowid = true
-                } else if local_to_table_col(table, local) is .Some(tc) {
-                    demand[tc] = true
-                }
-            }
+            let _ = mark_source_column(table, start, width, ci, mut demand)
         }
     }
-    source_projection(q, table, width, demand.view_of(), need_rowid)?
+    source_projection(q, table, width, demand.cols.view_of(), demand.rowid)?
 }
 
 priv fn source_projection(q: Query, table: Table, width: u64, demand: [bool], need_rowid: bool) -> SourceScan fails { Error } {
@@ -786,14 +775,15 @@ priv fn collect_sources(q: Query, t: TableRef, n: u64, e: ExprId, mut srcs: Vec<
 
 priv fn collect_join_refs(q: Query, t: TableRef, n: u64, columns: bool, e: ExprId, mut srcs: Vec<u64>) -> bool {
     match q.exprs[e.raw].kind {
-        .Lit(_) | .Truth(_) => true,
+        .Lit(v) => !lit_node_may_fail(q.exprs[e.raw].json_lit, v),
+        .Truth(_) => true,
         .Col(ci) => add_join_ref(t, n, ci, columns, mut srcs),
         .CmpCol(x) => add_join_ref(t, n, x.col, columns, mut srcs),
         .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) => collect_join_refs(q, t, n, columns, x, mut srcs),
         .IsNull(x) => collect_join_refs(q, t, n, columns, x.operand, mut srcs),
         .And(a, b) | .Or(a, b) => collect_join_refs(q, t, n, columns, a, mut srcs) && collect_join_refs(q, t, n, columns, b, mut srcs),
         .Bin(x) => {
-            if x.op == OP_ARROW || x.op == OP_ARROW2 || x.op == OP_CONCAT { return false }
+            if bin_op_may_fail(x.op) { return false }
             collect_join_refs(q, t, n, columns, x.lhs, mut srcs) && collect_join_refs(q, t, n, columns, x.rhs, mut srcs)
         }
         .Between(x) => {
@@ -1040,29 +1030,26 @@ priv fn pair_at_level(q: Query, t: TableRef, a: ExprId, b: ExprId, lvl: u64) -> 
 
 @inline
 priv fn guard_col_may_fail(ci: u32, cols: [ColSpec]) -> bool {
-    ci != ROWID_COL && (ci.to_u64() >= cols.len() || cols[ci.to_u64()].is_json_tvf_val || cols[ci.to_u64()].generated_virtual)
+    col_index_may_fail(cols, ci) || (ci != ROWID_COL && cols[ci].is_json_tvf_val)
 }
 
 /// True when `e` may raise a runtime error if evaluated after an earlier skipped
-/// same-prefix guard. Matches `expr_may_fail_mode(q, e, cols, depth, true)` with
-/// explicit bounds checks, except that 1-argument `json_valid(x)` (whose strict
-/// parser maps `Error.Sql` and `Error.ResourceLimit` to `0`) delegates to `x`,
-/// while JSON-subtype-producing TVF columns and `.Tvf`/`.Fn` text literals (which
-/// append to `tmp` via `computed_json` and can raise `Error.ResourceLimit`),
-/// `LIKE`, and all other calls remain fallible.
+/// same-prefix guard. Shares `col_index_may_fail`, `lit_node_may_fail`, and
+/// `expr_op_is_infallible` with `expr_may_fail_mode(q, e, cols, depth, true)`,
+/// adding explicit bounds checks, rejecting JSON-subtype-producing TVF columns
+/// (which append to `tmp` via `computed_json` and can raise `Error.ResourceLimit`
+/// while `Val.JsonText` only indexes `Buf.agg`), and allowing 1-argument
+/// `json_valid(x)` (whose strict parser maps `Error.Sql` and
+/// `Error.ResourceLimit` to `0`) to delegate to `x`.
 priv fn guard_expr_may_fail(q: Query, e: ExprId, cols: [ColSpec], depth: u32) -> bool {
     if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
     let node = q.exprs[e.raw]
     match node.kind {
-        .Lit(v) => (node.json_lit is .Tvf | .Fn) && (v is .LitText { .. }),
+        .Lit(v) => lit_node_may_fail(node.json_lit, v),
         .Col(ci) => guard_col_may_fail(ci, cols),
         .CmpCol(cc) => guard_col_may_fail(cc.col, cols),
         .Truth(_) | .Rowid => false,
-        .Alias(_) | .Not(_) | .Positive(_) | .Neg(_) | .IsNull(_) | .And(_, _) | .Or(_, _) | .Between(_) | .InList(_) =>
-            expr_any_std_child(q, node.kind, .GuardMayFail, depth + 1, cols, []),
-        .Bin(bn) if bn.op != OP_CONCAT && bn.op != OP_ARROW && bn.op != OP_ARROW2 =>
-            expr_any_std_child(q, node.kind, .GuardMayFail, depth + 1, cols, []),
-        .Call(c) if c.func is .Json(.JsonValid) && c.count == 1u32 =>
+        _ if expr_op_is_infallible(node.kind, .JsonValid1) =>
             expr_any_std_child(q, node.kind, .GuardMayFail, depth + 1, cols, []),
         _ => true,
     }
@@ -1678,4 +1665,108 @@ priv fn build_int2_lookup_rows(k0: JoinKey, k1: JoinKey, rel: Relation, keep: [u
         }
     }
     .Some(Int2Lookup { k0, k1, head, next, keys0, keys1, rows, mask, hash_key })
+}
+
+/// Two-stage base-table projection that decodes filter-referenced columns
+/// before single-source predicates, then loads the rest for surviving rows.
+priv struct FilterSplit {
+    priv filter: SourceScan,
+    priv rest: SourceScan,
+}
+
+/// Optional precomputed `FilterSplit` carried by `CachedJoinSteps` so repeated
+/// executions of a prepared join do not rebuild split metadata per call.
+priv enum SplitCache {
+    Unbuilt,
+    Built(Option<FilterSplit>),
+}
+
+priv struct SourceDemand {
+    priv cols: Vec<bool>,
+    priv rowid: bool,
+}
+
+/// Marks global tuple column `ci` inside `[start, start + width)` in `demand`.
+priv fn mark_source_column(
+    table: Table, start: u64, width: u64, ci: u32, mut demand: SourceDemand,
+) -> bool {
+    let cu = ci.to_u64()
+    if cu < start || cu - start >= width { return false }
+    let local = cu - start
+    if !table.without_rowid && local == 0 {
+        demand.rowid = true
+        return true
+    }
+    if local_to_table_col(table, local) is .Some(tc) {
+        demand.cols[tc.to_u64()] = true
+        return true
+    }
+    false
+}
+
+/// Splits `sscan` into columns referenced by `filters_a`/`filters_b` and the
+/// remaining demanded columns. Fails closed (`.None`) when no filter or no
+/// remaining column exists, when a demanded column may fail on metadata
+/// (`col_spec_may_fail`), or when any reachable filter node escapes
+/// `[start, start + width)` or may be fallible or non-deterministic (matching
+/// `collect_sources` so deferring remaining columns cannot reorder errors).
+priv fn build_filter_split(
+    q: Query, table: Table, sscan: SourceScan, start: u64, width: u64,
+    filters_a: [ExprId], filters_b: [ExprId],
+) -> Option<FilterSplit> fails { Error } {
+    if !sscan.is_base || (filters_a.len() == 0 && filters_b.len() == 0) { return .None }
+    if sscan.demanded.len() == 0 && !sscan.need_rowid { return .None }
+    for col in sscan.demanded {
+        if col_spec_may_fail(table.cols[col.to_u64()]) { return .None }
+    }
+    let seen: Vec<bool> = Vec.filled(q.exprs.len(), false)
+    for e in filters_a {
+        if !mark_expr_reach(q, e, 0, mut seen) { return .None }
+    }
+    for e in filters_b {
+        if !mark_expr_reach(q, e, 0, mut seen) { return .None }
+    }
+    let ncols = table.cols.len()
+    let f_demand = SourceDemand { cols: Vec.filled(ncols, false), rowid: false }
+    for i in 0..seen.len() {
+        if !seen[i] { continue }
+        let node = q.exprs[i]
+        if expr_op_is_infallible(node.kind, .Absent) { continue }
+        match node.kind {
+            .Lit(v) => if lit_node_may_fail(node.json_lit, v) { return .None },
+            .Truth => (),
+            .Col(ci) => {
+                if !mark_source_column(table, start, width, ci, mut f_demand) { return .None }
+            }
+            .CmpCol(x) => {
+                if !mark_source_column(table, start, width, x.col, mut f_demand) { return .None }
+            }
+            .SetTest(x) => {
+                // `mark_expr_reach` bounds-checks `x.id` and visits `probe`
+                // only for these kinds; match `collect_sources` on row-value
+                // args (including `RowScalar`) and sets carrying errors.
+                if !(x.kind is .In | .SelfIn | .Exists | .Scalar | .RowScalar) { return .None }
+                let set = q.sets[x.id]
+                if row_test_args(set, x.kind) > 0 || set.errs.len() > 0 { return .None }
+            }
+            _ => return .None,
+        }
+    }
+    let src = table_ref_of(table)
+    let r_cols: Vec<bool> = Vec.filled(ncols, false)
+    let has_payload_rest = false
+    for col in sscan.demanded {
+        let idx = col.to_u64()
+        if !f_demand.cols[idx] {
+            r_cols[idx] = true
+            if tree_slot(src, col) > 0 { has_payload_rest = true }
+        }
+    }
+    // Deferring only rowid / rowid-alias columns reads zero payload bytes.
+    if !has_payload_rest { return .None }
+    let r_rowid = sscan.need_rowid && !f_demand.rowid
+    let r_demand = SourceDemand { cols: move r_cols, rowid: r_rowid }
+    let filter = source_projection(q, table, width, f_demand.cols.view_of(), f_demand.rowid)?
+    let rest = source_projection(q, table, width, r_demand.cols.view_of(), r_demand.rowid)?
+    .Some(FilterSplit { filter, rest })
 }

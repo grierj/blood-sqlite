@@ -1,0 +1,64 @@
+namespace bsqlite
+
+/// Seeds a 1024-byte-page DB with 40 overflowing 8 KB rows (~320 overflow pages);
+/// only row 25 has `tag = 7`.
+priv fn seed_join_overflow_db(path: str) needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_writer(path, "")?
+    defer Database.close(move db)
+    let _ = db.exec("PRAGMA page_size = 1024;")?
+    let _ = db.exec("""
+        CREATE TABLE big (id INTEGER PRIMARY KEY, tag INTEGER, ref_id INTEGER, body TEXT);
+        CREATE TABLE refs (id INTEGER PRIMARY KEY, name TEXT);
+        INSERT INTO refs VALUES (1, 'ok');
+        BEGIN;
+        """)?
+    let payload: OwnedVal = .Text(Vec.filled(8000, 'x'))
+    for i in 1i64..41 {
+        let tag: i64 = if i == 25 { 7 } else { 1 }
+        let _ = db.exec_params(
+            "INSERT INTO big VALUES (?, ?, 1, ?)", [.Int(i), .Int(tag), payload.clone()],
+        )?
+    }
+    let _ = db.exec("COMMIT")?
+}
+
+test "materialized join filter split skips overflow pages and preserves LEFT JOIN parity" {
+    provide { std.sys.MemFs } {
+        seed_join_overflow_db("/join_mat_overflow.db")?
+        let rd = Database.open("/join_mat_overflow.db")?
+        defer Database.close(move rd)
+        let r0 = rd.query("""
+            SELECT r.name, b.id, b.body FROM refs r
+            LEFT JOIN big b ON b.ref_id = r.id AND b.tag = 999
+            """)?
+        let used_none = rd.session.pager.pool.frames.len() - rd.session.pager.pool.free
+        assert r0.rows.len() == 1
+        assert r0.rows[0].vals[1] is .Null
+        assert rd.session.pager.pool.ceiling.to_u64() >= 400
+        assert used_none < 120
+        let r1 = rd.query("""
+            SELECT r.name, b.id, b.body FROM refs r
+            LEFT JOIN big b ON b.ref_id = r.id AND b.tag = 7
+            """)?
+        let used_hit = rd.session.pager.pool.frames.len() - rd.session.pager.pool.free
+        assert r1.rows.len() == 1
+        assert r1.rows[0].vals[1] is .Int(id) && id == 25
+        assert r1.rows[0].vals[2] is .Text(txt) && txt.len() == 8000
+        assert used_hit > used_none
+        assert used_hit < 140
+
+        let db = Database.open_writer("/join_rmat.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE s (id INTEGER PRIMARY KEY);
+            INSERT INTO s VALUES (1), (2);
+            CREATE TABLE rmat (id INT, keep INT, c1 TEXT, c2 TEXT);
+            INSERT INTO rmat VALUES (1, 0, 'skip', 's'), (1, 1, 'yes', 'y'), (2, 0, 'no', 'n');
+            """)?
+        let sql = """
+            SELECT s.id, r.c1, r.c2 FROM s
+            LEFT JOIN rmat r ON r.id = s.id AND r.keep = 1 ORDER BY s.id
+            """
+        assert mc_rows(mut db, sql)? == "1\tyes\ty\n2\tNULL\tNULL\n"
+    }
+}

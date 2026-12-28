@@ -1,0 +1,81 @@
+namespace bsqlite
+
+priv fn run_with_spare_budget(mut db: Database, sql: str, spare: u64) -> Relation needs { std.sys.Fs } fails { Error } {
+    let .Some(cat) = db.session.catalog else { fail .Corrupt }
+    let q = parse_bound(sql, [])?
+    let env = Scope {
+        tables: [],
+        retained: MAX_RETAINED - spare,
+        statements: 0,
+        params: [],
+        hash_key: cat.schema.hash_key,
+    }
+    let rel = relation()
+    let sink = Output.memory()
+    let _ = run_query(mut db.session.pager, mut q, cat.schema, mut env, Run { destination: .Typed, depth: 0 }, mut rel, mut sink)?
+    rel
+}
+
+test "equality pushdown avoids materializing views and UNION ALL arms under a tight memory budget" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/pd.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("
+            CREATE TABLE a(id TEXT PRIMARY KEY, body TEXT);
+            CREATE TABLE b(id TEXT PRIMARY KEY, body TEXT);
+            CREATE TABLE doc(id TEXT PRIMARY KEY, tag TEXT);
+            CREATE VIEW va AS SELECT id AS source_id, body FROM a;
+            CREATE VIEW vstar(sid, payload) AS SELECT * FROM a;
+            CREATE VIEW vu AS
+                SELECT id AS source_id, body FROM a
+                UNION ALL
+                SELECT id AS source_id, body FROM b;
+            CREATE VIEW vnest AS SELECT source_id, body FROM vu;
+            BEGIN;
+        ")?
+        let pad = "x".repeat(400)
+        for i in 0..80 {
+            let _ = db.exec_params("INSERT INTO a VALUES (?, ?)", [.Text(own_bytes("a-$i")), .Text(own_bytes(pad))])?
+            let _ = db.exec_params("INSERT INTO b VALUES (?, ?)", [.Text(own_bytes("b-$i")), .Text(own_bytes(pad))])?
+        }
+        let _ = db.exec("INSERT INTO doc VALUES ('a-42', 'ok'), ('b-17', 'ok'); COMMIT;")?
+
+        // Without a pushed equality, 160 * 400 B (~64 KiB) exceeds the 4 KiB spare budget.
+        assert (try run_with_spare_budget(mut db, "SELECT source_id FROM vu", 4096)) is .Err(.ResourceLimit)
+
+        // Single-table view, renamed SELECT *, UNION ALL, nested view, derived table, and join all fit.
+        assert run_with_spare_budget(mut db, "SELECT source_id FROM va WHERE source_id = 'a-42'", 4096)?.rows.len() == 1
+        assert run_with_spare_budget(mut db, "SELECT sid FROM vstar WHERE 'a-42' = sid", 4096)?.rows.len() == 1
+        assert run_with_spare_budget(mut db, "SELECT source_id FROM vu WHERE source_id = 'b-17'", 4096)?.rows.len() == 1
+        assert run_with_spare_budget(mut db, "SELECT source_id FROM vnest WHERE source_id = 'a-42'", 4096)?.rows.len() == 1
+        assert run_with_spare_budget(mut db, "SELECT s.source_id FROM (SELECT id AS source_id, body FROM a UNION ALL SELECT id, body FROM b) AS s WHERE s.source_id = 'b-17'", 4096)?.rows.len() == 1
+        assert run_with_spare_budget(mut db, "SELECT s.source_id FROM vu AS s, doc AS d WHERE s.source_id = 'a-42' AND d.id = 'a-42'", 4096)?.rows.len() == 1
+        assert run_with_spare_budget(mut db, "SELECT s.source_id FROM vu AS s JOIN doc AS d ON s.source_id = d.id AND s.source_id = 'b-17'", 4096)?.rows.len() == 1
+        assert run_with_spare_budget(mut db, "SELECT source_id FROM vu WHERE source_id = NULL", 4096)?.rows.len() == 0
+
+        // Bound parameter via prepared query and index-seek page-request check.
+        let before = db.session.pager.requests
+        let hit = db.query_params("SELECT source_id FROM vu WHERE source_id = ?", [.Text(own_bytes("b-17"))])?
+        let used = db.session.pager.requests - before
+        assert hit.len() == 1
+        assert used < 20
+    }
+}
+
+test "derived projection pruning and pushdown preserve LIMIT, collation and left joins" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE a(k TEXT COLLATE NOCASE PRIMARY KEY, x INT);
+            INSERT INTO a VALUES ('A',1),('B',2);
+            CREATE TABLE b(k TEXT, x INT);
+            INSERT INTO b VALUES ('a',3),('b',4);
+            CREATE VIEW mixed AS SELECT k,x FROM a UNION ALL SELECT k,x FROM b;
+        """)?
+        assert connection_int(mut db, "SELECT x FROM (SELECT k,x,abs(-9223372036854775808) AS unused FROM a) WHERE k='b'")? == 2
+        assert connection_int(mut db, "SELECT count(*) FROM mixed WHERE k='A'")? == 2
+        assert connection_int(mut db, "SELECT count(*) FROM (SELECT * FROM mixed LIMIT 1) WHERE k='b'")? == 0
+        assert connection_int(mut db, "SELECT count(*) FROM a LEFT JOIN mixed m ON a.x=m.x WHERE m.x IS NULL")? == 0
+    }
+}

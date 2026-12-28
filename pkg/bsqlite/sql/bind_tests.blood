@@ -1,0 +1,30 @@
+namespace bsqlite
+
+test "empty qualifiers distinguish unnamed subselects from explicit empty aliases" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        for sql in ["SELECT \"\".* FROM (SELECT 1 AS a)", "SELECT (SELECT \"\".a + 0) FROM (SELECT 1 AS a)"] {
+            assert (try db.query(sql)) is .Err(.NotFound)
+        }
+        assert connection_int(mut db, "SELECT \"\".* FROM (SELECT 1 AS a), (SELECT 7 AS a) AS \"\"")? == 7
+        assert connection_int(mut db, "SELECT (SELECT \"\".a + 0) FROM (SELECT 7 AS a) AS \"\"")? == 7
+        assert (try db.query("SELECT * FROM (SELECT 1 AS a) x, (SELECT 2 AS A) X")) is .Err(.Ambiguous)
+    }
+}
+
+test "signed ordinals use the unsigned literal's signed 32-bit boundary" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(a INT); INSERT INTO t VALUES (2),(1)")?
+        assert mc_rows(mut db, "SELECT a FROM t ORDER BY +1")? == "1\n2\n"
+        for clause in ["ORDER BY", "GROUP BY"] {
+            assert (try db.query("SELECT a FROM t $clause 2147483647")) is .Err(.Sql)
+        }
+        for n in ["2147483648", "-2147483648", "0xffffffffffffffff"] {
+            assert mc_rows(mut db, "SELECT a FROM t ORDER BY $n")? == "2\n1\n"
+            assert connection_int(mut db, "SELECT count(*) FROM t GROUP BY $n")? == 2
+        }
+    }
+}

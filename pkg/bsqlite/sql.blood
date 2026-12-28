@@ -42,9 +42,11 @@ pub struct ExprId { priv raw: u32 }
 
 priv fn expr_id(raw: u64) -> ExprId { ExprId { raw: raw.to_u32() } }
 
-/// Marks an unnegated `2^63` `.Lit` node (disambiguated by `Val`: `.Int(std.i64.MIN)`
-/// is hex `0x8000000000000000`; `.Real(_)` is decimal `9223372036854775808`).
-priv const EXPR_HINT_INT_MIN_LIT: u8 = 1
+/// Marks an unnegated numeric `.Lit` node whose first unary `-` needs special
+/// folding, disambiguated by `Val`: `.Int(std.i64.MIN)` is hex
+/// `0x8000000000000000`, `.Real(+0.0)` is a positive-zero float literal, and
+/// `.Real(9223372036854775808.0)` is decimal `9223372036854775808`.
+priv const EXPR_HINT_NEG_LIT: u8 = 1
 priv const EXPR_HINT_STRIP_DECL_COLL: u8 = 2
 priv const EXPR_HINT_QUOTED: u8 = 4
 priv const EXPR_HINT_BET_TRUE: u8 = 8
@@ -229,6 +231,10 @@ pub struct CommonTable {
     priv materialized: bool = false,
 }
 
+/// Lexical scope of non-trigger column references inside a subquery or aggregate.
+@derive(Copy, Eq)
+priv enum ScopeRef { Empty, Local, Outer, Mixed }
+
 @derive(Copy)
 priv enum SubqueryKind { ScalarValue, Exists, Membership(ExprId, bool) }
 
@@ -245,7 +251,7 @@ priv struct Subquery {
     priv row_at: u32 = 0,
     priv assignment_width: u32 = 0,
     priv per_row: bool = false,
-    priv validate_only: bool = false,
+    priv scope_ref: ScopeRef = .Empty,
     priv trigger_bound: bool = false,
     priv empty_in: bool = false,
 }
@@ -260,8 +266,6 @@ priv struct ExprFacts {
     /// even if `explicit` is `.None` (e.g. a tuple with a collation-less element 0).
     priv ep_collate: bool = false,
     priv depth: u32 = 1,
-    priv local_ref: bool = false,
-    priv outer_ref: bool = false,
     priv aggregate: bool = false,
     priv window: bool = false,
     priv need: u64 = 0,
@@ -300,13 +304,14 @@ priv struct Ordinal { priv is_ord: bool, priv n: i64, priv at: u32 }
 @derive(Copy)
 priv struct ColDefault { priv col: u32, priv val: Val }
 
-/// A parsed, unbound `SELECT`.
+/// An unnamed derived table cannot match even an explicit empty qualifier.
 priv struct OuterScope {
     priv name: str,
     priv cols: Vec<ColSpec>,
     priv vals: Vec<OwnedVal>,
     priv rowid: i64,
     priv without_rowid: bool,
+    priv unnamed: bool = false,
     priv rowid_null: bool = false,
     priv depth: u32 = 0,
     priv rowid_alias: Option<u32> = .None,
@@ -341,6 +346,7 @@ pub struct Query {
     /// rather than renaming to an INTEGER PRIMARY KEY column.
     priv derived: bool = false,
     priv has_empty_in_sub: bool = false,
+    priv lexical_probe: bool = false,
     priv outer_refs: Vec<(u32, u32)> = [],
     priv per_row_need_cols: Vec<bool> = [],
     priv outer_track: Vec<OuterTrackSite> = [],
@@ -541,19 +547,30 @@ priv fn literal_number_int_min(b: [u8], t: Token) -> Option<(Val, Option<IntMinL
     .Some((value, int_min))
 }
 
-priv fn expr_int_min_lit(q: Query, e: ExprId) -> Option<IntMinLit> {
+/// The expression parser also folds the first minus on positive zero.
+/// A bound value, a collated operand or an already negated zero uses runtime arithmetic.
+@derive(Copy, Eq)
+priv enum NegLit { Hex, Dec, PosZero }
+
+/// Returns the unnegated numeric-literal provenance of `e` when `e` is an
+/// uncollated literal (ignoring uncollated unary `+`) tagged by `parse_number`.
+priv fn expr_neg_lit(q: Query, e: ExprId) -> Option<NegLit> {
     let cur: ExprId = e
     let steps: u32 = 0
     while steps < MAX_EXPR_DEPTH {
         let node: ExprNode = q.exprs[cur.raw]
-        if node.collate is .Some(_) { return .None }
+        if node.collate is .Some { return .None }
         match node.kind {
             .Positive(inner) => cur = inner,
             .Lit(v) => {
-                if (node.hint & EXPR_HINT_INT_MIN_LIT) == 0 { return .None }
+                if (node.hint & EXPR_HINT_NEG_LIT) == 0 { return .None }
                 return match v {
                     .Int(i) if i == std.i64.MIN => .Some(.Hex),
-                    .Real(_) => .Some(.Dec),
+                    .Real(f) => {
+                        if f.to_bits() == 0 { .Some(.PosZero) }
+                        else if f == 9223372036854775808.0 { .Some(.Dec) }
+                        else { .None }
+                    }
                     _ => .None,
                 }
             }
@@ -567,7 +584,9 @@ priv fn expr_int_min_lit(q: Query, e: ExprId) -> Option<IntMinLit> {
 priv fn parse_number(mut q: Query, b: [u8], t: Token) -> ExprId fails { Error } {
     let .Some((value, int_min)) = literal_number_int_min(b, t) else { fail .Sql { at: t.off } }
     let id: ExprId = push_node(mut q, ExprKind.Lit(value))
-    if int_min is .Some(_) { q.exprs[id.raw].hint |= EXPR_HINT_INT_MIN_LIT }
+    if int_min is .Some || (value is .Real(f) && f.to_bits() == 0) {
+        q.exprs[id.raw].hint |= EXPR_HINT_NEG_LIT
+    }
     if value is .Int(i) && i >= 0 && i <= 2_147_483_647 {
         let has_us: bool = for bi in t.off..(t.off + t.len) {
             if b[bi] == '_' { break true }

@@ -44,9 +44,9 @@ priv fn list_prefix(q: Query, t: TableRef, keys: [IndexKey], fe: ExprId, ci: u32
         spec.eq_affs[i] = aff
         spec.eq_count += 1
         if key.column == ci && key.coll == coll { return .Some(spec) }
-        let n = ColNarrow {}
+        let n = ColNarrow { aff }
         narrow_col(q, t, key, aff, false, fe, mut n)
-        if !n.equal { return .None }
+        if !n.equal || n.aff != aff { return .None }
         let .Some(edge) = n.lo else { return .None }
         spec.eq_vals[i] = edge.value
     }

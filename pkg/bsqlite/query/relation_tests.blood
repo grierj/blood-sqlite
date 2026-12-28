@@ -1,0 +1,36 @@
+namespace bsqlite
+
+priv fn run_corr_query(mut db: Database, sql: str, start_execs: u64) -> (Relation, u64, Plan) needs { std.sys.Fs } fails { Error } {
+    fresh_catalog(mut db.session)?
+    let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+    let q = parse_select(sql)?
+    let env = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: db.session.hash_key, correlated_execs: start_execs }
+    let rel = relation()
+    let out = Output.memory()
+    let done = run_query(mut db.session.pager, mut q, cat.schema, mut env, Run { destination: .Typed }, mut rel, mut out)?
+    (move rel, env.correlated_execs, done.plan)
+}
+
+test "bounded correlated projections seek only for surviving rows" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE p(id INTEGER PRIMARY KEY);
+            CREATE TABLE c(pid INT, v INT);
+            CREATE INDEX cp ON c(pid);
+            INSERT INTO p VALUES (1),(2),(3);
+            INSERT INTO c VALUES (1,11),(1,12),(3,13);
+        """)?
+        let sql = "SELECT (SELECT count(*) FROM c WHERE c.pid=p.id) FROM p"
+        let (r, calls, plan) = run_corr_query(mut db, "$sql WHERE p.id=1", 0)?
+        assert plan is .RowidSeek(1)
+        assert calls == 1
+        assert r.rows[0].vals[0] is .Int(2)
+        let (top, n, _) = run_corr_query(mut db, "$sql ORDER BY id DESC LIMIT 2", 0)?
+        assert n == 2
+        assert top.rows[0].vals[0] is .Int(1) && top.rows[1].vals[0] is .Int(0)
+        assert (try db.query("SELECT (SELECT sum(p.id) FROM c) FROM p")) is .Err(.Unsupported)
+        assert (try db.query("SELECT (SELECT (SELECT missing FROM c)) FROM p")) is .Err(.NotFound)
+    }
+}

@@ -835,7 +835,9 @@ priv fn scan_point(mut p: Pager, q: Query, t: TableRef, target: i64, mut b: Scan
 /// Estimate leaf pages by multiplying the fanouts on one root-to-leaf
 /// path. The first child avoids the typically underfilled right edge of
 /// append-heavy tables. Keep the automatic rowid buffer within 1 MiB.
-priv fn probe_budget(mut p: Pager, root: u32) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn probe_budget(mut p: Pager, root: u32, clustered: bool = false) -> u64 needs { std.sys.Fs } fails { Error } {
+    let leaf = if clustered { PAGE_LEAF_INDEX } else { PAGE_LEAF_TABLE }
+    let interior = if clustered { PAGE_INTERIOR_INDEX } else { PAGE_INTERIOR_TABLE }
     let pg = root
     let leaves = 1u64
     let u = usable(p)
@@ -844,14 +846,14 @@ priv fn probe_budget(mut p: Pager, root: u32) -> u64 needs { std.sys.Fs } fails 
         let page = page_view(p, ticket)?[0..u]
         let hdr = page_header_off(pg)
         let h = page_layout(page, hdr)?
-        if h.kind == PAGE_LEAF_TABLE {
+        if h.kind == leaf {
             // Allow ~1 random table seek per estimated leaf page; beyond that,
             // a sequential leaf scan beats random index-to-table lookups.
             return std.num.clamp(leaves, INDEX_PROBE_CAP, 131_072u64)
         }
-        if h.kind != PAGE_INTERIOR_TABLE { fail Error.Corrupt }
+        if h.kind != interior { fail Error.Corrupt }
         leaves = std.num.min(131_072u64, leaves * (h.count + 1))
-        pg = if h.count == 0 { page_right_child(page, hdr)? } else { interior_table_child(page, h.cell(page, 0)?)? }
+        pg = if h.count == 0 { page_right_child(page, hdr)? } else { be32(page, h.cell(page, 0)?)? }
         if pg < 2 { fail Error.Corrupt }
     }
     fail Error.Corrupt
@@ -959,10 +961,61 @@ priv enum IndexProbeResult {
     Fallback(RowRange),
 }
 
+priv enum DisjProbe {
+    Collected(Vec<i64>, Plan),
+    Exceeded,
+}
+
+priv fn sort_unique_index_rowids(mut ids: Vec<i64>) fails { Error } {
+    let n = ids.len()
+    if n <= 1 { return }
+    let sorted = ids.slice_mut(0, n)
+    sorted.sort_i64()
+    for i in 1..n {
+        if sorted[i] == sorted[i - 1] { fail Error.Corrupt }
+    }
+}
+
+/// Probe each key in `disj` under one cumulative budget `cap`, charging at
+/// least 1 for zero-hit probes and always clipping kept rowids to `range`.
+/// Rejects duplicate rowids within a single key probe with `Error.Corrupt`,
+/// then sorts and deduplicates across probes.
+priv fn probe_disjunctive_rowids(
+    mut p: Pager, disj: DisjunctiveIndex, lits: [u8], range: RowRange, cap: u64,
+) -> DisjProbe needs { std.sys.Fs } fails { Error } {
+    let all_ids: Vec<i64> = []
+    let probe_ids: Vec<i64> = []
+    let total_probed: u64 = 0
+    let reported: Plan = .IndexEq
+    for i in 0..disj.values.len() {
+        let rem = cap - total_probed
+        if rem == 0 { return .Exceeded }
+        let plan = disjunctive_subplan(disj, i)
+        if i == 0 { reported = index_plan(plan) }
+        probe_ids.clear()
+        index_rowids(mut p, plan, lits, rem, mut probe_ids)?
+        let pn = probe_ids.len()
+        if pn >= rem { return .Exceeded }
+        total_probed += std.num.max<u64>(pn, 1)
+        sort_unique_index_rowids(mut probe_ids)?
+        all_ids.reserve(pn)
+        for rid in probe_ids {
+            if rid >= range.lo && rid <= range.hi { all_ids.push(rid) }
+        }
+    }
+    let n = all_ids.len()
+    if n > 1 {
+        let sorted = all_ids.slice_mut(0, n)
+        sorted.sort_i64()
+        all_ids.dedup()
+    }
+    .Collected(move all_ids, reported)
+}
+
 /// Probe rowid bounds and any chosen secondary index without fetching table
-/// rows. Returns `.Fallback(range)` only when no index applies or an unforced,
-/// untrimmed probe reaches `probe_budget`. Every sorted probe rejects duplicate
-/// rowids with `Error.Corrupt` so a corrupt index cannot emit a row twice.
+/// rows. Duplicate locators within a secondary key signal corruption.
+/// Different keys can match the same row after affinity conversion, so
+/// disjunctive probes deduplicate the union before checking the residual.
 priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, index: Option<IndexPlan>) -> IndexProbeResult needs { std.sys.Fs } fails { Error } {
     let range = RowRange {}
     if q.filter is .Some(fe) { narrow_rows(q, t, fe, mut range) }
@@ -970,12 +1023,28 @@ priv fn probe_physical_index(mut p: Pager, q: Query, t: TableRef, s: Schema, ind
     let forced = q.sources[0].hint is .Force
     if !forced && range.lo == range.hi { return .Point(range.lo) }
     if q.filter is .Some(fe) && !q.has_per_row_sub && !t.without_rowid &&
-        q.exprs[fe.raw].kind is .And | .Or | .InList {
+        has_disjunctive_conjunct(q, fe, 0) {
         // A rowid-ordered pull with a secondary plan requires every
         // buffered locator to exist. Literal rowids can be absent.
         let allow_points = index is .None || q.row_order is .None
-        let multi = probe_list(mut p, s, q, t, fe, fe, range, allow_points)?
-        match move multi { .Some(found) => return move found, .None => () }
+        let cap = if forced { MAX_INDEX_IDS } else { probe_budget(mut p, t.root)? }
+        if allow_points && !forced && select_rowid_in_or(q, t, fe, range, cap, index) is .Some(ids) {
+            if ids.is_empty() { return .Empty(RowRange { lo: 1, hi: 0 }) }
+            if ids.len() == 1 { return .Point(ids[0]) }
+            let last = ids[ids.len() - 1]
+            let span = RowRange { lo: std.num.min(ids[0], last), hi: std.num.max(ids[0], last) }
+            return .Rowids { ids, plan: .RowidRange(span), root: 0, trimmed: false, cap }
+        }
+        if select_secondary_disjunction(s, q, t, index, cap)? is .Some(disj) {
+            if probe_disjunctive_rowids(mut p, disj, q.lits.view_of(), range, cap)? is .Collected(ids, plan) {
+                if q.row_order ?? false { ids.reverse() }
+                return .Rowids { ids, plan, root: disj.root, trimmed: false, cap }
+            }
+        } else if index is .None {
+            // Retain local comparison-based probes for shapes the bounded planner declined.
+            let multi = probe_list(mut p, s, q, t, fe, fe, range, allow_points)?
+            match move multi { .Some(found) => return move found, .None => () }
+        }
     }
     let candidate = index
     let tried: Vec<u32> = []

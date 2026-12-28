@@ -6,6 +6,7 @@ namespace bsqlite
 priv struct DerivedUse {
     priv depth: u64,
     priv names: Vec<str>,
+    priv single_use_cte: bool,
     priv source: u32,
     priv consumer: Query,
 }
@@ -15,11 +16,13 @@ priv fn derived_use(q: Query, s: Schema, env: Scope, i: u64, depth: u64) -> Opti
         !q.arms.is_empty() || !q.subqueries.is_empty() || q.outer is .Some || !q.sets.is_empty() { return .None }
     let src = q.sources[i]
     let main = false
+    let single_use_cte = false
     let names: Vec<str> = []
     if src.sql.is_empty() {
         if !src.in_main && lookup_cte(env, src.name) is .Some(id) {
             let binding = env.bindings[id.raw]
             if !binding.single_use { return .None }
+            single_use_cte = true
             if binding.state is .Pending(body) { names = body.columns.clone() } else { return .None }
         } else if s.view_index(src.name) is .Some(vi) {
             names = s.views[vi].columns.clone()
@@ -28,14 +31,15 @@ priv fn derived_use(q: Query, s: Schema, env: Scope, i: u64, depth: u64) -> Opti
     }
     let consumer = q.clone()
     consumer.sources[i].is_main_table = main
-    .Some(DerivedUse { depth, names, source: i.to_u32(), consumer: move consumer })
+    .Some(DerivedUse { depth, names, single_use_cte, source: i.to_u32(), consumer: move consumer })
 }
 
 priv fn derived_source_data(mut p: Pager, s: Schema, mut env: Scope, q: Query, i: u64, depth: u64) -> (u64, bool) needs { std.sys.Fs } fails { Error } {
     let saved = env.consumers.len()
     if derived_use(q, s, env, i, depth) is .Some(demand) { env.consumers.push(move demand) }
     defer { env.consumers.truncate(saved) }
-    source_data(mut p, s, mut env, q.sources[i], i, depth)?
+    let items = collect_source_pushdown(q, s, mut env, i, depth)
+    source_data(mut p, s, mut env, q.sources[i], i, depth, items.view_of())?
 }
 
 priv fn derived_node(mut q: Query, t: TableRef, node: ExprNode) -> ExprId fails { Error } {
@@ -116,6 +120,19 @@ priv fn push_derived_filter(mut q: Query, t: TableRef, parent: Query, filter: Ex
     record_need(mut q, pushed, false)
 }
 
+/// Only the simple name/literal case belongs to the pre-bind pass.
+/// Keep the local expression copier for computed columns and other filters.
+priv fn bare_derived_equality(parent: Query, child: Query, filter: ExprId) -> bool {
+    let .Bin(b) = parent.exprs[filter.raw].kind else { return false }
+    if b.op != CMP_EQ { return false }
+    let lhs = parent.exprs[b.lhs.raw].kind
+    let rhs = parent.exprs[b.rhs.raw].kind
+    let ci = if lhs is .Col(c) && rhs is .Lit { c }
+        else if rhs is .Col(c) && lhs is .Lit { c }
+        else { return false }
+    child.exprs[child.cols[ci].expr.raw].kind is .Col | .Rowid
+}
+
 priv fn apply_derived_use(mut q: Query, t: TableRef, rel: Relation, move demand: DerivedUse, hash_key: std.crypto.SipKey) fails { Error } {
     if q.distinct || q.has_agg || has_win_syntax(q) ||
         !q.arms.is_empty() || !q.value_rows.is_empty() || !q.subqueries.is_empty() ||
@@ -124,17 +141,22 @@ priv fn apply_derived_use(mut q: Query, t: TableRef, rel: Relation, move demand:
     shape.cols = rel.cols.clone()
     name_relation(mut shape, demand.names.view_of(), hash_key)?
     let used = Vec.filled(q.cols.len(), false)
-    let DerivedUse { consumer: parent, source, .. } = move demand
+    let DerivedUse { consumer: parent, source, single_use_cte, .. } = move demand
     if parent.sources.len() == 1 {
         let tab = TableRef { cols: shape.cols.view_of(), root: 0, rowid_alias: .None }
-        expand_stars(mut parent, tab)?
+        let _ = expand_stars(mut parent, tab)?
         bind_names(mut parent, tab)?
         for node in parent.exprs {
             if node.kind is .Col(ci) { used[ci] = true }
         }
         if !q.has_limit && !q.has_offset {
             if parent.filter is .Some(filter) {
-                push_derived_filter(mut q, t, parent, filter, shape.cols.view_of())?
+                // Bare equalities on views and subselects have already gone
+                // through the pre-bind safety checks. Do not duplicate them or
+                // bypass a declined push. Single-use CTEs still use this path.
+                if single_use_cte || !bare_derived_equality(parent, q, filter) {
+                    push_derived_filter(mut q, t, parent, filter, shape.cols.view_of())?
+                }
             } else if parent.limit is .Some(n) && parent.offset == 0 && !parent.distinct &&
                 parent.order.is_empty() && parent.group_by.is_empty() && parent.agg_args.is_empty() &&
                 !has_win_syntax(parent) && q.order.is_empty() {
