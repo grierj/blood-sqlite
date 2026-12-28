@@ -196,7 +196,9 @@ priv fn attach_created_main(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     if !(p.lease.guard is .Absent) || !is_rollback_dynamic(p) ||
         !(p.phase is .Snapshot) || p.edits.levels.len() != 0 { return }
     let .Some(st) = regular_stat(p.files.path)? else { return }
-    p.files.main = .Some(guard_open_main(p.files.path, p.lease.access, st)?)
+    let (main, main_rw) = guard_open_main(p.files.path, p.lease.access, st)?
+    p.files.main = .Some(main)
+    p.files.main_rw = main_rw
     p.lease.guard = .Watch
 }
 
@@ -891,7 +893,27 @@ priv fn origin_key(p: Pager) -> Option<OriginKey> {
     .Some(key)
 }
 
+/// Matches `origin_key_eq` for `.Main` and `.Wal` keys written whole by `origin_key`
+/// (which zeroes `log`, `frames`, `pages`, and `shared` for `.Main`). Returns `false`
+/// for unhandled bases (`0`, `1` `.Virtual`, `3` `.Recovered`) or any mismatch.
+@inline(always)
+priv fn memo_key_matches(p: Pager, extent: u64, visible: u64) -> bool {
+    let k = p.memo.key
+    if k.snap.raw != p.snap.id.raw || k.main.raw != p.snap.main_epoch.raw || k.main_bytes != p.snap.main_bytes { return false }
+    if k.extent != extent || k.visible != visible { return false }
+    if k.base == 2 && p.snap.base is .Main { return true }
+    if k.base == 4 && p.snap.base is .Wal(w) {
+        let log = match w.generation { .Some(g) => g.id.raw, .None => 0 }
+        return k.log.raw == log && k.frames == w.committed.frames && k.pages == w.committed.pages &&
+            k.shared == (w.shared is .Some)
+    }
+    false
+}
+
 priv fn memo_gen_slow(mut p: Pager) -> u64 {
+    if p.edits.heads.count == 0 && p.phase is .Editing && p.edits.live is .Some(live) {
+        if memo_key_matches(p, extent_pages(p.snap.head), extent_pages(live)) { return p.memo.gen }
+    }
     let .Some(key) = origin_key(p) else { return 0 }
     if p.memo.key.base == 0 || !origin_key_eq(p.memo.key, key) {
         let g = next_memo_gen(mut p.memo)
@@ -910,20 +932,8 @@ priv fn memo_gen_slow(mut p: Pager) -> u64 {
 @inline
 priv fn memo_gen(mut p: Pager) -> u64 {
     if p.edits.heads.count == 0 && p.phase is .Snapshot && p.edits.live is .None {
-        let k = p.memo.key
-        if k.snap.raw == p.snap.id.raw && k.main.raw == p.snap.main_epoch.raw && k.main_bytes == p.snap.main_bytes {
-            let ext = extent_pages(p.snap.head)
-            if k.extent == ext && k.visible == ext {
-                if k.base == 2 && p.snap.base is .Main { return p.memo.gen }
-                if k.base == 4 && p.snap.base is .Wal(w) {
-                    let log = match w.generation { .Some(g) => g.id.raw, .None => 0 }
-                    if k.log.raw == log && k.frames == w.committed.frames && k.pages == w.committed.pages &&
-                        k.shared == (w.shared is .Some) {
-                        return p.memo.gen
-                    }
-                }
-            }
-        }
+        let extent = extent_pages(p.snap.head)
+        if memo_key_matches(p, extent, extent) { return p.memo.gen }
     }
     memo_gen_slow(mut p)
 }

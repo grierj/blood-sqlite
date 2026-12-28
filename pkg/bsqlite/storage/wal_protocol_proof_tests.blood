@@ -252,3 +252,158 @@ test "WAL protocol rejects unsafe checkpoint, admission, upgrade and crash mutan
         wal_gate(.LoseSync, "FULL durability"),
     ])
 }
+
+
+// ---- Formal proof of WAL checkpoint stability & stale-sidecar drain ordering ----
+
+@derive(Copy, Eq, Hash, Show)
+priv struct StabilityState {
+    priv wal_frames: u8 = 0,
+    priv wal_synced: bool = true,
+    priv installed: bool = false,
+    priv main_dirty: bool = false,
+    priv consumed_sync_err: bool = false,
+    priv poisoned: bool = false,
+    priv main_trunc_unsynced: bool = false,
+    priv stale_sidecar: bool = false,
+    priv crashed: bool = false,
+    priv data_lost: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+priv enum StabilityAction {
+    CommitNormal,
+    WalSyncOk,
+    WalSyncFail,
+    StartBackfill,
+    BackfillFail,
+    BackfillDrainOk,
+    GenesisTruncateUnsynced,
+    DrainMain,
+    UnlinkStaleSidecar,
+    Crash,
+}
+
+@derive(Copy, Eq)
+priv enum StabilityFault {
+    Sound,
+    SkipPoisonOnWalSync,
+    KeepInstalledOnBackfill,
+    UnlinkBeforeMainDrain,
+}
+
+@derive(Copy)
+priv struct StabilitySpec { priv fault: StabilityFault }
+
+impl verify.Model<StabilityState, StabilityAction> for StabilitySpec {
+    fn init(_m: Self, mut out: Vec<StabilityState>) {
+        out.push(StabilityState {})
+    }
+
+    fn actions(_m: Self, s: StabilityState, mut out: Vec<StabilityAction>) {
+        if s.crashed || s.poisoned { return }
+        out.push(.Crash)
+        if !s.main_dirty && !s.main_trunc_unsynced {
+            if s.wal_frames < 2 { out.push(.CommitNormal) }
+            if s.wal_frames > 0 && !s.wal_synced {
+                out.push(.WalSyncOk)
+                out.push(.WalSyncFail)
+            }
+            if s.wal_frames > 0 && s.wal_synced {
+                out.push(.StartBackfill)
+            }
+        }
+        if s.main_dirty {
+            out.push(.BackfillFail)
+            out.push(.BackfillDrainOk)
+        }
+        if s.wal_frames == 0 && !s.main_dirty && !s.main_trunc_unsynced && !s.stale_sidecar {
+            out.push(.GenesisTruncateUnsynced)
+        }
+        if s.main_trunc_unsynced {
+            out.push(.DrainMain)
+        }
+        if s.stale_sidecar {
+            out.push(.UnlinkStaleSidecar)
+        }
+    }
+
+    fn step(m: Self, s: StabilityState, a: StabilityAction) -> Option<StabilityState> {
+        let next = match a {
+            .CommitNormal => {
+                // If `installed` is still marked live (restart == .NextAppend), a new
+                // commit overwrites/retires the previous WAL frames!
+                let lost = s.data_lost || (s.installed && s.main_dirty)
+                let next_frames = if s.installed { 1u8 } else { s.wal_frames + 1u8 }
+                StabilityState { wal_frames: next_frames, wal_synced: false, installed: false, data_lost: lost, ..s }
+            },
+            .WalSyncOk => StabilityState { wal_synced: true, ..s },
+            .WalSyncFail => {
+                // ww_stable_wal_or_poison poisons the pager so a consumed writeback error
+                // is never retried as if the WAL were durable.
+                let poison = m.fault != .SkipPoisonOnWalSync
+                StabilityState { consumed_sync_err: true, poisoned: poison, ..s }
+            },
+            .StartBackfill => {
+                // Clearing installed/restart before rewriting main prevents a later commit
+                // from retiring -wal after a failed backfill.
+                let next_installed = if m.fault == .KeepInstalledOnBackfill { s.installed } else { false }
+                StabilityState { main_dirty: true, installed: next_installed, ..s }
+            },
+            .BackfillFail => {
+                // Retryable while -wal remains intact; main_dirty stays true if already written,
+                // or if installed was left true by a mutant, next CommitNormal will retire -wal!
+                StabilityState { main_dirty: if m.fault == .KeepInstalledOnBackfill { true } else { false }, ..s }
+            },
+            .BackfillDrainOk => StabilityState { main_dirty: false, installed: true, ..s },
+            .GenesisTruncateUnsynced => StabilityState { main_trunc_unsynced: true, stale_sidecar: true, ..s },
+            .DrainMain => StabilityState { main_trunc_unsynced: false, ..s },
+            .UnlinkStaleSidecar => {
+                if s.main_trunc_unsynced && m.fault != .UnlinkBeforeMainDrain { return .None }
+                StabilityState { stale_sidecar: false, ..s }
+            },
+            .Crash => {
+                let lost = s.data_lost ||
+                    (s.main_dirty && s.installed) ||
+                    (s.consumed_sync_err && !s.poisoned) ||
+                    (s.main_trunc_unsynced && !s.stale_sidecar)
+                StabilityState { crashed: true, data_lost: lost, ..s }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: StabilityState, mut broken: Vec<verify.FailureId>) {
+        if s.consumed_sync_err && !s.poisoned {
+            broken.push(verify.FailureId.invariant("stability", .Custom("wal sync poison")))
+        }
+        if s.main_dirty && s.installed {
+            broken.push(verify.FailureId.invariant("stability", .Custom("installed during backfill")))
+        }
+        if s.main_trunc_unsynced && !s.stale_sidecar {
+            broken.push(verify.FailureId.invariant("stability", .Custom("sidecar before main drain")))
+        }
+        if s.data_lost {
+            broken.push(verify.FailureId.invariant("stability", .Custom("durability loss")))
+        }
+    }
+}
+
+test "checkpoint stability proves wal sync poisoning, backfill installed clearing and stale sidecar drain order" {
+    let sp = verify.spec<StabilitySpec, StabilityState, StabilityAction>(StabilitySpec { fault: .Sound })
+    let found = sp.try_explore(.{ name: "checkpoint stability" })
+    found.verdict.assert_proved()
+}
+
+priv fn stability_gate(fault: StabilityFault, invariant: str) -> verify.BreakVerdict {
+    let sp = verify.spec<StabilitySpec, StabilityState, StabilityAction>(StabilitySpec { fault })
+    verify.breaks(invariant, sp.try_explore(.{}).verdict, op: .Some("stability"), kind: .Some(.Custom(invariant.clone())))
+}
+
+test "checkpoint stability gates catch unpoisoned wal sync, stale installed mark and premature sidecar unlink" {
+    verify.assert_all_break([
+        stability_gate(.SkipPoisonOnWalSync, "wal sync poison"),
+        stability_gate(.KeepInstalledOnBackfill, "installed during backfill"),
+        stability_gate(.UnlinkBeforeMainDrain, "sidecar before main drain"),
+    ])
+}

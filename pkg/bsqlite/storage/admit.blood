@@ -1006,6 +1006,29 @@ priv fn missing_value(d: Dflt) -> MissingValue {
     }
 }
 
+@inline
+priv fn tracks_class_column(c: ColSpec, slot: u64) -> bool {
+    c.affinity is .Integer && c.slot == slot.to_i64()
+}
+
+/// Collect the up to `CLASS_LIMIT` tracked integer columns of `spec` without
+/// allocating `AdmitSink` vectors or 32 KiB histogram buffers. Scans every slot so
+/// a trailing `.Rowid` fails `Corrupt`, matching `primary_sink`.
+priv fn primary_class_columns(spec: TreeSpec, t: Table, mut out: Vec<ColumnId>) fails { Error } {
+    out.clear()
+    for i in 0..spec.slots.len() {
+        match spec.slots[i] {
+            .Column(col) => {
+                if out.len() < CLASS_LIMIT && tracks_class_column(t.cols[col.raw], i) {
+                    out.push(col)
+                }
+            }
+            .NullAlias => (),
+            .Rowid => fail Error.Corrupt,
+        }
+    }
+}
+
 /// Compile all decisions that depend on the table once, not per row.
 /// An INTEGER PRIMARY KEY alias is a NULL storage slot, never an empty
 /// integer histogram. Its real key is available by ordinary rowid seek.
@@ -1023,7 +1046,7 @@ priv fn primary_sink(spec: TreeSpec, t: Table, rules: Rules) -> AdmitSink fails 
                     sink.defaults.push(strict_default(class, missing, c.dflt))
                 } else { sink.defaults.push(missing) }
                 if rules.required[col.raw] { require_slot(mut sink, i) }
-                if sink.plans.len() < CLASS_LIMIT && c.affinity is .Integer && c.slot == i.to_i64() {
+                if sink.plans.len() < CLASS_LIMIT && tracks_class_column(c, i) {
                     sink.plans.push(AdmitPlan {
                         column: col, slot: i, missing, active: true, counts: Vec.filled(CLASS_BUCKETS, 0u16),
                         value: empty_sample(),
@@ -1234,12 +1257,40 @@ priv fn class_counts_dec(mut state: ClassCounts, slot: u64) {
 }
 
 @inline
+priv fn class_delta_slot(entry: u32) -> u64 { (entry & CLASS_DELTA_SLOT_MASK).to_u64() }
+
+@inline
+priv fn class_delta_dir(entry: u32) -> ClassDeltaDir {
+    if (entry & CLASS_DELTA_SUB) != 0 { .Sub } else { .Add }
+}
+
+@inline
+priv fn class_delta_touches(d: ClassDelta, ci: u64) -> bool {
+    let n = class_delta_len(d)
+    if ci >= 65536 || n == 0 { return false }
+    let ci32 = ci.to_u32()
+    for k in 0..n {
+        if (d.entries[k] >> 16) == ci32 { return true }
+    }
+    false
+}
+
+@inline
 priv fn class_counts_apply_delta(mut state: ClassCounts, entry: u32) {
-    let slot = (entry & CLASS_DELTA_SLOT_MASK).to_u64()
-    if (entry & CLASS_DELTA_SUB) != 0u32 {
-        class_counts_dec(mut state, slot)
-    } else {
-        class_counts_bump(mut state, slot)
+    match class_delta_dir(entry) {
+        .Sub => class_counts_dec(mut state, class_delta_slot(entry)),
+        .Add => class_counts_bump(mut state, class_delta_slot(entry)),
+    }
+}
+
+priv fn apply_class_delta_one(mut state: ClassCounts, ci: u64, d: ClassDelta) {
+    if ci >= 65536u64 || d.len == 0u8 { return }
+    let ci32 = ci.to_u32()
+    let n = class_delta_len(d)
+    for k in 0u64..n {
+        let entry = d.entries[k]
+        if (entry >> 16u32) != ci32 { continue }
+        class_counts_apply_delta(mut state, entry)
     }
 }
 
@@ -1297,6 +1348,65 @@ priv fn materialize_class_deltas(base: [Classes], d: ClassDelta) -> Vec<Classes>
     out
 }
 
+/// Adopt proved working class counts into `facts.committed` and reset
+/// `facts.current` to `.Same`.
+priv fn commit_class_work(mut facts: Evidence) {
+    let held = std.mem.replace(mut facts.current, .Same)
+    match move held {
+        .Same => (),
+        .Unavailable => facts.committed = [],
+        .Delta(d) => apply_class_deltas(mut facts.committed, d),
+        .Active(work) => facts.committed = move work,
+    }
+}
+
+priv fn same_dflt(a: Dflt, b: Dflt) -> bool {
+    if a is .None { return b is .None }
+    if a is .Null { return b is .Null }
+    if a is .CurrentDate { return b is .CurrentDate }
+    if a is .CurrentTime { return b is .CurrentTime }
+    if a is .CurrentTimestamp { return b is .CurrentTimestamp }
+    if a is .Unsupported { return b is .Unsupported }
+    if a is .Int(x) { return b is .Int(y) && x == y }
+    if a is .Real(x) { return b is .Real(y) && x == y }
+    if a is .Text(x) { return b is .Text(y) && x == y }
+    if a is .Blob(x) { return b is .Blob(y) && x == y }
+    if a is .Expr(x) { return b is .Expr(y) && x == y }
+    false
+}
+
+priv fn same_strict(a: StrictClass, b: StrictClass) -> bool {
+    if a is .Int { return b is .Int }
+    if a is .Real { return b is .Real }
+    if a is .Text { return b is .Text }
+    if a is .Blob { return b is .Blob }
+    b is .Any
+}
+
+priv fn same_col(a: ColSpec, b: ColSpec) -> bool {
+    if !name_eq(a.name, b.name) || a.slot != b.slot || !(a.affinity == b.affinity) ||
+        !same_dflt(a.dflt, b.dflt) || a.generated != b.generated ||
+        a.generated_virtual != b.generated_virtual || a.generated_expr != b.generated_expr ||
+        a.pk != b.pk || a.integer_pk != b.integer_pk || a.not_null != b.not_null { return false }
+    true
+}
+
+priv fn same_table(before: Catalog, old: TableId, after: Catalog, next: TableId) -> bool {
+    let a = before.schema.tables[old.raw]
+    let b = after.schema.tables[next.raw]
+    if !name_eq(a.name, b.name) || a.root != b.root || a.without_rowid != b.without_rowid ||
+        !(a.rowid_alias == b.rowid_alias) || a.cols.len() != b.cols.len() ||
+        a.generated.len() != b.generated.len() { return false }
+    let ar = before.tables[old.raw]
+    let br = after.tables[next.raw]
+    if ar.strict.len() != br.strict.len() { return false }
+    for i in 0..a.cols.len() {
+        if !same_col(a.cols[i], b.cols[i]) { return false }
+        if ar.strict.len() != 0 && !same_strict(ar.strict[i], br.strict[i]) { return false }
+    }
+    true
+}
+
 /// Reader catalogs leave `Rules.required` and `Rules.strict` empty; class
 /// collection needs a writer catalog whose rule vectors cover every column.
 priv fn check_writer_rules(cat: Catalog, ti: u64) fails { Error } {
@@ -1313,6 +1423,11 @@ priv fn check_writer_rules(cat: Catalog, ti: u64) fails { Error } {
     for slot in cat.trees[rules.primary.raw].slots {
         if slot is .Column(col) && col.raw.to_u64() >= cols { fail Error.Usage }
     }
+}
+
+priv fn check_writer_catalog(cat: Catalog) fails { Error } {
+    if cat.tables.len() != cat.schema.tables.len() { fail Error.Usage }
+    for ti in 0..cat.schema.tables.len() { check_writer_rules(cat, ti)? }
 }
 
 /// Rebuild a table's class histograms from the live rows. New tables are
@@ -1358,6 +1473,103 @@ priv fn extend_classes(mut p: Pager, mut facts: Evidence, start: u64, next: Cata
     facts.current = .Active(move classes)
 }
 
+@derive(Copy)
+priv enum PreserveSource { Committed(ClassDelta), Active }
+
+@inline
+priv fn preserve_base_key(
+    committed: [Classes], active: [Classes], source: PreserveSource, i: u64,
+) -> u64 {
+    match source {
+        .Active => admit_class_key(active[i].table, active[i].column),
+        .Committed => admit_class_key(committed[i].table, committed[i].column),
+    }
+}
+
+/// Carry class histograms through a pure metadata edit (CREATE TABLE/INDEX),
+/// keying lookup maps with `hash_key`. Moves active slots without cloning and
+/// applies per-class inline deltas directly to carried committed slots; only
+/// new or changed tables are rescanned. Consumes `facts.current` after catalog
+/// validation, leaving it `.Unavailable` if a later scan fails while leaving
+/// `facts.committed` untouched.
+priv fn preserve_classes_with_key(
+    mut p: Pager, before: Catalog, after: Catalog, mut facts: Evidence,
+    hash_key: std.crypto.SipKey,
+) -> ClassWork needs { std.sys.Fs } fails { Error } {
+    check_writer_catalog(before)?
+    check_writer_catalog(after)?
+    if facts.current is .Unavailable { return .Unavailable }
+    let held = std.mem.replace(mut facts.current, .Unavailable)
+    let (source, active): (PreserveSource, Vec<Classes>) = match move held {
+        .Same => (.Committed(ClassDelta {}), []),
+        .Delta(d) => (.Committed(d), []),
+        .Active(w) => (.Active, move w),
+        .Unavailable => return .Unavailable,
+    }
+    let committed = facts.committed.view_of()
+    let base_len = match source { .Active => active.len(), .Committed => committed.len() }
+    let before_idx = admit_build_table_index(before.schema.tables.view_of(), hash_key)
+    let base_idx = admit_build_class_index(base_len, hash_key) { i =>
+        preserve_base_key(committed, active.view_of(), source, i)
+    }
+    let used: Vec<bool> = Vec.filled(base_len, false)
+    let req_cols: Vec<ColumnId> = Vec.with_capacity<ColumnId>(CLASS_LIMIT)
+    let matched: Vec<u64> = Vec.with_capacity<u64>(CLASS_LIMIT)
+    let out: Vec<Classes> = Vec.with_capacity<Classes>(base_len + CLASS_LIMIT)
+    for ti in 0..after.schema.tables.len() {
+        let table = TableId { raw: ti.to_u32() }
+        let t = after.schema.tables[ti]
+        if admit_find_table(before.schema, before_idx, t.name) is .Some(oi) {
+            let old = TableId { raw: oi.to_u32() }
+            if same_table(before, old, after, table) {
+                let rules = after.tables[table.raw]
+                primary_class_columns(after.trees[rules.primary.raw], t, mut req_cols)?
+                matched.clear()
+                for col in req_cols {
+                    let want = admit_class_key(old, col)
+                    let hit = admit_find_class(base_len, base_idx, want) { i =>
+                        preserve_base_key(committed, active.view_of(), source, i)
+                    }
+                    let .Some(ci) = hit else { matched.clear(); break }
+                    let seen = for prev in matched { if prev == ci { break true } } else { false }
+                    if used[ci] || seen { matched.clear(); break }
+                    matched.push(ci)
+                }
+                if matched.len() == req_cols.len() {
+                    for ci in matched {
+                        used[ci] = true
+                        let (column, state): (ColumnId, ClassCounts) = match source {
+                            .Active => {
+                                let st = std.mem.replace(mut active[ci].state, .Unavailable)
+                                (active[ci].column, move st)
+                            }
+                            .Committed(delta) => {
+                                let copied = copy_class_state(committed[ci].state)
+                                if class_delta_touches(delta, ci) {
+                                    apply_class_delta_one(mut copied, ci, delta)
+                                }
+                                (committed[ci].column, move copied)
+                            }
+                        }
+                        out.push(Classes { table, column, state })
+                    }
+                    continue
+                }
+            }
+        }
+        record_classes(mut p, after, table, mut out)?
+    }
+    .Active(move out)
+}
+
+/// Carry class histograms through a pure metadata edit (CREATE TABLE/INDEX).
+/// Delegates to `preserve_classes_with_key` with the all-zero `SipKey`.
+priv fn preserve_classes(
+    mut p: Pager, before: Catalog, after: Catalog, mut facts: Evidence,
+) -> ClassWork needs { std.sys.Fs } fails { Error } {
+    preserve_classes_with_key(mut p, before, after, mut facts, default_hash_key())?
+}
+
 priv fn schema_tree() -> TreeSpec {
     TreeSpec {
         id: TreeId { raw: 0 }, root: PageId { raw: 1 }, kind: .Schema,
@@ -1388,7 +1600,8 @@ priv fn primary_spec(t: Table, primary: [IndexKey], tid: TableId, id: TreeId, ro
     }
     if slots.len() == 0 { fail Error.Corrupt }
     let kind = if t.without_rowid { TreeKind.Clustered(tid) } else { TreeKind.Rowids(tid) }
-    TreeSpec { id, root, kind, slots, order, unique: .None, partial: .None }
+    let unique: UniquePrefix = if t.without_rowid { .Terms(order.len().to_u32()) } else { .None }
+    TreeSpec { id, root, kind, slots, order, unique, partial: .None }
 }
 
 /// `keys` is the physical layout, including any missing clustered PK terms.
@@ -1418,6 +1631,26 @@ priv fn catalog_error(e: Error) -> Error {
     e
 }
 
+/// True when a `sqlite_stat*` `tbl` or `idx` column can be matched by a raw
+/// `BINARY` record scan in `stat_delete`.
+priv fn is_plain_stat_column(c: ColSpec) -> bool {
+    !c.generated && !c.generated_virtual && !c.integer_pk && c.slot >= 0 &&
+        c.coll is .Binary && (c.affinity is .None | .Blob | .Text) && c.dflt is .None
+}
+
+/// Reject non-plain `sqlite_stat1..4` definitions that `stat_delete` cannot
+/// maintain via raw rowid-tree removal.
+priv fn admit_stat_table(def: WriteDef) fails { Error } {
+    if def.table.without_rowid || def.table.rowid_alias is .Some || def.has_references ||
+        def.primary.len() != 0 || def.autos.len() != 0 {
+        fail Error.Unsupported
+    }
+    for col_name in ["tbl", "idx"] {
+        let .Some(ci) = def.table.col_index(col_name) else { fail Error.Unsupported }
+        if !is_plain_stat_column(def.table.cols[ci]) { fail Error.Unsupported }
+    }
+}
+
 /// Decode tables first, keying internal name maps with `hash_key`. An implicit
 /// index must consume exactly one DDL reservation with the right owner.
 /// Repetition is detected before removal.
@@ -1440,8 +1673,10 @@ priv fn bind_catalog_with_key(rows: [Vec<OwnedVal>], format: u32, mut defs: Vec<
         let name = text_field(row, 1)?
         let sql = text_field(row, 4)?
         if name.len == 0 || !name_eq(name, text_field(row, 2)?) || sql.len == 0 { fail Error.Corrupt }
-        if admit_prefix(name, "sqlite_") && !name_eq(name, "sqlite_sequence") && !sqlite_stat_table(name) { fail Error.Unsupported }
+        let allow_internal = name_eq(name, "sqlite_sequence") || sqlite_stat_table(name)
+        if admit_prefix(name, "sqlite_") && !allow_internal { fail Error.Unsupported }
         if starts_create_virtual(sql) {
+            if allow_internal { fail Error.Corrupt }
             let ft = try { fts_parse_ddl(sql)? } catch { e => fail catalog_error(e) }
             if !name_eq(name, ft.name) || !(row[3] is .Int(0)) || admit_lookup_owner(defs.view_of(), def_idx, use_idx, name) is .Some { fail Error.Corrupt }
             if admit_has_fts_name(fts.view_of(), fts_set, use_idx, name) { fail Error.Corrupt }
@@ -1453,6 +1688,7 @@ priv fn bind_catalog_with_key(rows: [Vec<OwnedVal>], format: u32, mut defs: Vec<
         let def = try { write_table_with_key_mode(sql, hash_key, .DeferUnsupported)? } catch { e => fail catalog_error(e) }
         if !name_eq(name, def.table.name) || admit_lookup_owner(defs.view_of(), def_idx, use_idx, name) is .Some { fail Error.Corrupt }
         if admit_has_fts_name(fts.view_of(), fts_set, use_idx, name) { fail Error.Corrupt }
+        if sqlite_stat_table(name) { admit_stat_table(def)? }
         def.table.sql = move sql
         def.table.root = int_field(row, 3)
         if def.table.root < 2 { fail Error.Corrupt }
@@ -1466,6 +1702,7 @@ priv fn bind_catalog_with_key(rows: [Vec<OwnedVal>], format: u32, mut defs: Vec<
         let name = text_field(row, 1)?
         let tbl = text_field(row, 2)?
         let .Some(ti) = admit_lookup_owner(defs.view_of(), def_idx, use_idx, tbl) else { fail Error.Corrupt }
+        if admit_prefix(tbl, "sqlite_") { fail Error.Unsupported }
         let root = int_field(row, 3)
         if root < 2 || name.len == 0 || admit_lookup_owner(defs.view_of(), def_idx, use_idx, name) is .Some { fail Error.Corrupt }
         if admit_has_fts_name(fts.view_of(), fts_set, use_idx, name) { fail Error.Corrupt }

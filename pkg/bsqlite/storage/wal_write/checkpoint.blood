@@ -131,47 +131,61 @@ priv fn checkpoint_run(mut p: Pager, mode: Checkpoint) -> CheckpointResult needs
     // NORMAL commits may have left their frames volatile.
     let log = log
     if log.stable != .Through(gen.id, frames) {
-        ww_stable_wal(p)?
+        ww_stable_wal_or_poison(mut p)?
         log.stable = .Through(gen.id, frames)
     }
-    // Backfill is retryable while the WAL still covers every page being
-    // copied. Only retirement below can invalidate the committed log.
-    // The newest committed version of every address in ascending order, with
-    // the effective page 1 last and no clean gap read.
-    let buf = std.bytes.Bytes.new()
-    match log.map {
-        .Indexed(d) => {
-            let it = scan_dir(d)
-            loop {
-                let .Some((page, entry)) = next_entry(mut p.work, d, mut it)? else { break }
-                let .Frame(f) = entry else { fail Error.Corrupt }
-                // Page 1 installs last, and a shrunk extent excludes high frames.
-                if page.raw == 1 || page.raw.to_u64() > n { continue }
-                ww_copy_frame(wal, main.raw, g, page, f, mut buf)?
-            }
+    let want = n * g.size
+    let already_installed = log.installed == .Through(gen.id, frames) && log.restart is .NextAppend
+    if !already_installed {
+        // Never leave a restartable or installed mark live while rewriting main:
+        // if backfill fails before main drains, the next commit must keep -wal.
+        if log.restart is .NextAppend || !(log.installed is .Unknown) {
+            let pending = log
+            pending.installed = .Unknown
+            pending.restart = .Continuing
+            p.snap.base = .Wal(pending)
         }
-        .Replay(_) => {
-            let gap = lock_page(g)
-            for addr in 1..(n + 1) {
-                if addr == gap || addr == 1 { continue }
-                let page = PageId { raw: addr.to_u32() }
-                // A page with no committed frame is already current in main.
-                match committed_frame(mut p, page)? {
-                    .Some(f) => ww_copy_frame(wal, main.raw, g, page, f, mut buf)?
-                    .None => ()
+        // The newest committed version of every address in ascending order, with
+        // the effective page 1 last and no clean gap read.
+        let buf = std.bytes.Bytes.new()
+        match log.map {
+            .Indexed(d) => {
+                let it = scan_dir(d)
+                loop {
+                    let .Some((page, entry)) = next_entry(mut p.work, d, mut it)? else { break }
+                    let .Frame(f) = entry else { fail Error.Corrupt }
+                    // Page 1 installs last, and a shrunk extent excludes high frames.
+                    if page.raw == 1 || page.raw.to_u64() > n { continue }
+                    ww_copy_frame(wal, main.raw, g, page, f, mut buf)?
+                }
+            }
+            .Replay(_) => {
+                let gap = lock_page(g)
+                for addr in 1..(n + 1) {
+                    if addr == gap || addr == 1 { continue }
+                    let page = PageId { raw: addr.to_u32() }
+                    // A page with no committed frame is already current in main.
+                    match committed_frame(mut p, page)? {
+                        .Some(f) => ww_copy_frame(wal, main.raw, g, page, f, mut buf)?
+                        .None => ()
+                    }
                 }
             }
         }
+        match committed_frame(mut p, PageId { raw: 1 })? {
+            .Some(f) => ww_copy_frame(wal, main.raw, g, PageId { raw: 1 }, f, mut buf)?
+            .None => ()
+        }
+        if slot_len(p.files.main)? != want { ww_resize_main(p, want)? }
+        ww_stable_main(p)?
     }
-    match committed_frame(mut p, PageId { raw: 1 })? {
-        .Some(f) => ww_copy_frame(wal, main.raw, g, PageId { raw: 1 }, f, mut buf)?
-        .None => ()
+    // Until main is drained, -wal stays intact and serves every modified page;
+    // only failures while advancing snapshot metadata or retiring -wal poison.
+    errdefer { p.phase = .Poisoned }
+    if !already_installed {
+        p.snap.main_bytes = want
+        p.snap.main_epoch = tick(mut p.clock)?
     }
-    let want = n * g.size
-    if slot_len(p.files.main)? != want { ww_resize_main(p, want)? }
-    ww_stable_main(p)?
-    p.snap.main_bytes = want
-    p.snap.main_epoch = tick(mut p.clock)?
     let next = log
     next.installed = .Through(gen.id, frames)
     next.restart = .NextAppend
@@ -211,6 +225,15 @@ priv fn ww_release_checkpoint_locks(mut p: Pager, ckpt_held: bool, write_held: b
 priv fn ww_poison_wal(mut p: Pager) {
     p.phase = .Poisoned
     p.wal_token = .None
+}
+
+/// Drain already-published WAL frames before rewriting main, poisoning the
+/// local pager on failure so a consumed writeback error is never retried.
+priv fn ww_stable_wal_or_poison(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    if (try ww_stable_wal(p)) is .Err(e) {
+        ww_poison_wal(mut p)
+        fail e
+    }
 }
 
 priv fn ww_write_shm_mark(p: Pager, slot: u64, mark: u32) needs { std.sys.Fs } fails { Error } {
@@ -287,11 +310,11 @@ priv fn checkpoint_shared_until(mut p: Pager, mode: Checkpoint, deadline: u64) -
     let .Some(gen) = log.generation else { fail Error.Corrupt }
     check_extent(mut p)?
     let .Some(main) = p.files.main else { fail Error.Io }
-    let _ = p.files.wal
+    if p.files.wal is .None { fail Error.Io }
     // The log must be durable through this frontier before main changes:
     // NORMAL commits may have left their frames volatile.
     if log.stable != .Through(gen.id, frames) {
-        ww_stable_wal(p)?
+        ww_stable_wal_or_poison(mut p)?
     }
     let nBackfill = read_shm_u32(mut p, GUARD_SHM_BACKFILL)?
     let result = CheckpointResult { busy, log: frames.to_u64().to_i64(), installed: nBackfill.to_u64().to_i64() }
@@ -491,14 +514,8 @@ priv fn auto_checkpoint_after_commit(mut p: Pager, cfg: Settings) needs { std.sy
     match tried {
         .Ok(done) => {
             if done.log > 0 && done.log == done.installed {
-                let _ = try {
-                    let _ = try_truncate_after_passive(mut p)?
-                    true
-                } catch {
-                    e => {
-                        if p.phase is .Poisoned { fail e }
-                        false
-                    }
+                if (try try_truncate_after_passive(mut p)) is .Err(e) {
+                    if p.phase is .Poisoned || !(e is .Busy | .Full | .Io) { fail e }
                 }
             }
         }
@@ -540,7 +557,7 @@ priv fn ww_enable_wal(mut p: Pager, cfg: Settings) needs { std.sys.Fs } fails { 
     // Otherwise a peer can adopt the empty probe and commit before unlink.
     uj_ensure_main(mut p)?
     ww_stable_main(p)?
-    if p.files.wal is .None { ww_probe_wal(name)? } else { ww_stable_wal(p)? }
+    if p.files.wal is .None { ww_probe_wal(name, sidecar_mode(p.files.main)?)? } else { ww_stable_wal(p)? }
     sync_parent(name)?
     // Rollback publication drains the empty log before arming (uj_settle_sidecars).
     ww_set_versions(mut p, 2, cfg)?
@@ -556,8 +573,8 @@ priv fn ww_enable_wal(mut p: Pager, cfg: Settings) needs { std.sys.Fs } fails { 
 
 /// Prove the log name can be drained without leaving one: create it fresh,
 /// drain it, check it is still our empty file, then remove it.
-priv fn ww_probe_wal(name: str) needs { std.sys.Fs } fails { Error } {
-    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .CreateNew, 420)? } catch {
+priv fn ww_probe_wal(name: str, mode: u32) needs { std.sys.Fs } fails { Error } {
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .CreateNew, mode)? } catch {
         e => { if e.kind is .Exists { fail Error.Busy }; fail io_to_err(e) }
     }
     defer std.sys.close_quiet(move fd)

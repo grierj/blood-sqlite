@@ -259,3 +259,162 @@ test "codec gates catch encoding, truncation, width, rounding, affinity and UTF-
         codec_gate(.CompareRounded, "numeric"), codec_gate(.Continuation, "byte"),
     ])
 }
+
+
+// ---- Formal proofs for branchless kernels (serial_int, is_lock_page, sidecar_mode_of) ----
+
+/// Pure range-check specification of SQLite integer serial types.
+priv fn oracle_serial_int(i: i64) -> u64 {
+    if i == 0 { 8 }
+    else if i == 1 { 9 }
+    else if i >= -128 && i <= 127 { 1 }
+    else if i >= -32768 && i <= 32767 { 2 }
+    else if i >= -8_388_608 && i <= 8_388_607 { 3 }
+    else if i >= -2_147_483_648 && i <= 2_147_483_647 { 4 }
+    else if i >= -140_737_488_355_328 && i <= 140_737_488_355_327 { 5 }
+    else { 6 }
+}
+
+priv fn oracle_int_width(t: u64) -> u64 {
+    match t { 1 => 1, 2 => 2, 3 => 3, 4 => 4, 5 => 6, 6 => 8, _ => 0 }
+}
+
+priv fn oracle_sidecar_mode(raw_mode: u16) -> u32 {
+    if raw_mode == 0 { 0o644 } else { (raw_mode.to_u32() & 0o777) | 0o600 }
+}
+
+@derive(Copy, Eq, Show)
+priv enum KernelFault {
+    Sound,
+    BadSerialLane,
+    BadSerialZero,
+    BadWidth,
+    BadLockPageZero,
+    BadLockPageHit,
+    StripOwnerRw,
+    LeakSpecialBits,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum KernelCase {
+    Start,
+    SerialInt(i64),
+    LockPage(u64, u64),
+    SidecarMode(u16),
+}
+
+@derive(Copy)
+priv struct KernelSpec { priv fault: KernelFault }
+
+priv fn check_kernel_serial_int(i: i64, fault: KernelFault) -> bool fails { Error } {
+    let got = serial_int(i)
+    if fault == .BadSerialLane && i == -129 { got = 1 }
+    if fault == .BadSerialZero && i == 0 { got = 1 }
+    let want = oracle_serial_int(i)
+    if got != want { return false }
+    let w = tr_int_width(got)
+    if fault == .BadWidth && got == 5 { w = 5 }
+    if w != oracle_int_width(got) || w != serial_len(got)? { return false }
+    // Verify record round-trip uses the exact serial type and decodes back to i.
+    let vals = [OwnedVal.Int(i)]
+    let bytes = std.bytes.Bytes.new()
+    put_record(vals, 0, [], mut bytes)?
+    let rec = rec_new()
+    let decoded: Vec<OwnedVal> = []
+    decode_tuple(bytes.view_of(), 1, mut rec, mut decoded)?
+    rec.types == [got] && decoded.len() == 1 && owned_cmp(vals[0], decoded[0]) == .Equal
+}
+
+impl verify.Model<KernelCase, KernelCase> for KernelSpec {
+    fn init(_m: Self, mut out: Vec<KernelCase>) { out.push(.Start) }
+
+    fn actions(_m: Self, s: KernelCase, mut out: Vec<KernelCase>) {
+        if s != .Start { return }
+        for v in [std.i64.MIN, std.i64.MIN + 1, -2, -1, 0, 1, 2, std.i64.MAX - 1, std.i64.MAX] {
+            out.push(.SerialInt(v))
+        }
+        // Every signed power-of-two boundary and its immediate neighbors across all 63 magnitude bits.
+        for k in 0..63u64 {
+            let p = (1u64 << k).to_i64()
+            let neg = -p
+            for v in [p - 1, p, neg - 1, neg, neg + 1] { out.push(.SerialInt(v)) }
+            if p < std.i64.MAX { out.push(.SerialInt(p + 1)) }
+        }
+        // Every valid SQLite page size (512..=65536) at critical page numbers including 0 and lock_page.
+        let ps = MIN_PAGE_SIZE
+        while ps <= MAX_PAGE_SIZE {
+            let g = Geometry { size: ps, usable: ps }
+            let lp = lock_page(g)
+            for n in [0u64, 1, 2, lp - 1, lp, lp + 1, MAX_DB_PAGES] {
+                out.push(.LockPage(ps, n))
+            }
+            ps <<= 1
+        }
+        // Sidecar mode derivation: virtual 0, regular files with all key perm/special-bit masks.
+        out.push(.SidecarMode(0))
+        for special in [0u16, 0o100000, 0o104000, 0o102000, 0o101000, 0o107000] {
+            for perm in [0o000u16, 0o400, 0o440, 0o444, 0o600, 0o640, 0o644, 0o660, 0o666, 0o700, 0o755, 0o777] {
+                out.push(.SidecarMode(special | perm))
+            }
+        }
+    }
+
+    fn step(_m: Self, _s: KernelCase, a: KernelCase) -> Option<KernelCase> { .Some(a) }
+
+    fn check(m: Self, s: KernelCase, mut broken: Vec<verify.FailureId>) {
+        let ok = match s {
+            .Start => tr_int_width(0) == 0 && tr_int_width(7) == 0 && tr_int_width(8) == 0 && tr_int_width(9) == 0,
+            .SerialInt(i) => check_kernel_serial_int(i, m.fault) ?? false,
+            .LockPage(ps, n) => {
+                let g = Geometry { size: ps, usable: ps }
+                let got = is_lock_page(g, n)
+                if m.fault == .BadLockPageZero && n == 0 { got = true }
+                if m.fault == .BadLockPageHit && n == lock_page(g) { got = false }
+                got == (n == lock_page(g))
+            },
+            .SidecarMode(raw) => {
+                let got = sidecar_mode_of(raw)
+                if m.fault == .StripOwnerRw && raw == (0o100000u16 | 0o400u16) { got = 0o400 }
+                if m.fault == .LeakSpecialBits && raw == (0o100000u16 | 0o4600u16) { got = 0o4600 }
+                let want = oracle_sidecar_mode(raw)
+                got == want && (got & ~0o777u32) == 0 && (got & 0o600u32) == 0o600u32
+            },
+        }
+        if !ok {
+            let op = match s {
+                .Start | .SerialInt(_) => "serial_int",
+                .LockPage(_, _) => "lock_page",
+                .SidecarMode(_) => "sidecar_mode",
+            }
+            broken.push(verify.FailureId.invariant(op, .Custom("$s")))
+        }
+    }
+}
+
+test "branchless serial_int, is_lock_page and sidecar_mode_of kernels prove exact boundary equivalence" {
+    let sp = verify.spec<KernelSpec, KernelCase, KernelCase>(KernelSpec { fault: .Sound })
+    let found = sp.try_explore(.{ name: "kernels" })
+    found.verdict.assert_proved()
+    // Differential fuzzing across all 64 signed bit widths.
+    verify.compare<i64, (u64, u64)>(.{ seed: 26, trials: 4096 },
+        { mut t: std.Tape => t.draw<i64>() >> t.pick(64).to_i64() },
+        { i: i64 => let s = serial_int(i); (s, tr_int_width(s)) },
+        { i: i64 => let s = oracle_serial_int(i); (s, oracle_int_width(s)) })
+}
+
+priv fn kernel_gate(fault: KernelFault, op: str) -> verify.BreakVerdict {
+    let sp = verify.spec<KernelSpec, KernelCase, KernelCase>(KernelSpec { fault })
+    verify.breaks("$fault", sp.try_explore(.{}).verdict, op: .Some(op.clone()))
+}
+
+test "kernel gates catch serial_int lane, width, lock_page and sidecar_mode_of faults" {
+    verify.assert_all_break([
+        kernel_gate(.BadSerialLane, "serial_int"),
+        kernel_gate(.BadSerialZero, "serial_int"),
+        kernel_gate(.BadWidth, "serial_int"),
+        kernel_gate(.BadLockPageZero, "lock_page"),
+        kernel_gate(.BadLockPageHit, "lock_page"),
+        kernel_gate(.StripOwnerRw, "sidecar_mode"),
+        kernel_gate(.LeakSpecialBits, "sidecar_mode"),
+    ])
+}
