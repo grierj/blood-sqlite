@@ -746,15 +746,20 @@ priv fn prepare_sql_checked(mut s: Session, text: str, form: ReadForm) -> Prepar
         if s.pager.fast_paths { fast = fast_dml_plan(cat, prog, s.rules.cache.units.view_of()) }
         .Data(Box.new(move prog))
     } else if tok_is(sql, first, "CREATE") || tok_is(sql, first, "DROP") || tok_is(sql, first, "ALTER") {
-        require_writer(mut s)?
+        // The schema plan owns its replacement SQL, not a slice of text.
+        let text_ddl = text[0..extent.end].clone()
+        let optional = ddl_is_optional(text_ddl)
+        if !optional { require_writer(mut s)? }
         if params.count != 0 { fail Error.Usage }
         page_access = true
         writes = true
         uses_clock = true
-        // The schema plan owns its replacement SQL, not a slice of text.
-        let text_ddl = text[0..extent.end].clone()
         let edit = try { schema_edit(cat, s.layout, text_ddl)? } catch {
             e => { if e is .Constraint { s.pager.err_ext = EXT_CONSTRAINT_UNIQUE }; fail e }
+        }
+        if optional && !(edit is .NoChange) { require_writer(mut s)? }
+        if edit is .Drop(names, _) {
+            validate_stat_drop(cat, s.rules, names.view_of())?
         }
         if edit is .Delta(delta) && delta.alter is .Some(rule) {
             if rule.reference_default && s.rules.foreign_keys {

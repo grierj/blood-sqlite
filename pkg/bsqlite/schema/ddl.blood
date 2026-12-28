@@ -202,26 +202,6 @@ priv fn sqlite_stat_table(name: str) -> bool {
     false
 }
 
-/// True when a `sqlite_stat*` `tbl` or `idx` column can be matched by a raw
-/// `BINARY` record scan in `stat_delete`.
-priv fn is_plain_stat_column(c: ColSpec) -> bool {
-    !c.generated && !c.generated_virtual && !c.integer_pk && c.slot >= 0 &&
-        c.coll is .Binary && (c.affinity is .None | .Blob | .Text) && c.dflt is .None
-}
-
-/// Reject non-plain `sqlite_stat1..4` definitions that `stat_delete` cannot
-/// maintain via raw rowid-tree removal.
-priv fn admit_stat_table(def: WriteDef) fails { Error } {
-    if def.table.without_rowid || def.table.rowid_alias is .Some || def.has_references ||
-        def.primary.len() != 0 || def.autos.len() != 0 {
-        fail Error.Unsupported
-    }
-    for col_name in ["tbl", "idx"] {
-        let .Some(ci) = def.table.col_index(col_name) else { fail Error.Unsupported }
-        if !is_plain_stat_column(def.table.cols[ci]) { fail Error.Unsupported }
-    }
-}
-
 priv fn ddl_reserved(name: str, at: u64) fails { Error } {
     if admit_prefix(name, "SQLITE_") { fail Error.Sql { at } }
 }
