@@ -198,6 +198,13 @@ priv layer CreatePeerFirst: std.sys.Fs needs { std.sys.Fs } {
         }
         std.sys.Fs.open(path, how)?
     }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let pstr = path.to_str_lossy()
+        if pstr == "/db" && how is .CreateNew {
+            std.sys.Fs.write(pstr, std.sys.Fs.read("/winner")?)?
+        }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
     ..
 }
 

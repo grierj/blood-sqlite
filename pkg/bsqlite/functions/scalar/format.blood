@@ -912,19 +912,20 @@ priv fn eval_printf(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.B
             let prefix: [u8] = if alt && mag != 0 {
                 if conv == 'o' { b"0" } else if conv == 'X' { b"0X" } else { b"0x" }
             } else { b"" }
-            if has_prec {
+            // Zero padding counts digits alone. Space padding counts the prefix too.
+            let digits: u64 = if zero && width > prec { width } else { prec }
+            if digits > 0 {
                 push_u64_base(mut scratch, mag, base, upper_hex)
-                if scratch.len() < prec {
-                    check_tmp_fit(out.len().saturating_add(prefix.len()), prec)?
-                    body.reserve(prec)
-                    push_repeat_byte(mut body, '0', prec - scratch.len())
+                if scratch.len() < digits {
+                    check_tmp_fit(out.len().saturating_add(prefix.len()), digits)?
+                    body.reserve(digits)
+                    push_repeat_byte(mut body, '0', digits - scratch.len())
                 }
                 body.push_bytes(scratch.view_of())
             } else {
                 push_u64_base(mut body, mag, base, upper_hex)
             }
-            let pad_mode: FieldPad = if zero { .Zero } else if left { .Left } else { .Right }
-            emit_field(mut out, prefix, body.view_of(), width, pad_mode)?
+            emit_field(mut out, prefix, body.view_of(), width, if left { .Left } else { .Right })?
         } else if conv == 'f' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G' {
             let x = printf_real(v, buf)
             let neg = x < 0.0

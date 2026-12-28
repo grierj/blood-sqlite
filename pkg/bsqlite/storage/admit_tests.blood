@@ -993,11 +993,12 @@ test "preserve_classes, apply_class_delta_one, commit_class_work and admit_stat_
         assert class_bound(facts, TableId { raw: 0 }, ColumnId { raw: 0 }, 5) == .Some(1)
 
         // admit_stat_table accepts plain sqlite_stat1 and rejects non-plain forms.
-        let plain = write_table_with_key_mode("CREATE TABLE sqlite_stat1(tbl, idx, stat)", default_hash_key(), .DeferUnsupported)?
+        let plain = read_table_with_key("CREATE TABLE sqlite_stat1(tbl, idx, stat)", default_hash_key())?
         admit_stat_table(plain)?
-        let bad_coll = write_table_with_key_mode("CREATE TABLE sqlite_stat1(tbl COLLATE NOCASE, idx, stat)", default_hash_key(), .DeferUnsupported)?
+        let bad_coll = read_table_with_key("CREATE TABLE sqlite_stat1(tbl COLLATE NOCASE, idx, stat)", default_hash_key())?
         assert (try admit_stat_table(bad_coll)) is .Err(.Unsupported)
-        let bad_wr = write_table_with_key_mode("CREATE TABLE sqlite_stat1(tbl PRIMARY KEY, idx, stat) WITHOUT ROWID", default_hash_key(), .DeferUnsupported)?
+        assert (try write_table_with_key_mode("CREATE TABLE sqlite_stat1(tbl COLLATE NOCASE, idx, stat)", default_hash_key(), .DeferUnsupported)) is .Err(.Unsupported)
+        let bad_wr = read_table_with_key("CREATE TABLE sqlite_stat1(tbl PRIMARY KEY, idx, stat) WITHOUT ROWID", default_hash_key())?
         assert (try admit_stat_table(bad_wr)) is .Err(.Unsupported)
     }
 }
