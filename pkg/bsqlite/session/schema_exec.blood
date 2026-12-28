@@ -144,6 +144,163 @@ priv fn schema_edit(cat: Catalog, layout: Epoch, sql: str) -> SchemaEdit fails {
     }
 }
 
+@derive(Copy, Eq)
+priv enum StatColumn {
+    Table,
+    Index,
+}
+
+@derive(Copy)
+priv struct StatDeletePlan {
+    priv table: u64,
+    priv slot: u64,
+    priv affinity: Affinity,
+}
+
+/// Validate every present `sqlite_stat1` through `sqlite_stat4` table (including
+/// a stat table being dropped) for shape and `DELETE` foreign-key rules, and
+/// return the surviving stat tables to scan for `target`.
+priv fn plan_stat_delete(
+    cat: Catalog,
+    rules: RuleState,
+    field: StatColumn,
+    target: str,
+) -> Vec<StatDeletePlan> fails { Error } {
+    let want_col: str = match field {
+        .Table => "tbl",
+        .Index => "idx",
+    }
+    let plans: Vec<StatDeletePlan> = []
+    for stat_name in STAT_TABLES {
+        let .Some(si) = cat.schema.table_index(stat_name) else { continue }
+        if si >= cat.tables.len() { fail Error.Corrupt }
+        let st = cat.schema.tables[si]
+        let spec = cat.trees[cat.tables[si].primary.raw]
+        if !(spec.kind is .Rowids) || cat.tables[si].secondaries.len() != 0 {
+            fail Error.Unsupported
+        }
+        let .Some(ci) = st.col_index(want_col) else { fail Error.Unsupported }
+        let col = st.cols[ci]
+        if !is_plain_stat_column(col) { fail Error.Unsupported }
+        let tid = TableId { raw: si.to_u32() }
+        if rules.foreign_keys {
+            validate_event(cat, tid, .Delete, [], false)?
+        }
+        if needs_events(cat, rules, tid) { fail Error.Unsupported }
+        // Run the FK check above on the dropped stat table itself too (SQLite
+        // rejects DROP TABLE sqlite_stat* on mismatch), then skip scanning its
+        // rows because its tree is dropped with the table.
+        if field is .Table && name_eq(stat_name, target) { continue }
+        plans.push(StatDeletePlan {
+            table: si,
+            slot: col.slot.to_u64(),
+            affinity: col.affinity,
+        })
+    }
+    plans
+}
+
+/// Validate `sqlite_stat*` cleanup rules for a resolved `SchemaEdit.Drop` at
+/// prepare time and before `drop_effects` runs.
+priv fn validate_stat_drop(cat: Catalog, rules: RuleState, names: [str]) fails { Error } {
+    if names.len() == 0 { return }
+    let head = names[0]
+    let field: StatColumn = if cat.schema.table_index(head) is .Some ||
+        cat.schema.fts_index(head) is .Some {
+        .Table
+    } else if ss_index_of(cat, head) is .Some {
+        .Index
+    } else {
+        return
+    }
+    let _ = plan_stat_delete(cat, rules, field, head)?
+}
+
+priv const STAT_DELETE_BATCH: u64 = 1024
+
+/// Remove rows matching `target` (using `BINARY` collation and the column's
+/// affinity, matching SQLite DROP cleanup) from `sqlite_stat1` through
+/// `sqlite_stat4` when present, skipping the row scan only for the stat table
+/// being dropped. Matching rowids are removed in bounded batches so large
+/// statistics tables use O(1) memory.
+priv fn stat_delete(
+    mut p: Pager,
+    cat: Catalog,
+    rules: RuleState,
+    field: StatColumn,
+    target: str,
+    mut tw: TreeWork,
+) needs { std.sys.Fs } fails { Error } {
+    // Validate every present stat table before deleting any cell so a shape
+    // or foreign-key error never leaves a partial sibling deletion behind.
+    let plans = plan_stat_delete(cat, rules, field, target)?
+    if plans.len() == 0 { return }
+    let want = std.bytes.of_str(target)
+    let want_val = Val.LitText { off: 0, len: want.len().to_u32() }
+    let doomed: Vec<i64> = []
+    let d = decode_new()
+    for plan in plans {
+        let spec = cat.trees[cat.tables[plan.table].primary.raw]
+        let after: Option<i64> = .None
+        loop {
+            doomed.clear()
+            let c = open_cursor(p, spec, .Current, .Asc)
+            let at = match after {
+                .None => first(mut p, spec, mut c)?,
+                .Some(last) => seek(mut p, spec, mut c, .Rowid(last), .Upper, mut d)?,
+            }
+            let last_seen = 0i64
+            let more = false
+            while at is .Some(pos) {
+                let rowid = place_rowid(mut p, spec, c, pos)?
+                last_seen = rowid
+                let data = payload_at(mut p, spec, c, pos)?
+                load_payload(mut p, .Current, data, mut d.bytes)?
+                let raw = d.bytes.view_of()
+                checked_record(raw, raw.len(), mut d.left)?
+                // rec_val yields Val.Null for short records lacking `plan.slot`.
+                let v = rec_val(raw, d.left, plan.slot)?
+                let buf = Buf { row: raw, lits: want, agg: b"" }
+                if compare(v, plan.affinity, want_val, .None, .Binary, buf) is .Some(.Equal) {
+                    doomed.push(rowid)
+                    if doomed.len() == STAT_DELETE_BATCH {
+                        more = rowid < std.i64.MAX
+                        break
+                    }
+                }
+                at = advance(mut p, spec, mut c, mut d)?
+            }
+            for rowid in doomed {
+                change_cell(mut p, spec, .Remove(.Rowid(rowid)), mut tw)?
+            }
+            if !more { break }
+            after = .Some(last_seen)
+        }
+    }
+}
+
+/// Validate and remove `sqlite_stat*` rows for a resolved `SchemaEdit.Drop`
+/// before `drop_effects` runs, matching SQLite's DROP order so cascading
+/// triggers observe cleared statistics and rows they insert survive.
+priv fn delete_drop_stats(mut s: Session, names: [str]) needs { std.sys.Fs } fails { Error } {
+    if names.len() == 0 { return }
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    if cat.schema.table_index(names[0]) is .Some(ti) {
+        stat_delete(mut s.pager, cat, s.rules, .Table, cat.schema.tables[ti].name, mut s.tree)?
+    } else if ss_index_of(cat, names[0]) is .Some(ji) {
+        stat_delete(mut s.pager, cat, s.rules, .Index, cat.schema.indexes[ji].name, mut s.tree)?
+    } else if cat.schema.fts_index(names[0]) is .Some(fi) {
+        stat_delete(mut s.pager, cat, s.rules, .Table, cat.schema.fts[fi].name, mut s.tree)?
+        for k in 1..names.len() {
+            if cat.schema.table_index(names[k]) is .Some(sti) {
+                stat_delete(
+                    mut s.pager, cat, s.rules, .Table, cat.schema.tables[sti].name, mut s.tree,
+                )?
+            }
+        }
+    }
+}
+
 priv fn apply_schema_edit(mut s: Session, edit: SchemaEdit) -> bool needs { std.sys.Fs } fails { Error } {
     let .Some(cat) = s.catalog else { fail Error.Corrupt }
     match edit {
@@ -384,8 +541,29 @@ priv fn accept_statement(mut s: Session, boundary: WriteBoundary) needs { std.sy
 
 /// A real change invalidates idle bindings even if rolled back later.
 /// An IF [NOT] EXISTS no-op changes neither the cookie nor the layout.
+priv fn ddl_is_optional(sql: str) -> bool {
+    let b: [u8] = sql
+    let d = Ddl { b, at: 0 }
+    let create = d.accept("CREATE")
+    if !create && !d.accept("DROP") { return false }
+    let kind_ok = if create && d.accept("UNIQUE") { d.accept("INDEX") }
+        else if create && d.accept("VIRTUAL") { d.accept("TABLE") }
+        else { d.accept("TABLE") || d.accept("INDEX") || d.accept("VIEW") || d.accept("TRIGGER") }
+    kind_ok && d.is_word("IF") && (try ddl_if_clause(mut d, create)) is .Ok
+}
+
 priv fn change_schema(mut s: Session, sql: str) needs { std.sys.Fs } fails { Error } {
-    require_writer(mut s)?
+    if !writer_access(s.pager.lease.access) {
+        if ddl_is_optional(sql) {
+            fresh_catalog(mut s)?
+            let .Some(cat) = s.catalog else { fail Error.Corrupt }
+            if reader_ddl_noop(mut s.pager, cat, sql)? {
+                run_schema_edit(mut s, .NoChange, sql)?
+                return
+            }
+        }
+        require_writer(mut s)?
+    }
     fresh_catalog(mut s)?
     prepare_names(mut s, sql)?
     let .Some(cat) = s.catalog else { fail Error.Corrupt }
@@ -398,7 +576,12 @@ priv fn change_schema(mut s: Session, sql: str) needs { std.sys.Fs } fails { Err
 /// The statement refresh already checked the catalog. A no-op needs no
 /// write boundary. Replan a real edit if the schema moved while waiting.
 priv fn run_schema_edit(mut s: Session, edit: SchemaEdit, sql: str) needs { std.sys.Fs } fails { Error } {
-    if edit is .NoChange { return }
+    if edit is .NoChange {
+        s.rules.schema_used = true
+        end_read_rules(mut s)
+        return
+    }
+    require_writer(mut s)?
     let stamp = schema_stamp(s)
     let auto_lock = acquire_auto_write_lock(mut s)?
     defer {
@@ -411,12 +594,16 @@ priv fn run_schema_edit(mut s: Session, edit: SchemaEdit, sql: str) needs { std.
         prepare_names(mut s, sql)?
         let .Some(cat) = s.catalog else { fail Error.Corrupt }
         let next = schema_edit(cat, s.layout, sql)?
-        if next is .NoChange { return }
+        if next is .NoChange { s.rules.schema_used = true; end_read_rules(mut s); return }
         apply_locked_schema_edit(mut s, next)?
     } else { apply_locked_schema_edit(mut s, edit)? }
 }
 
 priv fn apply_locked_schema_edit(mut s: Session, edit: SchemaEdit) needs { std.sys.Fs } fails { Error } {
+    if edit is .Drop(names, _) {
+        let .Some(cat) = s.catalog else { fail Error.Corrupt }
+        validate_stat_drop(cat, s.rules, names.view_of())?
+    }
     fts_flush(mut s)?
     stamp_sql_clock(mut s.pager)
     if edit is .Delta(delta) { execute_delta(mut s, delta.clone())?; return }
@@ -425,6 +612,7 @@ priv fn apply_locked_schema_edit(mut s: Session, edit: SchemaEdit) needs { std.s
     let prior_epoch = s.pager.schema_epoch
     let prior_revision = s.pager.mutation
     let changed = try {
+        if edit is .Drop(names, _) { delete_drop_stats(mut s, names.view_of())? }
         drop_effects(mut s, edit)?
         if apply_schema_edit(mut s, edit)? {
             advance_layout(mut s)?

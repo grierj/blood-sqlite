@@ -303,28 +303,82 @@ priv fn fts_apply_delete(
         }
         .Normal => {
             let .Some(cs) = sh.content else { fail Error.Corrupt }
-            let .Some(vals) = fts_get_content_row(mut p, cs, id, ncols, mut tmp.decode)? else {
+            let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
+            let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
+            if fts_delete_normal(mut p, ft, sh, cs, id, mut avg, mut terms, mut tmp)? is .None {
                 return false
             }
-            let lens: Vec<u64> = Vec.with_capacity(ncols)
-            let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
-            let _ = fts_build_doc_terms(ft, id, vals.view_of(), mut terms, mut lens)?
-            let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
-            if avg.n_row < 1 { fail Error.Corrupt }
-            let ci: u64 = 0
-            while ci < ncols {
-                if avg.sums[ci] < lens[ci] { fail Error.Corrupt }
-                avg.sums[ci] -= lens[ci]
-                ci += 1
-            }
-            avg.n_row -= 1
-            fts_del_rowid(mut p, sh.docsize, id, mut tmp)?
-            fts_del_rowid(mut p, cs, id, mut tmp)?
             fts_write_avg(mut p, sh, avg, mut tmp)?
             fts_append_terms(mut p, sh, cfg, terms, mut tmp)?
         }
         _ => fail Error.Sql { at: 0 },
     }
+    fts_advance_facts(cat, sh, before_rev, p.mutation, mut facts)
+    true
+}
+
+priv fn fts_delete_normal(
+    mut p: Pager, ft: FtsTable, sh: FtsShadows, cs: TreeSpec, id: i64,
+    mut avg: FtsAvg, mut terms: FtsTerms, mut tmp: TreeWork,
+) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let ncols = ft.cols.len()
+    let .Some(vals) = fts_get_content_row(mut p, cs, id, ncols, mut tmp.decode)? else {
+        return .None
+    }
+    let lens: Vec<u64> = Vec.with_capacity(ncols)
+    let bytes = fts_build_doc_terms(ft, id, vals.view_of(), mut terms, mut lens)?
+    if avg.n_row < 1 { fail Error.Corrupt }
+    for ci in 0..ncols {
+        if avg.sums[ci] < lens[ci] { fail Error.Corrupt }
+        avg.sums[ci] -= lens[ci]
+    }
+    avg.n_row -= 1
+    fts_del_rowid(mut p, sh.docsize, id, mut tmp)?
+    fts_del_rowid(mut p, cs, id, mut tmp)?
+    .Some(bytes)
+}
+
+/// Reject `UPDATE` on non-content-bearing FTS5 tables (`content='...'`,
+/// `content=''`, and `contentless_delete=1`).
+priv fn fts_require_updatable(cat: Catalog, id: ObjectRef) fails { Error } {
+    if !(cat.schema.fts[fts_slot(cat, id)?].content is .Normal) { fail Error.Unsupported }
+}
+
+/// Apply one `UPDATE` to a content-bearing (`.Normal`) FTS5 virtual table by
+/// deleting `old_id` and inserting `row` (ignoring writes to the hidden command
+/// and `rank` columns, matching SQLite 3.55.0). Returns `true` if `old_id` existed.
+priv fn fts_apply_update(
+    mut p: Pager,
+    cat: Catalog,
+    ft: FtsTable,
+    old_id: i64,
+    row: WriteRow,
+    mut facts: Evidence,
+    mut tmp: TreeWork,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    if !(ft.content is .Normal) { fail Error.Unsupported }
+    let sh = fts_open_shadows_cat(cat, ft)?
+    let .Some(cs) = sh.content else { fail Error.Corrupt }
+    let cfg = fts_read_config(mut p, sh, mut tmp.decode)?
+    if row.id != old_id {
+        if !fts_rowid_exists(mut p, cs, old_id, mut tmp.decode)? { return false }
+        if fts_rowid_exists(mut p, sh.docsize, row.id, mut tmp.decode)? ||
+            fts_rowid_exists(mut p, cs, row.id, mut tmp.decode)? {
+            fail Error.Constraint
+        }
+    }
+    let before_rev = p.mutation
+    let avg = fts_read_avg(mut p, sh, ft.cols.len(), mut tmp.decode)?
+    let del_terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
+    if fts_delete_normal(mut p, ft, sh, cs, old_id, mut avg, mut del_terms, mut tmp)? is .None {
+        return false
+    }
+    let ins_terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key) }
+    let _ = fts_insert_row(mut p, ft, sh, row, false, mut avg, mut ins_terms, mut tmp)?
+    fts_write_avg(mut p, sh, avg, mut tmp)?
+    // Append deletes before inserts so same-rowid retained tokens stay live.
+    fts_append_terms(mut p, sh, cfg, del_terms, mut tmp)?
+    fts_append_terms(mut p, sh, cfg, ins_terms, mut tmp)?
     fts_advance_facts(cat, sh, before_rev, p.mutation, mut facts)
     true
 }

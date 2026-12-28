@@ -1,0 +1,139 @@
+/// No-op `IF [NOT] EXISTS` DDL locking and read-only parity tests.
+namespace bsqlite
+
+priv const NOOP_DDL: [str; 9] = [
+    "CREATE TABLE IF NOT EXISTS t(n INTEGER)",
+    "CREATE INDEX IF NOT EXISTS idx_t ON t(v)",
+    "CREATE VIEW IF NOT EXISTS v_t AS SELECT 2",
+    "CREATE TRIGGER IF NOT EXISTS trg_t AFTER INSERT ON t BEGIN SELECT 2; END",
+    "CREATE VIRTUAL TABLE IF NOT EXISTS vt USING fts5(body)",
+    "DROP TABLE IF EXISTS missing_t",
+    "DROP INDEX IF EXISTS missing_i",
+    "DROP VIEW IF EXISTS missing_v",
+    "DROP TRIGGER IF EXISTS missing_tr",
+]
+
+priv fn noop_seed(path: str) -> Database needs { std.sys.Fs } fails { Error } {
+    {
+        let db = Database.open_writer(path, "/")?
+        defer close_database_with(move db, .Keep)
+        let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")?
+        let _ = db.exec("CREATE TABLE t(n INTEGER PRIMARY KEY, v TEXT)")?
+        let _ = db.exec("CREATE INDEX idx_t ON t(v); CREATE VIEW v_t AS SELECT n FROM t")?
+        let _ = db.exec("CREATE TRIGGER trg_t AFTER INSERT ON t BEGIN SELECT 1; END")?
+        let _ = db.exec("CREATE VIRTUAL TABLE vt USING fts5(body); INSERT INTO t VALUES (1, 'a')")?
+    }
+    Database.open_writer(path, "/")?
+}
+
+priv fn noop_check(res: Result<StepResult, Error>, fin: Result<(), Error>, want: Option<Error>) {
+    match want {
+        .None => { assert res is .Ok(.Done); assert fin is .Ok }
+        .Some(e) => { assert res is .Err(g) && g == e; assert fin is .Err(f) && f == e }
+    }
+}
+
+priv fn noop_step(
+    mut db: Database, sql: str, want: Option<Error>,
+) needs { std.sys.Fs } fails { Error } {
+    let st = db.prepare(sql)?
+    let res = try st.step(mut db)
+    noop_check(res, try checked_finish(move st, mut db), want)
+}
+
+test "no-op DDL succeeds under a concurrent WAL writer and refreshes stale schema" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        let writer = noop_seed("/noop_wal")?
+        defer Database.close(move writer)
+        let peer = Database.open_writer("/noop_wal", "/")?
+        defer Database.close(move peer)
+
+        let version_before = wc_int(mut peer, "PRAGMA schema_version")?
+        let (changes_before, total_before) = (peer.changes(), peer.total_changes())
+        let _ = writer.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES (2, 'b')")?
+        for sql in NOOP_DDL {
+            let _ = peer.exec(sql)?
+            noop_step(mut peer, sql, .None)?
+        }
+        let _ = peer.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_t ON t(v)")?
+        assert wc_int(mut peer, "PRAGMA schema_version")? == version_before
+        assert peer.changes() == changes_before
+        assert peer.total_changes() == total_before
+        assert !peer.session.pager.read_lock_held
+        assert !peer.session.pager.tx_write_lock
+
+        assert (try peer.exec("CREATE TABLE IF NOT EXISTS new_t(x INT)")) is .Err(.Busy)
+        let _ = writer.exec("ROLLBACK")?
+    }
+}
+
+test "no-op DDL inside a deferred transaction does not acquire the WAL write lock" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        let writer = noop_seed("/noop_tx")?
+        defer Database.close(move writer)
+        let peer = Database.open_writer("/noop_tx", "/")?
+        defer Database.close(move peer)
+
+        let _ = writer.exec("BEGIN IMMEDIATE")?
+        let _ = peer.exec("BEGIN")?
+        assert wc_int(mut peer, "SELECT count(*) FROM t")? == 1
+        let _ = peer.exec("CREATE TABLE IF NOT EXISTS t(n INT); DROP TABLE IF EXISTS missing_t")?
+        noop_step(mut peer, "CREATE TABLE IF NOT EXISTS t(n INT)", .None)?
+        assert (try peer.exec("CREATE TABLE IF NOT EXISTS new_t(x INT)")) is .Err(.Busy)
+        noop_step(mut peer, "CREATE TABLE IF NOT EXISTS new_t3(x INT)", .Some(.Busy))?
+        let _ = peer.exec("COMMIT")?
+        let _ = writer.exec("ROLLBACK")?
+
+        // Snapshot isolation inside an open deferred transaction after a peer drop.
+        let _ = writer.exec("CREATE TABLE t2(x INT)")?
+        let _ = peer.exec("BEGIN")?
+        assert wc_int(mut peer, "SELECT count(*) FROM t2")? == 0
+        let _ = writer.exec("DROP TABLE t2; BEGIN IMMEDIATE")?
+        let _ = peer.exec("CREATE TABLE IF NOT EXISTS t2(x INT)")?
+        assert (try peer.exec("DROP TABLE IF EXISTS t2")) is .Err(.Busy)
+        let _ = peer.exec("COMMIT")?
+        let _ = writer.exec("ROLLBACK")?
+    }
+}
+
+test "no-op DDL resets defer_foreign_keys in autocommit and keeps it in BEGIN" {
+    provide { std.sys.MemFs } {
+        let db = noop_seed("/noop_dfk")?
+        defer Database.close(move db)
+        let cases = ["CREATE TABLE IF NOT EXISTS t(n INTEGER)", "DROP TABLE IF EXISTS missing_t"]
+        for sql in cases {
+            for prepared in [false, true] {
+                let _ = db.exec("PRAGMA defer_foreign_keys = ON")?
+                db.session.rules.schema_used = false
+                if prepared { noop_step(mut db, sql, .None)? } else { let _ = db.exec(sql)? }
+                assert db.session.rules.schema_used
+                assert wc_int(mut db, "PRAGMA defer_foreign_keys")? == 0
+            }
+        }
+        let _ = db.exec("BEGIN; PRAGMA defer_foreign_keys = ON")?
+        for sql in cases {
+            let _ = db.exec(sql)?
+            assert wc_int(mut db, "PRAGMA defer_foreign_keys")? == 1
+            noop_step(mut db, sql, .None)?
+            assert wc_int(mut db, "PRAGMA defer_foreign_keys")? == 1
+        }
+        let _ = db.exec("COMMIT")?
+        assert wc_int(mut db, "PRAGMA defer_foreign_keys")? == 0
+    }
+}
+
+test "read-only script accepts optional DDL only when the object needs no edit" {
+    provide { std.sys.MemFs } {
+        let writer = noop_seed("/noop_ro")?
+        defer Database.close(move writer)
+        let reader = Database.open("/noop_ro")?
+        defer Database.close(move reader)
+        for sql in NOOP_DDL { let _ = reader.exec(sql)? }
+        for sql in ["DROP TABLE IF EXISTS t", "DROP VIEW IF EXISTS v_t", "DROP TRIGGER IF EXISTS trg_t",
+                    "CREATE TABLE IF NOT EXISTS new_t(x)"] {
+            assert (try reader.exec(sql)) is .Err(.Transaction)
+        }
+    }
+}

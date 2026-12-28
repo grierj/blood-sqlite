@@ -1,0 +1,89 @@
+namespace bsqlite
+
+// All nine non-reflexive source edges into three views from a table and
+// the other two views. Every subset is reachable, including directed cycles.
+@derive(Copy, Eq, Show)
+priv enum RenameFault { Sound, DirectOnly, ResetBudget }
+
+@derive(Copy)
+priv struct RenameModel { priv fault: RenameFault }
+
+priv fn rename_graph_ok(mask: u64, fault: RenameFault) -> bool fails { Error } {
+    let names = ["Root", "Alpha", "Beta", "Gamma"]
+    let schema = Schema { tables: [], indexes: [], views: [], hash_key: default_hash_key() }
+    let paths = [1u64, 2, 4, 8]
+    let bit = 1u64
+    for dst in 1..4 {
+        let sql = "SELECT 1"
+        for src in 0..4 {
+            if src == dst { continue }
+            if (mask & bit) != 0 {
+                paths[dst] |= 1u64 << src
+                if fault != .DirectOnly || src == 0 {
+                    sql.push(" UNION ALL SELECT 1 FROM ${names[src]}")
+                }
+            }
+            bit = bit << 1
+        }
+        schema.views.push(CommonTable { name: names[dst].clone(), columns: [], sql })
+    }
+    // Independent transitive closure, in the opposite direction to the BFS.
+    for via in 0..4 {
+        for dst in 1..4 {
+            if (paths[dst] & (1u64 << via)) != 0 { paths[dst] = paths[dst] | paths[via] }
+        }
+    }
+    let bytes = 0u64
+    let deps = dependent_object_names(schema, "ROOT", mut bytes)?
+    for i in 0..4 {
+        if dependent_contains(deps, std.text.ascii_lower_str(names[i])) != ((paths[i] & 1) != 0) {
+            return false
+        }
+    }
+    if bytes == 0 || bytes > MAX_RETAINED { return false }
+    // Even the retained graph alone cannot fit with one byte less. Temporary
+    // parse storage can raise the actual high-water mark further.
+    let start = if fault == .ResetBudget { 0 } else { MAX_RETAINED - bytes + 1 }
+    (try dependent_object_names(schema, "root", mut start)) is .Err(.ResourceLimit)
+}
+
+impl verify.Model<u64, u64> for RenameModel {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: Self, _s: u64, mut out: Vec<u64>) {
+        for i in 0..9 { out.push(1u64 << i) }
+    }
+    fn step(_m: Self, s: u64, edge: u64) -> Option<u64> { .Some(s ^ edge) }
+    fn check(m: Self, s: u64, mut broken: Vec<verify.FailureId>) {
+        if !((try rename_graph_ok(s, m.fault)).ok() ?? false) {
+            broken.push(verify.FailureId.invariant("rename", .Custom("closure or budget")))
+        }
+    }
+}
+
+priv fn rename_gate(fault: RenameFault) -> verify.BreakVerdict {
+    let sp = verify.spec<RenameModel, u64, u64>(RenameModel { fault })
+    verify.breaks("$fault", sp.try_explore(.{}).verdict, op: .Some("rename"))
+}
+
+test "rename closure and retained budget cover all three-view dependency graphs" {
+    let sp = verify.spec<RenameModel, u64, u64>(RenameModel { fault: .Sound })
+    let found = sp.try_explore(.{ name: "rename" })
+    found.verdict.assert_proved()
+    assert found.verdict is .Proved { stats: .Graph { states: 512, edges: 4608, depth: 10, .. } }
+    verify.assert_all_break([rename_gate(.DirectOnly), rename_gate(.ResetBudget)])
+}
+
+test "ALTER refuses triggers reading through views and external-content FTS" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(a); CREATE TABLE src(x); CREATE TABLE other(a);
+            CREATE VIEW v AS SELECT a FROM t; CREATE VIEW w AS SELECT a FROM v;
+            CREATE TRIGGER tr AFTER INSERT ON src WHEN EXISTS(SELECT 1 FROM w) BEGIN SELECT 1; END")?
+        assert (try db.exec("ALTER TABLE t RENAME a TO b")) is .Err(.Unsupported)
+        let _ = db.exec("ALTER TABLE other RENAME a TO b; DROP TRIGGER tr;
+            CREATE VIRTUAL TABLE ft USING fts5(a,content='t');
+            CREATE TRIGGER tr AFTER INSERT ON src BEGIN SELECT a FROM ft; END")?
+        assert (try db.exec("ALTER TABLE t RENAME a TO b")) is .Err(.Unsupported)
+    }
+}

@@ -1172,11 +1172,15 @@ priv fn mu_update(t: Table, m: Mutation, old: WriteRow, stepped: bool, mut tmp: 
     mu_update_q(t, m.query, m.targets.view_of(), old, stepped, mut tmp, sql)?
 }
 
+@derive(Copy, Eq)
+priv enum RowidMode { Table, StrictInt }
+
 priv fn mu_update_q(t: Table, q: Query, targets: [Target], old: WriteRow, stepped: bool, mut tmp: std.bytes.Bytes, sql: SqlState) -> WriteRow fails { Error } {
-    assign_terms(t, q, targets, old, stepped, mut tmp, sql)?
+    assign_terms(t, q, targets, old, stepped, .Table, mut tmp, sql)?
 }
 
-priv fn assign_terms(t: Table, q: Query, fields: [Target], old: WriteRow, stepped: bool, mut tmp: std.bytes.Bytes, sql: SqlState) -> WriteRow fails { Error } {
+priv fn assign_terms(t: Table, q: Query, fields: [Target], old: WriteRow, stepped: bool,
+                     rowid_mode: RowidMode, mut tmp: std.bytes.Bytes, sql: SqlState) -> WriteRow fails { Error } {
     let tuple = mu_tuple(t, old)?
     let row = mu_view(writable_ref(t), tuple, old.id, [], sql)
     // hand: clone until the editor can project unchanged fields from old.
@@ -1185,12 +1189,27 @@ priv fn assign_terms(t: Table, q: Query, fields: [Target], old: WriteRow, steppe
     for i in 0..fields.len {
         tmp.clear()
         let v = eval_expr(q, row, q.cols[i].expr, mut tmp)?
+        let buf = row.buf(q, tmp)
+        if fields[i] is .Rowid && rowid_mode is .StrictInt {
+            // SQLite 3.55.0 rejects REAL and float-text rowids (such as 20.0
+            // or '20.0') on FTS5 UPDATE, unlike regular-table coerce_rowid.
+            let id = if v is .Int(n) {
+                n
+            } else if is_text(v) && parse_numeric(val_bytes(v, buf), true) is .Some(.Int(n)) {
+                n
+            } else {
+                fail Error.Mismatch
+            }
+            next.id = id
+            if t.rowid_alias is .Some(ci) { next.vals[ci] = .Int(id) }
+            continue
+        }
         // Measure before copying: a repeated large binding fails here, not
         // after a second clone. Numeric text may shrink, so mu_assign decides it.
         let affinity = assignment_affinity(t, fields[i])
         if stepped && fields[i] is .Column && !(is_text(v) && numeric_affinity(affinity)) &&
-            data + val_bytes(v, row.buf(q, tmp)).len > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
-        let value = owned_of(v, row.buf(q, tmp))
+            val_bytes(v, buf).len > MAX_BUFFERED_RECORD - data { fail Error.ResourceLimit }
+        let value = owned_of(v, buf)
         mu_assign(mut next, fields[i], move value, affinity, t.rowid_alias, stepped, mut data)?
     }
     compute_generated_row(t, mut next, mut tmp, sql)?

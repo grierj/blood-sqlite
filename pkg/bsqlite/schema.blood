@@ -583,40 +583,12 @@ priv fn primary_layout(def: WriteDef, ix: DbIndex) -> IndexLayout {
 
 priv enum CachedDef { Unparsed, Failed, Ready(WriteDef) }
 
-// Conflict actions do not affect automatic index layout. On the read-only
-// retry, mask just the three keywords, preserving offsets and quoted text.
-priv fn without_conflict_clauses(sql: str) -> Option<str> {
-    if sql.len() > MAX_SQL_BYTES { return .None }
-    let b: [u8] = sql
-    let masked: Vec<u8> = []
-    let at = 0u64
-    while at < b.len {
-        let on = lex_at(b, at)
-        at = tok_after(on)
-        if !tok_is(b, on, "ON") { continue }
-        let conflict = lex_at(b, at)
-        if !tok_is(b, conflict, "CONFLICT") { continue }
-        let policy = lex_at(b, tok_after(conflict))
-        if !ddl_word_in(b, policy, ["FAIL", "IGNORE", "REPLACE", "ROLLBACK", "ABORT"]) { continue }
-        if masked.is_empty() { masked = std.bytes.of_str(sql) }
-        for token in [on, conflict, policy] {
-            for i in token.off..tok_after(token) { masked[i] = ' ' }
-        }
-        at = tok_after(policy)
-    }
-    if masked.is_empty() { return .None }
-    (try std.text.from_utf8(masked)).ok()
-}
-
 priv fn ensure_table_def(sql: str, count: u64, ti: u64, mut defs: Vec<CachedDef>, hash_key: std.crypto.SipKey) {
     if defs.len() == 0 {
         for _ in 0..count { defs.push(.Unparsed) }
     }
     if defs[ti] is .Unparsed {
-        let parsed = try write_table_with_key_mode(sql, hash_key, .DeferUnsupported)
-        if parsed is .Err(.Unsupported) && without_conflict_clauses(sql) is .Some(layout_sql) {
-            parsed = try write_table_with_key_mode(layout_sql, hash_key, .DeferUnsupported)
-        }
+        let parsed = try read_table_with_key(sql, hash_key)
         defs[ti] = if parsed is .Ok(def) { .Ready(move def) } else { .Failed }
     }
 }
@@ -968,7 +940,7 @@ priv fn load_schema_with(mut p: Pager, mut defs: Vec<CachedDef>, hash_key: std.c
                 let cluster: Option<ClusterKey> = .None
                 if without_rowid && cols.len() != 0 {
                     let fmt: u32 = header(p).schema_format
-                    if (try write_table_with_key_mode(sql, hash_key, .DeferUnsupported)) is .Ok(def) {
+                    if (try read_table_with_key(sql, hash_key)) is .Ok(def) {
                         let terms: Vec<IndexKey> = def.primary.clone()
                         normalize_desc(mut terms, fmt)
                         cluster = .Some(ClusterKey { terms: move terms, number: def.primary_index, ordered: true })

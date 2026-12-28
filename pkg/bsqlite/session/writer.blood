@@ -8,6 +8,49 @@ priv fn require_writer(mut s: Session) fails { Error } {
     }
 }
 
+/// Reader catalogs omit triggers and may skip unsupported views and virtual
+/// tables. Check their names in sqlite_schema before declaring a DROP a no-op.
+/// Never run writer admission just to answer an existence check.
+priv fn reader_ddl_noop(mut p: Pager, cat: Catalog, sql: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let d = Ddl { b: sql, at: 0 }
+    let create = d.accept("CREATE")
+    if !create { d.expect("DROP")? }
+    let virtual = create && d.accept("VIRTUAL")
+    let trigger = d.accept("TRIGGER")
+    let view = !trigger && d.accept("VIEW")
+    if !trigger && !view && !d.accept("TABLE") {
+        return schema_edit(cat, cat.epoch, sql)? is .NoChange
+    }
+    ddl_if_clause(mut d, create)?
+    let token = object_name(mut d)?
+    let name = span_text(sql, token)
+    if !create { ddl_finish(sql, d.at)? }
+    else if trigger {
+        let id = ObjectRef { rowid: 0 }
+        let rule = trigger_header(sql, id, id)?
+        if admit_prefix(rule.owner, "sqlite_") || fts_is_shadow(cat.schema, rule.owner) { fail Error.Unsupported }
+        let on_view = cat.schema.view_index(rule.owner) is .Some
+        if !on_view && cat.schema.table_index(rule.owner) is .None { fail Error.NotFound }
+        if on_view != (rule.timing == .Instead) { fail Error.Sql { at: token.off } }
+    } else if view { let _ = bind_view(sql)? }
+    else if virtual { let _ = fts_parse_ddl_if(sql)? }
+    else { let _ = schema_edit(cat, cat.epoch, sql)? }
+
+    let rows: Vec<Vec<OwnedVal>> = []
+    collect_rows(mut p, 1, mut rows)?
+    for row in rows {
+        if !name_eq(text_field(row, 1)?, name) { continue }
+        let kind = text_field(row, 0)?
+        if trigger {
+            if name_eq(kind, "trigger") { return create }
+        } else if name_eq(kind, "view") || name_eq(kind, "table") {
+            if !create && view != name_eq(kind, "view") { fail Error.Sql { at: token.off } }
+            return create
+        } else if create && name_eq(kind, "index") { fail Error.Sql { at: token.off } }
+    }
+    !create
+}
+
 priv fn begin_locked_session(mut s: Session, kind: Transaction, refresh: bool, use_schema: bool, mark_used: bool) needs { std.sys.Fs } fails { Error } {
     let none = no_shm_maps()
     defer drop_shm_maps(move none)

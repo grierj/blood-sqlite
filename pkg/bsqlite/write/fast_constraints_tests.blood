@@ -1,0 +1,76 @@
+namespace bsqlite
+
+test "fast CHECK evaluates proposed rows, updates and NULL before mutation" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, a INT CHECK(a>=0), b INT CHECK(b IN (0,1,2)));
+            CREATE TABLE r(k INT UNIQUE, v INT, CHECK(rowid>0)); BEGIN IMMEDIATE")?
+        assert fd_kind(mut db, "INSERT INTO r VALUES(?1,?2) ON CONFLICT(k) DO NOTHING")? == 0
+        let ins = "INSERT INTO t VALUES(?1,?2,?3)"
+        assert fd_try_one(mut db, ins, [.Int(1), .Int(4), .Int(1)])?
+        assert fd_try_one(mut db, ins, [.Int(2), .Null, .Null])?
+        let upd = "UPDATE t SET a=?1 WHERE id=?2"
+        assert fd_try_one(mut db, upd, [.Int(5), .Int(1)])?
+        let before = db.session.pager.mutation
+        assert !fd_try_one(mut db, ins, [.Int(3), .Int(-1), .Int(1)])?
+        assert !fd_try_one(mut db, upd, [.Int(-5), .Int(1)])?
+        assert !fd_try_one(mut db, "UPDATE t SET b=?1 WHERE id=?2", [.Int(9), .Int(1)])?
+        let ups = "INSERT INTO t VALUES(1,?1,1) ON CONFLICT(id) DO UPDATE SET a=a-?2"
+        assert !fd_try_one(mut db, ups, [.Int(-1), .Int(1)])?
+        assert !fd_try_one(mut db, ups, [.Int(1), .Int(6)])?
+        assert db.session.pager.mutation == before
+        assert fd_try_one(mut db, ups, [.Int(1), .Int(2)])?
+        assert connection_int(mut db, "SELECT a FROM t WHERE id=1")? == 3
+        let _ = db.exec("COMMIT")?
+        assert fd_ok(mut db)?
+    }
+}
+
+test "wide fast inserts and upserts check secondary trees and savepoint rollback" {
+    provide { std.sys.MemFs } {
+        for kind in ["INTEGER PRIMARY KEY", "INT UNIQUE", "INT PRIMARY KEY"] {
+            let db = Database.open_memory_rw()?
+            defer Database.close(move db)
+            let ddl = "CREATE TABLE t(k $kind"
+            for i in 1..70 { ddl.push(", c$i INT") }
+            ddl.push(", CHECK(c69 >= 0))")
+            if kind == "INT PRIMARY KEY" { ddl.push(" WITHOUT ROWID") }
+            if kind != "INTEGER PRIMARY KEY" {
+                for i in 1..7 { ddl.push("; CREATE INDEX i$i ON t(c$i)") }
+            }
+            let _ = db.exec(ddl)?
+            let _ = db.exec("BEGIN IMMEDIATE")?
+            let ins = "INSERT INTO t(k,c1,c69) VALUES(?1,?2,?3)"
+            if kind == "INT UNIQUE" {
+                let _ = db.exec("INSERT INTO t(k) VALUES(0)")?
+            }
+            assert fd_try_one(mut db, ins, [.Int(1), .Int(3), .Int(8)])?
+            let ups = "$ins ON CONFLICT(k) DO UPDATE SET c69=c69-excluded.c69"
+            assert fd_try_one(mut db, ups, [.Int(1), .Int(7), .Int(2)])?
+            let before = db.session.pager.mutation
+            assert !fd_try_one(mut db, ups, [.Int(1), .Int(7), .Int(9)])?
+            assert db.session.pager.mutation == before
+            let _ = db.exec("SAVEPOINT sp")?
+            assert fd_try_one(mut db, ups, [.Int(2), .Int(4), .Int(7)])?
+            let _ = db.exec("ROLLBACK TO sp; RELEASE sp; COMMIT")?
+            assert connection_int(mut db, "SELECT c69 FROM t WHERE k=1")? == 6
+            assert connection_int(mut db, "SELECT count(*) FROM t WHERE c1=4")? == 0
+            assert fd_ok(mut db)?
+        }
+    }
+}
+
+// Direct malformed-tuple fixtures in h08_high_tests exercise the same dispatch
+// as prepared statements, including the narrow and wide buffer selection.
+@inline
+priv fn fast_upsert_unique(mut s: Session, fast: FastUpsert, plan: InsertProgram,
+                           values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
+    fast.kind is .Unique && fast_upsert(mut s, fast, plan, values)?
+}
+
+@inline
+priv fn fast_upsert_ipk(mut s: Session, fast: FastUpsert, plan: InsertProgram,
+                        values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
+    fast.kind is .Ipk && fast_upsert(mut s, fast, plan, values)?
+}

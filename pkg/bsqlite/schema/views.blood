@@ -5,13 +5,63 @@ namespace bsqlite
 @derive(Copy)
 priv enum SyntaxSource { Stored, Direct([OwnedVal]), Prepared([SlotUse]) }
 
-priv fn check_read_tree(sql: str, base: Option<u64>, source: SyntaxSource, depth: u64, mut statements: u64) fails { Error } {
-    check_read_sources(sql, base, source, depth, mut statements, "")?
+@derive(Copy)
+priv enum ReadSourceMode { Ignore, Collect, OverBudget }
+
+/// Optional sink for named relation sources encountered while walking a parsed
+/// read tree. `OverBudget` separates a `MAX_RETAINED` failure from parser or
+/// nesting-cap errors so callers propagate `Error.ResourceLimit` while failing
+/// closed on unparseable fragments.
+priv struct ReadSources {
+    priv mode: ReadSourceMode = .Ignore,
+    priv names: Vec<str> = [],
+    priv bytes: u64 = 0,
 }
 
-/// A trigger dependency check also refuses any nested FROM source naming
-/// the table under edit. A stored table name is never empty.
-priv fn check_read_sources(sql: str, base: Option<u64>, source: SyntaxSource, depth: u64, mut statements: u64, excluded: str) fails { Error } {
+priv fn record_read_source(mut out: ReadSources, name: str) fails { Error } {
+    if out.mode is .Ignore { return }
+    if name.len() == 0 { fail Error.Corrupt }
+    let charged = try {
+        charge_vec_grow(mut out.bytes, out.names.len(), out.names.cap(), 1, std.mem.size_of<str>())?
+        charge_str_heap(mut out.bytes, name)?
+    }
+    if charged is .Err(e) {
+        out.mode = .OverBudget
+        fail e
+    }
+    out.names.push(name.clone())
+}
+
+/// Walks nested CTEs, subqueries, compound arms, and `FROM` sources of `q`.
+/// Named sources are recorded without resolving CTE shadowing (conservative).
+priv fn walk_query_tree(
+    q: Query, source: SyntaxSource, depth: u64, mut statements: u64, mut out: ReadSources,
+) fails { Error } {
+    for c in q.ctes { walk_read_tree(c.sql, c.base, source, depth + 1, mut statements, mut out)? }
+    for s in q.subqueries {
+        walk_read_tree(s.sql, s.base, source, depth + 1, mut statements, mut out)?
+    }
+    for a in q.arms { walk_read_tree(a.sql, a.base, source, depth + 1, mut statements, mut out)? }
+    for src in q.sources {
+        if src.sql.len() > 0 {
+            walk_read_tree(src.sql, src.base, source, depth + 1, mut statements, mut out)?
+        } else {
+            match src.tvf_kind {
+                .None => {
+                    // compound_tail appends one empty placeholder source alongside q.arms.
+                    if q.arms.len() > 0 && q.sources.len() == 1 && src.name.len() == 0 { continue }
+                    record_read_source(mut out, src.name)?
+                }
+                .JsonEach | .JsonTree | .Pragma => (),
+            }
+        }
+    }
+}
+
+priv fn walk_read_tree(
+    sql: str, base: Option<u64>, source: SyntaxSource,
+    depth: u64, mut statements: u64, mut out: ReadSources,
+) fails { Error } {
     if depth > 16 || statements >= 128 { fail Error.ResourceLimit }
     statements += 1
     let q = match source {
@@ -19,13 +69,14 @@ priv fn check_read_sources(sql: str, base: Option<u64>, source: SyntaxSource, de
         .Direct(params) => parse_bound(sql, params)?,
         .Prepared(uses) => parse_read(sql, [], .Some(SlotSource { uses, base }))?,
     }
-    for cte in q.ctes { check_read_sources(cte.sql, cte.base, source, depth + 1, mut statements, excluded)? }
-    for sub in q.subqueries { check_read_sources(sub.sql, sub.base, source, depth + 1, mut statements, excluded)? }
-    for arm in q.arms { check_read_sources(arm.sql, arm.base, source, depth + 1, mut statements, excluded)? }
-    for src in q.sources {
-        if !excluded.is_empty() && name_eq(src.name, excluded) { fail Error.Unsupported }
-        if src.sql.len > 0 { check_read_sources(src.sql, src.base, source, depth + 1, mut statements, excluded)? }
-    }
+    walk_query_tree(q, source, depth, mut statements, mut out)?
+}
+
+priv fn check_read_tree(
+    sql: str, base: Option<u64>, source: SyntaxSource, depth: u64, mut statements: u64,
+) fails { Error } {
+    let out = ReadSources {}
+    walk_read_tree(sql, base, source, depth, mut statements, mut out)?
 }
 
 priv fn object_name(mut d: Ddl) -> Token fails { Error } {

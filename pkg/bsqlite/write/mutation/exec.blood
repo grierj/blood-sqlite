@@ -463,8 +463,8 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
 }
 
 /// A prepared single-row INSERT whose checks all run before the first byte
-/// changes. Accept up to four simple secondary trees and a tuple of slots
-/// and literals. CHECK, generated columns, AUTOINCREMENT and clock defaults
+/// changes. Accept simple secondary trees and a tuple of slots and literals.
+/// Generated columns, AUTOINCREMENT and clock defaults
 /// require ordinary DML.
 priv struct FastInsert { priv table: TableId, priv defaults: Vec<OwnedVal> }
 
@@ -489,22 +489,7 @@ priv fn fast_table(cat: Catalog, table: TableId, width: u64) -> bool {
     let t = cat.schema.tables[table.raw]
     let rules = cat.tables[table.raw]
     !t.without_rowid && t.autoincrement is .None && t.generated.len() == 0 && t.cols.len() == width &&
-        rules.secondaries.len() <= FD_MAX_SECS && rules.checks.len() == 0 && cat.trees[rules.primary.raw].kind is .Rowids
-}
-
-priv fn fd_rowid_indexes(cat: Catalog, table: TableId, ncols: u64) -> bool {
-    for sid in cat.tables[table.raw].secondaries {
-        let ix = cat.trees[sid.raw]
-        let n = ix.slots.len()
-        if !(ix.kind is .Secondary) || ix.partial is .Some || n < 2 || n > FD_MAX_COLS ||
-            ix.order.len() != n || !tr_order_is_prefix(ix, n.to_u32()) || !(ix.slots[n - 1] is .Rowid) { return false }
-        if ix.unique is .Terms(k) && k.to_u64() != n - 1 { return false }
-        for i in 0..(n - 1) {
-            let .Column(c) = ix.slots[i] else { return false }
-            if c.raw.to_u64() >= ncols { return false }
-        }
-    }
-    true
+        cat.trees[rules.primary.raw].kind is .Rowids
 }
 
 /// Decide once per prepared plan; the runtime repeats the cheap table test.
@@ -523,7 +508,9 @@ priv fn fast_insert_plan(cat: Catalog, prog: Program) -> Option<FastInsert> {
     if ins.policy == .Some(.Replace) {
         if !cat.tables[table.raw].secondaries.is_empty() || mu_fk_parent(cat, t) { return .None }
     }
-    if t.cols.len() > FD_MAX_COLS || !fd_rowid_indexes(cat, table, t.cols.len()) { return .None }
+    let rules = cat.tables[table.raw]
+    if !fd_checks_eligible(rules.checks.view_of()) ||
+        !fd_rowid_secs_ok(cat, rules.secondaries.view_of(), t.cols.len()) { return .None }
     for c in t.cols {
         if dflt_is_dynamic(c.dflt) { return .None }
     }
@@ -767,7 +754,7 @@ priv fn fast_lc_sync_leaf(mut s: Session, leaf: PageId, next_t: Option<Ticket>, 
 /// delegate to `fast_append` with no pager mutation on any bailout.
 @overflow(wrap)
 priv fn fast_append_compact(mut s: Session, table: TableId, epoch: Epoch, t: Table, primary: TreeSpec,
-                    plan: InsertProgram, values: [OwnedVal], ncols: u64) -> FastCompactResult needs { std.sys.Fs } fails { Error } {
+                    plan: InsertProgram, values: [OwnedVal], ncols: u64, checks: [Query]) -> FastCompactResult needs { std.sys.Fs } fails { Error } {
     if ncols == 0u64 || ncols > 8u64 || t.cols.len() != ncols || plan.targets.len() != ncols ||
        s.pager.pool.geometry.usable < 131u64 { return .Fallback }
     let fields = plan.tuples.fields.view_of()
@@ -863,6 +850,8 @@ priv fn fast_append_compact(mut s: Session, table: TableId, epoch: Epoch, t: Tab
             if w != 0 { pos = fa_put_int_buf(mut rec, pos, iv, w) }
         }
     }
+    if !fd_checks_pass_record(t, checks, rec[0..pos], id, live_sql(s.pager),
+                              mut s.exec.decode.right, mut s.exec.decode.bytes) { return .Conflict }
     let before = s.pager.mutation
     if plan.policy == .Some(.Replace) && has_hidden {
         errdefer { if s.pager.mutation != before { s.pager.phase = .Poisoned } }
@@ -922,14 +911,13 @@ priv fn fast_append(mut s: Session, fast: FastInsert, plan: InsertProgram, value
     let primary = cat.trees[rules.primary.raw]
     let slots = primary.slots.view_of()
     let nfields = if slots.len == 0 { ncols } else { slots.len }
-    if ncols > FD_MAX_COLS || nfields > FD_MAX_COLS { return false }
     if rules.strict.len() != 0 && rules.strict.len() != ncols { return false }
     let usable = s.pager.pool.geometry.usable
     if usable < 35u64 { return false }
     let max_local = usable - 35u64
     if rules.secondaries.len() == 0 && ncols <= 8u64 && plan.targets.len() == ncols && rules.strict.len() == 0u64 &&
        (slots.len() == 0u64 || slots.len() == ncols) && max_local >= 96u64 {
-        match fast_append_compact(mut s, fast.table, cat.epoch, t, primary, plan, values, ncols)? {
+        match fast_append_compact(mut s, fast.table, cat.epoch, t, primary, plan, values, ncols, rules.checks.view_of())? {
             .Done => return true,
             .Conflict => return false,
             .Fallback => (),
@@ -940,8 +928,14 @@ priv fn fast_append(mut s: Session, fast: FastInsert, plan: InsertProgram, value
         let codes = [0u64; 16]
         return fast_append_fields(mut s, cat, fast, plan, values, max_local, mut args, mut codes)?
     }
-    let args = [FastArg.Null; 64]
-    let codes = [0u64; 64]
+    let width = std.num.max(ncols, nfields)
+    if width > FD_INLINE_COLS {
+        let (args, codes) = fd_alloc_col_bufs(width)
+        return fast_append_fields(mut s, cat, fast, plan, values, max_local,
+                                  mut args.slice_mut(0, width), mut codes.slice_mut(0, width))?
+    }
+    let args = [FastArg.Null; 32]
+    let codes = [0u64; 32]
     fast_append_fields(mut s, cat, fast, plan, values, max_local, mut args, mut codes)?
 }
 
@@ -1010,24 +1004,11 @@ priv fn fast_append_fields(mut s: Session, cat: Catalog, fast: FastInsert, plan:
         }
     }
     if !identity {
-        let col_codes = [0u64; 64]
-        for i in 0..ncols {
-            let .Ok(c) = try fa_serial(args[i], defaults, values, fields, owned) else { return false }
-            if c == 0 && rules.required[i] { return false }
-            if has_strict && !strict_admits(rules.strict[i], c) { return false }
-            col_codes[i] = c
-        }
+        if !fd_col_codes(ncols, args, defaults, values, fields, owned, rules, mut out_codes) { return false }
         serials = 0; body = 0; rowid_code = serial_int(id)
         for i in 0..nfields {
-            let c = match slots[i] {
-                .Column(col) => {
-                    if col.raw.to_u64() >= ncols { return false }
-                    col_codes[col.raw]
-                }
-                .NullAlias => 0
-                .Rowid => rowid_code
-            }
-            out_codes[i] = c
+            if slots[i] is .Column(col) && col.raw.to_u64() >= ncols { return false }
+            let c = fd_slot_code(slots, out_codes, rowid_code, i)
             serials += varint_len(c)
             let .Ok(w) = try serial_len(c) else { return false }
             if w > MAX_BUFFERED_RECORD - body { return false }
@@ -1039,7 +1020,10 @@ priv fn fast_append_fields(mut s: Session, cat: Catalog, fast: FastInsert, plan:
     s.insert.record.bytes.clear()
     s.insert.record.bytes.reserve(h + body)
     put_varint(mut s.insert.record.bytes, h)
-    for i in 0..nfields { put_varint(mut s.insert.record.bytes, out_codes[i]) }
+    for i in 0..nfields {
+        let c = if identity { out_codes[i] } else { fd_slot_code(slots, out_codes, rowid_code, i) }
+        put_varint(mut s.insert.record.bytes, c)
+    }
     if slots.len == 0 {
         for i in 0..nfields { fa_put(args[i], out_codes[i], defaults, values, fields, owned, mut s.insert.record.bytes) }
     } else if identity {
@@ -1049,12 +1033,14 @@ priv fn fast_append_fields(mut s: Session, cat: Catalog, fast: FastInsert, plan:
     } else {
         for i in 0..nfields {
             match slots[i] {
-                .Column(col) => fa_put(args[col.raw], out_codes[i], defaults, values, fields, owned, mut s.insert.record.bytes)
+                .Column(col) => fa_put(args[col.raw], out_codes[col.raw], defaults, values, fields, owned, mut s.insert.record.bytes)
                 .NullAlias => ()
                 .Rowid => tr_put_int(mut s.insert.record.bytes, id, tr_int_width(rowid_code))
             }
         }
     }
+    if !fd_checks_pass_record(t, rules.checks.view_of(), s.insert.record.bytes.view_of(), id,
+                              live_sql(s.pager), mut s.exec.decode.right, mut s.exec.decode.bytes) { return false }
     let none_sets: [FastSet; 0] = []
     let tracked = fd_tracked(s.facts, fast.table, none_sets, true)
     if tracked {

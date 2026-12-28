@@ -1,0 +1,107 @@
+namespace bsqlite
+
+// One row, two possible tokens, and one optional savepoint. The visible
+// posting mask must match the content after every edit and rollback.
+@derive(Copy, Eq, Hash, Show)
+priv struct DocState {
+    priv content: u64 = 0, priv postings: u64 = 0, priv saved: Option<u64> = .None,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum DocEdit { Insert, Update, Delete, Save, Revert, Release }
+@derive(Copy, Eq, Show)
+priv enum DocFault { Sound, KeepOld, SkipUndo }
+@derive(Copy)
+priv struct DocSpec { priv fault: DocFault }
+
+impl verify.Named<DocEdit> for DocSpec {
+    fn action_name(_m: Self, a: DocEdit) -> str { "$a" }
+}
+
+impl verify.Model<DocState, DocEdit> for DocSpec {
+    fn init(_m: Self, mut out: Vec<DocState>) { out.push(DocState {}) }
+    fn actions(_m: Self, s: DocState, mut out: Vec<DocEdit>) {
+        if s.content == 0 { out.push(.Insert) }
+        else { out.push(.Update); out.push(.Delete) }
+        if s.saved is .None { out.push(.Save) }
+        else { out.push(.Revert); out.push(.Release) }
+    }
+    fn step(m: Self, s: DocState, a: DocEdit) -> Option<DocState> {
+        let next = s
+        match a {
+            .Insert => next.content = 1,
+            .Update => next.content = 3 - s.content,
+            .Delete => next.content = 0,
+            .Save => next.saved = .Some(s.content),
+            .Revert => next.content = s.saved ?? 0,
+            .Release => next.saved = .None,
+        }
+        next.postings = next.content
+        if m.fault == .KeepOld && a == .Update { next.postings |= s.postings }
+        if m.fault == .SkipUndo && a == .Revert { next.postings = s.postings }
+        .Some(next)
+    }
+    fn check(_m: Self, s: DocState, mut broken: Vec<verify.FailureId>) {
+        if s.content != s.postings {
+            broken.push(verify.FailureId.invariant("fts", .Custom("postings")))
+        }
+    }
+}
+
+priv struct DocSut { priv trace: Vec<DocEdit> = [], priv state: DocState = DocState {} }
+
+priv fn visible_doc(mut db: Database) -> u64 needs { std.sys.Fs } fails { Error } {
+    connection_int(mut db, "SELECT coalesce(sum(CASE a WHEN 'alpha' THEN 1 WHEN 'beta' THEN 2 ELSE 4 END),0) FROM f")?.to_u64()
+}
+
+priv fn replay_doc(trace: [DocEdit]) -> DocState needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_memory_rw()?
+    defer Database.close(move db)
+    let _ = db.exec("CREATE VIRTUAL TABLE f USING fts5(a)")?
+    let saved = false
+    for a in trace {
+        let sql = match a {
+            .Insert => "INSERT INTO f(rowid,a) VALUES(1,'alpha')",
+            .Update => "UPDATE f SET a=CASE a WHEN 'alpha' THEN 'beta' ELSE 'alpha' END",
+            .Delete => "DELETE FROM f WHERE rowid=1",
+            .Save => { saved = true; "SAVEPOINT sp" },
+            .Revert => "ROLLBACK TO sp",
+            .Release => { saved = false; "RELEASE sp" },
+        }
+        let _ = db.exec(sql)?
+    }
+    let content = visible_doc(mut db)?
+    let alpha = fts5_row_count(mut db, "SELECT rowid FROM f WHERE f MATCH 'alpha'")?
+    let beta = fts5_row_count(mut db, "SELECT rowid FROM f WHERE f MATCH 'beta'")?
+    let snapshot: Option<u64> = if saved {
+        let _ = db.exec("ROLLBACK TO sp")?
+        .Some(visible_doc(mut db)?)
+    } else { .None }
+    DocState { content, postings: alpha + 2 * beta, saved: snapshot }
+}
+
+impl verify.Sut<DocState, DocEdit> for DocSut {
+    fn reset(mut sut: Self) { sut.trace.clear(); sut.state = DocState {} }
+    fn apply(mut sut: Self, a: DocEdit) fails { verify.Refused } {
+        sut.trace.push(a)
+        provide { std.sys.MemFs } {
+            sut.state = replay_doc(sut.trace) catch { _ => fail verify.Refused {} }
+        }
+    }
+    fn observe(sut: Self) -> DocState { sut.state }
+}
+
+priv fn doc_gate(fault: DocFault) -> verify.BreakVerdict {
+    let sp = verify.spec<DocSpec, DocState, DocEdit>(DocSpec { fault })
+    verify.breaks("$fault", sp.try_explore(.{}).verdict, op: .Some("fts"))
+}
+
+test "FTS5 content and tombstones conform across savepoint transitions" {
+    let sp = verify.spec<DocSpec, DocState, DocEdit>(DocSpec { fault: .Sound })
+    let found = sp.try_explore(.{ name: "fts", deadlock: true })
+    found.verdict.assert_proved()
+    assert found.verdict is .Proved { stats: .Graph { states: 12, edges: 41, .. } }
+    let sut = DocSut {}
+    sp.conform(found.space, mut sut, .{ name: "fts" })
+    verify.assert_all_break([doc_gate(.KeepOld), doc_gate(.SkipUndo)])
+}

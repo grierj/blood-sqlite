@@ -1,0 +1,83 @@
+namespace bsqlite
+
+test "read-only metadata parses valid ON CONFLICT clauses while writes reject them" {
+    let key = default_hash_key()
+    for clause in ["ROLLBACK", "ABORT", "FAIL", "IGNORE", "REPLACE"] {
+        let sql = "CREATE TABLE a(k TEXT UNIQUE ON CONFLICT $clause, v BLOB)"
+        let def = read_table_with_key(sql, key)?
+        assert def.autos.len() == 1
+        assert def.autos[0].name == "sqlite_autoindex_a_1"
+        assert def.autos[0].layout.keys.len() == 1
+        if clause == "ABORT" {
+            assert (try write_table(sql)) is .Ok(_)
+        } else {
+            assert (try write_table(sql)) is .Err(.Unsupported)
+            assert (try write_table_with_key_mode(sql, key, .DeferUnsupported)) is
+                .Err(.Unsupported)
+        }
+    }
+    // Table-level UNIQUE, NOT NULL, CHECK, and WITHOUT ROWID with ON CONFLICT.
+    let multi = read_table_with_key(
+        "CREATE TABLE m(a INT NOT NULL ON CONFLICT IGNORE, b TEXT, UNIQUE(a, b) ON CONFLICT FAIL)",
+        key,
+    )?
+    assert multi.autos.len() == 1
+    assert multi.autos[0].layout.keys.len() == 2
+    let wr_a = "CREATE TABLE w(k TEXT PRIMARY KEY ON CONFLICT REPLACE, "
+    let wr_b = "u INT UNIQUE ON CONFLICT IGNORE) WITHOUT ROWID"
+    let wr_sql = "$wr_a$wr_b"
+    let wr = read_table_with_key(wr_sql, key)?
+    assert wr.primary.len() == 1
+    assert wr.autos.len() == 1
+    assert wr.autos[0].name == "sqlite_autoindex_w_2"
+    let chk = read_table_with_key(
+        "CREATE TABLE c(k TEXT UNIQUE, CHECK(k != '') ON CONFLICT REPLACE)",
+        key,
+    )?
+    assert chk.autos.len() == 1
+    // Invalid or truncated ON CONFLICT clauses fail with Sql in both modes.
+    for bad in [
+        "CREATE TABLE b(k TEXT UNIQUE ON CONFLICT BOGUS)",
+        "CREATE TABLE b(k TEXT UNIQUE ON CONFLICT)",
+        "CREATE TABLE b(k TEXT UNIQUE ON DELETE)",
+    ] {
+        assert (try read_table_with_key(bad, key)) is .Err(.Sql)
+        assert (try write_table(bad)) is .Err(.Sql)
+    }
+}
+
+test "DROP removes only matching ANALYZE rows and rolls them back with the schema" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !b8_has_stock() { return }
+        let tmp = std.r#test.TempDir.with_prefix("stat-drop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.r#test.TempDir.path(tmp)}/analyze.db"
+        let _ = b8_stock(path, "CREATE TABLE t(k); CREATE INDEX ix ON t(k); INSERT INTO t VALUES(1);
+            CREATE TABLE other(k); INSERT INTO other VALUES(2); ANALYZE;
+            INSERT INTO sqlite_stat1 VALUES('t',NULL,'1'),('T','IX','1 1')")?
+        let db = Database.open_writer(path, "")?
+        defer Database.close(move db)
+        let _ = db.exec("SAVEPOINT sp; DROP INDEX ix")?
+        assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat1 WHERE tbl='t'")? == 1
+        let _ = db.exec("ROLLBACK TO sp; RELEASE sp")?
+        assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat1 WHERE tbl='t'")? == 2
+        let _ = db.exec("DROP TABLE t")?
+        assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat1 WHERE tbl='t'")? == 0
+        assert connection_int(mut db, "SELECT count(*) FROM sqlite_stat1")? == 2
+    }
+}
+
+test "reader resolves stock autoindexes with ON CONFLICT and WITHOUT ROWID" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !b8_has_stock() { return }
+        let tmp = std.r#test.TempDir.with_prefix("read-conflict")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.r#test.TempDir.path(tmp)}/meta.db"
+        let _ = b8_stock(path, "CREATE TABLE w(k TEXT PRIMARY KEY ON CONFLICT REPLACE,
+            u INT UNIQUE ON CONFLICT IGNORE) WITHOUT ROWID; INSERT INTO w VALUES('x',42)")?
+        let db = Database.open(path)?
+        defer Database.close(move db)
+        assert connection_int(mut db, "SELECT u FROM w INDEXED BY sqlite_autoindex_w_2 WHERE u=42")? == 42
+        assert connection_int(mut db, "SELECT count(*) FROM pragma_index_info('sqlite_autoindex_w_2')")? == 1
+    }
+}

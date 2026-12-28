@@ -323,40 +323,6 @@ priv fn check_trigger_command(sql: str) fails { Error } {
 /// ALTER does not rewrite trigger SQL. Inspect parsed sources and mutation
 /// targets so column names, aliases, comments and literals cannot block DDL.
 priv fn check_alter_triggers(cat: Catalog, table: str) fails { Error } {
-    let .Some(objects) = cat.objects else { fail Error.Corrupt }
-    for rule in objects.triggers {
-        if name_eq(rule.owner, table) { fail Error.Unsupported }
-        if !rule.guard.is_empty() {
-            let p = Parser { b: rule.guard, toks: trigger_tokens(rule.guard)?, params: [], pos: 0,
-                syntax: .StoredRead, slots: .Some(SlotSource { uses: [], base: .None }) }
-            let q = empty_query()
-            let _ = parse_expr(mut p, mut q, 0)?
-            end_statement(p)?
-            check_trigger_sources(q, table)?
-        }
-        for sql in rule.body {
-            let step = trigger_syntax(sql, .StoredRead)?
-            if name_eq(step.table, table) { fail Error.Unsupported }
-            check_trigger_sources(step.arena, table)?
-        }
-    }
-}
-
-priv fn check_trigger_sources(q: Query, table: str) fails { Error } {
-    let statements = 0u64
-    for cte in q.ctes {
-        check_read_sources(cte.sql, cte.base, .Stored, 0, mut statements, table)?
-    }
-    for arm in q.arms {
-        check_read_sources(arm.sql, arm.base, .Stored, 0, mut statements, table)?
-    }
-    for src in q.sources {
-        if name_eq(src.name, table) { fail Error.Unsupported }
-        if !src.sql.is_empty() {
-            check_read_sources(src.sql, src.base, .Stored, 0, mut statements, table)?
-        }
-    }
-    for sub in q.subqueries {
-        check_read_sources(sub.sql, sub.base, .Stored, 0, mut statements, table)?
-    }
+    if cat.objects is .None { fail Error.Corrupt }
+    if triggers_may_reference(cat, table)? { fail Error.Unsupported }
 }

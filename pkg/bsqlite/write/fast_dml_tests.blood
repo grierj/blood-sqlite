@@ -2072,6 +2072,7 @@ test "fast WrInsert and Upsert plan selection and direct execution" {
         let _ = db.exec("CREATE TABLE ipk(id INTEGER PRIMARY KEY, v INT, tag TEXT); CREATE TABLE uq(id INT PRIMARY KEY, v INT, tag TEXT); CREATE TABLE puq(id INT, v INT); CREATE UNIQUE INDEX ix_puq ON puq(id) WHERE id > 0")?
         let _ = db.exec("CREATE TABLE ai(id INTEGER PRIMARY KEY AUTOINCREMENT, v INT); CREATE TABLE ck(k TEXT PRIMARY KEY, v INT CHECK(v > 0)) WITHOUT ROWID; CREATE TABLE gen(k TEXT PRIMARY KEY, v INT, g INT AS (v * 2)) WITHOUT ROWID")?
         let _ = db.exec("CREATE TABLE tr(k TEXT PRIMARY KEY, v INT) WITHOUT ROWID; CREATE TABLE lg(x INT); CREATE TRIGGER tr_i AFTER INSERT ON tr BEGIN INSERT INTO lg VALUES(new.v); END")?
+        assert fd_kind(mut db, "INSERT INTO ck VALUES(?1, ?2)")? == 5
         assert fd_kind(mut db, "INSERT INTO wr(k, v, pad) VALUES(?1, ?2, ?3)")? == 5
         assert fd_kind(mut db, "INSERT OR IGNORE INTO wr VALUES(?1, ?2, ?3)")? == 5
         assert fd_kind(mut db, "INSERT INTO wr2 VALUES(?1, ?2, ?3, ?4)")? == 5
@@ -2087,7 +2088,6 @@ test "fast WrInsert and Upsert plan selection and direct execution" {
             "INSERT INTO wr VALUES(?1, ?2, ?3) RETURNING k",
             "INSERT INTO wr VALUES(?1, ?2, ?3), ('b', 1, 'x')",
             "INSERT INTO wr VALUES(?1, ?2 + 1, ?3)",
-            "INSERT INTO ck VALUES(?1, ?2)",
             "INSERT INTO gen(k, v) VALUES(?1, ?2)",
             "INSERT INTO ai VALUES(?1, ?2) ON CONFLICT(id) DO NOTHING",
             "INSERT INTO puq VALUES(?1, ?2) ON CONFLICT(id) WHERE id > 0 DO NOTHING",
@@ -3247,7 +3247,7 @@ priv fn fd_set_row_raw(mut db: Database, table: str, rowid: i64, raw: [u8]) need
     commit_session(mut db.session)?
 }
 
-test "fast UpdateChecked preserves REAL affinity coercions, negative sqlite_sequence, and REAL CHECK bailout" {
+test "fast UpdateChecked preserves REAL affinity coercions, negative sqlite_sequence, and REAL CHECK evaluation" {
     provide { std.sys.MemFs } {
         let db = Database.open_writer("/uc_r2_sem", "")?
         defer Database.close(move db)
@@ -3403,9 +3403,9 @@ test "fast UpdateChecked preserves REAL affinity coercions, negative sqlite_sequ
         assert fd_is(fd_text(mut db, "SELECT id || ':' || v FROM aud3")?, b"1:20")
         assert fd_is(fd_text(mut db, "SELECT seq || '' FROM sqlite_sequence WHERE name = 'aud3'")?, b"1")
 
-        // 4. REAL-affinity column in CHECK bails out of FastUpdateChecked.
+        // 4. REAL-affinity checks use the complete encoded row.
         let _ = db.exec("CREATE TABLE src4(id INTEGER PRIMARY KEY, r REAL CHECK(r >= 0), v INT);")?
-        assert fd_kind(mut db, "UPDATE src4 SET v = ?1 WHERE id = ?2")? == 0
+        assert fd_kind(mut db, "UPDATE src4 SET v = ?1 WHERE id = ?2")? == 7
         assert fd_ok(mut db)?
     }
 }

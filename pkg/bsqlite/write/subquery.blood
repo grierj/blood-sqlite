@@ -735,3 +735,98 @@ priv fn collect_deferred_targets(mut p: Pager, cat: Catalog, table: TableId, ali
         at = advance(mut p, primary, mut c, mut e.decode)?
     }
 }
+
+/// Mark `q.args[base..base + count]` reachable in `seen`, returning `false` on
+/// an out-of-bounds slice or `mark_expr_reach` failure.
+priv fn mark_args_reach(q: Query, base: u64, count: u64, mut seen: Vec<bool>) -> bool {
+    if !expr_args_in_bounds(q.args.len(), base, count) { return false }
+    for k in 0..count {
+        if !mark_expr_reach(q, q.args[base + k], 0, mut seen) { return false }
+    }
+    true
+}
+
+/// Whether `e` is a statically non-NULL literal (parameters are `.Extension`
+/// and unprepared subquery targets are `.Lit(.Null)`).
+priv fn is_non_null_lit(q: Query, e: ExprId) -> bool {
+    let idx = e.raw.to_u64()
+    if idx >= q.exprs.len() { return false }
+    let kind = q.exprs[idx].kind
+    (kind is .Lit(v) && !(v is .Null)) || kind is .Truth
+}
+
+/// Whether any subquery in `q` is reachable from an operand that SQLite may
+/// short-circuit (matching `sub_needed_in_expr_mode`, plus NULL-skipping binary
+/// ops and singleton `IN` lists). Fails closed on out-of-bounds slices or
+/// expression depth overflow.
+priv fn has_lazy_subquery(q: Query) -> bool {
+    if q.subqueries.len() == 0 { return false }
+    let n = q.exprs.len()
+    let seen = Vec.filled(n, false)
+    for i in 0..n {
+        let ok = match q.exprs[i].kind {
+            // SQLite can reorder a non-subquery operand ahead of a subquery
+            // operand in AND/OR, so either side may be skipped.
+            .And(a, b) | .Or(a, b) =>
+                mark_expr_reach(q, a, 0, mut seen) && mark_expr_reach(q, b, 0, mut seen),
+            // SQLite 3.54+ skips a subquery operand of a NULL-propagating
+            // binary op when the opposite operand evaluates to NULL.
+            .Bin(x) => x.op == CMP_IS || x.op == CMP_IS_NOT ||
+                x.op == OP_ARROW || x.op == OP_ARROW2 ||
+                ((is_non_null_lit(q, x.lhs) || mark_expr_reach(q, x.rhs, 0, mut seen)) &&
+                    (is_non_null_lit(q, x.rhs) || mark_expr_reach(q, x.lhs, 0, mut seen))),
+            // Condition-context BETWEEN skips `hi` when `operand < lo` (or NULL).
+            .Between(x) => mark_expr_reach(q, x.hi, 0, mut seen),
+            .InList(x) => if x.count == 0 {
+                mark_expr_reach(q, x.operand, 0, mut seen)
+            } else if x.count == 1 {
+                let base = x.first.to_u64()
+                expr_args_in_bounds(q.args.len(), base, 1) &&
+                    (is_non_null_lit(q, q.args[base]) ||
+                        mark_expr_reach(q, x.operand, 0, mut seen))
+            } else {
+                mark_args_reach(q, x.first.to_u64() + 1, x.count.to_u64() - 1, mut seen)
+            },
+            .Call(x) => match x.func {
+                .SearchedCase | .If | .Coalesce => x.count <= 1 ||
+                    mark_args_reach(q, x.first.to_u64() + 1, x.count.to_u64() - 1, mut seen),
+                .SimpleCase => x.count <= 2 ||
+                    mark_args_reach(q, x.first.to_u64() + 2, x.count.to_u64() - 2, mut seen),
+                .Abs | .Length | .Octets | .TypeOf | .Lower | .Upper | .Hex |
+                .NullIf | .Cast | .Char | .BitNot | .Least | .Greatest |
+                .Core | .Date | .Json | .Math => true,
+            },
+            .SetTest(st) => match st.kind {
+                .RowListCmp | .RowListBetween | .RowCase | .RowSubCmp |
+                .RowSubBetween | .RowSubCase | .RowScalar | .RowListIn(_, 0) =>
+                    match set_test_children(q, st) {
+                        .Some((base, cnt, _)) => mark_args_reach(q, base, cnt, mut seen),
+                        .None => false,
+                    },
+                .RowListIn | .RowSubIn | .In | .SelfIn | .Exists |
+                .Scalar | .RowHold | .DeferredErr => true,
+            },
+            .Lit | .Extension | .Col | .Rowid | .Star | .Neg | .Not |
+            .CmpCol | .IsNull | .Like | .Alias | .Truth | .Positive |
+            .Agg | .Win | .Name => true,
+        }
+        if !ok { return true }
+    }
+    for sub in q.subqueries {
+        // Unguarded 1-column SELECT * pairs use row_pair == 2 without ExprKind.Bin.
+        if sub.row_pair == 2 && sub.row_op != 0 &&
+            sub.row_op != CMP_IS && sub.row_op != CMP_IS_NOT {
+            return true
+        }
+        if sub.row_count >= 2 && sub.row_pair == 0 && sub.row_op != 0 {
+            if !mark_args_reach(q, sub.row_first.to_u64(), sub_arg_count(sub), mut seen) {
+                return true
+            }
+        }
+    }
+    for sub in q.subqueries {
+        let tid = sub.target.raw.to_u64()
+        if tid >= n || seen[tid] { return true }
+    }
+    false
+}
