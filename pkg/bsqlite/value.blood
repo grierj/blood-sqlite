@@ -23,13 +23,7 @@ priv fn contains_ci(text: [u8], needle: str) -> bool {
     if text.len < needle.len { return false }
     let start: u64 = 0
     while start + needle.len <= text.len {
-        let hit: bool = true
-        let i: u64 = 0
-        while i < needle.len {
-            if std.text.ascii_upper(text[start + i]) != std.text.ascii_upper(needle.byte(i)) { hit = false; break }
-            i += 1
-        }
-        if hit { return true }
+        if std.bytes.eq_ignore_ascii_case(text, start, start + needle.len, needle) { return true }
         start += 1
     }
     false

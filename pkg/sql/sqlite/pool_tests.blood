@@ -1,21 +1,14 @@
 /// Pool configuration, snapshot isolation and writer handoff regressions.
-namespace sql.sqlite
+namespace bsqlite.sql
 
-priv shareable service ItemCount {
-    fn count() -> i64 fails { sql.Error }
-}
-
-priv layer CountItems: ItemCount needs { sql.Db } {
-    fn count() -> i64 fails { sql.Error } {
-        sql.scalar<i64>("SELECT count(*) FROM a", [])?
-    }
-}
-
-test "shareable worker layers can use Db and distinguish unsupported SQL from usage" {
-    provide { std.sys.Clock.Fixed, Memory, CountItems } {
+test "scoped fork shares Db and unsupported SQL maps to Usage" {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, Memory } {
         sql.exec_script("CREATE TABLE a(k INT); INSERT INTO a VALUES(1)")?
-        assert ItemCount.count()? == 1
-        assert err_of(try db_query("SELECT json_group_array(k) FROM a", [])) == .Some(.Unsupported)
+        scope {
+            let count = fork { sql.scalar<i64>("SELECT count(*) FROM a", [])? }
+            assert std.tasks.Task.join(move count) == .Ok(1)
+        }
+        assert err_of(try db_query("SELECT json_group_array(k) FROM a", [])) == .Some(.Usage)
         assert err_of(try db_query("SELECT k FROM a WHERE k = ?", [])) == .Some(.Usage)
     }
 }

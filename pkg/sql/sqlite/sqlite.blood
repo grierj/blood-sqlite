@@ -1,5 +1,5 @@
-/// SQLite-specific peer service (`Sqlite`) provided alongside `sql.Db` by all `sql.sqlite` layers.
-namespace sql.sqlite
+/// SQLite-specific peer service (`Sqlite`) provided alongside `sql.Db` by all `bsqlite.sql` layers.
+namespace bsqlite.sql
 
 /// WAL checkpoint mode accepted by `Sqlite.wal_checkpoint_mode`.
 @derive(Copy, Eq, Show)
@@ -22,7 +22,7 @@ pub struct CheckpointStatus {
 
 /// SQLite-specific peer capability service backed directly by `pkg/bsqlite` on the pool's writer.
 ///
-/// Provided alongside `sql.Db` by every `sql.sqlite` layer (`Open`, `Memory`, `MemoryWith`).
+/// Provided alongside `sql.Db` by every `bsqlite.sql` layer (`Open`, `Memory`, `MemoryWith`).
 /// `last_insert_rowid` and `changes` read from the caller's active writer transaction when invoked inside
 /// `sql.tx` or `Db.begin` on the same job (on legacy 256-byte TLS hosts where `std.tasks.job_id()`
 /// is `0`, in-transaction calls fall back to writer checkout and fail `sql.Error.Busy`), and acquire
@@ -31,12 +31,12 @@ pub struct CheckpointStatus {
 /// call them outside an open `sql.tx` or `Db.begin` transaction to avoid `sql.Error.Busy`.
 pub shareable service Sqlite {
     /// Read a single-row, single-integer `PRAGMA <name>` on the writer connection.
-    /// Invalid names fail with `sql.Error.Usage` and unknown pragmas with `sql.Error.Unsupported`.
+    /// Invalid names and unknown pragmas fail with `sql.Error.Usage`.
     /// Fails with `sql.Error.NotFound` on 0 rows and `sql.Error.Decode` on non-integer or !=1 cell.
     fn pragma_i64(name: str) -> i64 fails { sql.Error }
 
     /// Read a single-row, single-text `PRAGMA <name>` on the writer connection.
-    /// Invalid names fail with `sql.Error.Usage` and unknown pragmas with `sql.Error.Unsupported`.
+    /// Invalid names and unknown pragmas fail with `sql.Error.Usage`.
     /// Fails with `sql.Error.NotFound` on 0 rows and `sql.Error.Decode` on non-text or !=1 cell.
     fn pragma_str(name: str) -> str fails { sql.Error }
 

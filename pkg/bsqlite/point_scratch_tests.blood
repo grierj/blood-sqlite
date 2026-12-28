@@ -12,9 +12,9 @@ test "a warm rowid seek allocates only the owned projection and column metadata"
         defer Database.close(move db)
         let sql = "SELECT c AS amount FROM t WHERE a=?"
         let _ = db.query_params(sql, [OwnedVal.Int(1)])?
-        let _ = db.query_params(sql, [OwnedVal.Int(2)])?
-        // Hold a read transaction so MemFs per-statement stat/lock allocations stay outside the seek count.
+        // Hold a pinned read transaction so MemFs per-statement stat/lock allocations stay outside the seek count.
         let _ = db.exec("BEGIN")?
+        let _ = db.query_params(sql, [OwnedVal.Int(2)])?
         let start = std.perf.heap_allocs()
         let hit = db.query_params(sql, [OwnedVal.Int(-3)])?
         let allocs = std.perf.heap_allocs() - start

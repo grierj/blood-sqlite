@@ -31,11 +31,11 @@ db.set_clock_wall_ns(std.sys.Clock.wall().ns)
 ```
 
 - `'localtime'` is UTC unless you call `db.set_zone_offset_s`.
-- [`sql.sqlite`](../sql/sqlite/README.md), `execute_script_stdio` and the command-line tool set the clock for you, in UTC. A script keeps the time it started.
+- [`bsqlite.sql`](../sql/sqlite/README.md), `execute_script_stdio` and the command-line tool set the clock for you, in UTC. A script keeps the time it started.
 - `execute_script` and `execute_script_in` always use the stopped clock.
 - From C, `bsqlite_set_real_clock(db, 1)` turns on the current time, in UTC. `bsqlite_set_clock_ns` sets a fixed time and time-zone offset. Use that one in Wasm, where the clock otherwise stays stopped.
 
-`Database.open` stays a reader. Writers use `open_rw(path)` or `open_writer(path, scratch)`; existing files must pass writer admission. `exec` discards output, returns the final `Outcome`, stops at first error, and does not roll back at end of input (close does). `write_tsv_params` writes bound queries. After a failed publish, close and reopen; never assume the commit is absent. Typed SQL: [pkg/sql](../sql/README.md), [pkg/sql/sqlite](../sql/sqlite/README.md); script helpers: `execute_script`, `execute_script_in`, `execute_script_stdio`, `execute_script_stdio_trusted`.
+`Database.open` stays a reader. Writers use `open_rw(path)` or `open_writer(path, scratch)`; existing files must pass writer admission. `exec` discards output, returns the final `Outcome`, stops at first error, and does not roll back at end of input (close does). `write_tsv_params` writes bound queries. After a failed publish, close and reopen; never assume the commit is absent. Typed SQL: Blood's built-in `sql` package and [pkg/sql/sqlite](../sql/sqlite/README.md); script helpers: `execute_script`, `execute_script_in`, `execute_script_stdio`, `execute_script_stdio_trusted`.
 
 `Outcome.plan_index` is the name of the secondary index used by the final access path, or `.None` for a table scan. The planner can use a partial index when the query includes every conjunct of its predicate. If an automatic probe reaches its rowid budget, the planner can try up to three other indexes before scanning the table.
 
@@ -77,4 +77,4 @@ On POSIX a read-only batch runs while SQLite commits and checkpoints in WAL mode
 
 ## Related packages
 
-See [sql.sqlite](../sql/sqlite/README.md) for the typed SQL adapter and [the project overview](../../README.md) for installation. The Blood-side C/Wasm FFI entry points remain in `pkg/bsqlite/ffi/`, while the native C compatibility shim (`compat/`) and external oracle scripts live in [upstream Blood](https://github.com/anomalyco/blood/tree/eb15346d291b45817df527904f02d94c310f8772/pkg/bsqlite).
+See [bsqlite.sql](../sql/sqlite/README.md) for the typed SQL adapter and [the project overview](../../README.md) for installation. The Blood-side C/Wasm FFI entry points remain in `pkg/bsqlite/ffi/`, while the native C compatibility shim (`compat/`) and external oracle scripts live in [upstream Blood](https://github.com/anomalyco/blood/tree/eb15346d291b45817df527904f02d94c310f8772/pkg/bsqlite).

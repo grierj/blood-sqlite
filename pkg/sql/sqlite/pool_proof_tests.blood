@@ -1,4 +1,4 @@
-namespace sql.sqlite
+namespace bsqlite.sql
 
 // Client 0 starts a checkout or transaction. Two other clients can repeatedly
 // queue, time out, and rejoin, including while a granted turn is in flight.
@@ -303,7 +303,11 @@ priv fn pool_apply(p: Pool, mut clients: PoolClients, a: PoolAction) needs { std
                 .Deferred => pool_begin(p, .Deferred)?,
                 .Immediate => pool_begin(p, .Immediate)?,
                 .ReadOnly => pool_begin(p, .ReadOnly)?,
-                .Rebuild => pool_begin_with(p, .Immediate, true)?,
+                .Rebuild => {
+                    let (id, prior) = pool_begin_with_foreign_keys(p, .Off)?
+                    if prior != .On { fail sql.Error.Internal }
+                    id
+                },
                 _ => fail sql.Error.Internal,
             }
             // Deferred and immediate are not distinguished on ActiveTx.
@@ -345,7 +349,7 @@ priv fn pool_apply(p: Pool, mut clients: PoolClients, a: PoolAction) needs { std
             for mode in [sql.TxMode.Deferred, .Immediate, .ReadOnly] {
                 if !((try pool_begin(p, mode)) is .Err(.Transaction)) { fail sql.Error.Internal }
             }
-            if !((try pool_begin_with(p, .Immediate, true)) is .Err(.Transaction)) { fail sql.Error.Internal }
+            if !((try pool_begin_with_foreign_keys(p, .Off)) is .Err(.Transaction)) { fail sql.Error.Internal }
         },
     }
 }
@@ -355,7 +359,7 @@ priv fn observe_conn(mut conn: Conn, active: bool, mut seen: PoolState) needs { 
         fail sql.Error.Internal
     }
     if !active && conn.read_only { fail sql.Error.Internal }
-    seen.rebuild = conn.rebuild
+    seen.rebuild = conn.restore_fk is .Restore(.On)
     let (rows, _) = run_stmt(mut conn.body[0].db, "PRAGMA foreign_keys", [], .Rows, false)?
     seen.fk = decode_scalar_i64_rows(rows)? == 1
 }
@@ -366,7 +370,7 @@ priv fn observe_writer(p: Pool, mut clients: PoolClients, mut seen: PoolState) n
         .Some(tx) => {
             defer put_active(p.active, .Some(move tx))
             if tx.id != clients.tx || tx.id == 0 || tx.poisoned || !clients.held.is_empty_linear() { fail sql.Error.Internal }
-            seen.writer = if tx.conn.read_only { .ReadOnly } else if tx.conn.rebuild { .Rebuild }
+            seen.writer = if tx.conn.read_only { .ReadOnly } else if tx.conn.restore_fk is .Restore(.On) { .Rebuild }
                 else if clients.immediate { .Immediate } else { .Deferred }
             observe_conn(mut tx.conn, true, mut seen)?
         },
@@ -398,7 +402,7 @@ priv fn observe_readers(p: Pool, clients: PoolClients) -> u64 needs { std.sys.Fs
             },
             .Some(tx) => {
                 defer put_active(slots[i].active, .Some(move tx))
-                if tx.id != id || id == 0 || tx.poisoned || !tx.conn.read_only || tx.conn.rebuild
+                if tx.id != id || id == 0 || tx.poisoned || !tx.conn.read_only || !(tx.conn.restore_fk is .Default)
                     || tx.conn.reader != .Some(i) || !tx.conn.body[0].db.is_in_transaction()
                     || active.contains(id) || !clients.readers.contains(id) || clients.tx == id { fail sql.Error.Internal }
                 active.push(id)

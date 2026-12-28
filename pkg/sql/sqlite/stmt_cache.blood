@@ -1,5 +1,5 @@
 /// Bounded per-connection LRU prepared-statement cache over reusable `bsqlite.Statement` handles.
-namespace sql.sqlite
+namespace bsqlite.sql
 
 /// Default maximum number of cached prepared statements retained per SQLite connection.
 pub const DEFAULT_STMT_CACHE_CAP: u64 = 64u64
@@ -44,7 +44,7 @@ priv linear struct Conn {
     priv body: Vec<ConnBody>,
     priv reader: Option<u64> = .None,
     priv read_only: bool = false,
-    priv rebuild: bool = false,
+    priv restore_fk: ForeignKeysLease = .Default,
 }
 
 priv fn stmt_cache_new(cap: u64) -> StmtCache {

@@ -155,7 +155,7 @@ test "wal shm map: another package can read a borrowed map but cannot project ei
         wr_copy_sources("$repo/pkg/bsqlite", "$ws/pkg/bsqlite")?
         std.sys.write_text("$ws/pkg/bsqlite/package.blood", "Package { name: \"bsqlite\", caps: [.Clock, .Fs, .Stdio] }\n")?
         std.sys.write_text("$ws/workspace.blood", "Workspace { members: [\"pkg/bsqlite\", \"caller\"] }\n")?
-        std.sys.write_text("$ws/caller/package.blood", "Package { name: \"caller\", caps: [] }\n")?
+        std.sys.write_text("$ws/caller/package.blood", "Package { name: \"caller\", caps: [.Clock, .Fs, .Stdio], deps: [Dep { name: \"bsqlite\", caps: [.Clock, .Fs, .Stdio] }] }\n")?
         // Claiming bsqlite's namespace must not grant the other package access.
         std.sys.write_text("$ws/caller/main.blood", """
 namespace bsqlite

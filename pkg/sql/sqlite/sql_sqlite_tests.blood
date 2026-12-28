@@ -1,5 +1,5 @@
 /// End-to-end and unit tests for `pkg/sql/sqlite`.
-namespace sql.sqlite
+namespace bsqlite.sql
 
 @derive(Eq, Show, sql.Row)
 priv struct Todo {
@@ -174,7 +174,7 @@ priv fn check_error_and_mode_zero_alloc() -> bool {
         && map_bs_error(.IntegerOverflow) == .Decode
         && map_bs_error(.Transaction) == .Transaction
         && map_bs_error(.Usage) == .Usage
-        && map_bs_error(.Unsupported) == .Unsupported
+        && map_bs_error(.Unsupported) == .Usage
         && map_bs_error(.Ambiguous) == .Usage
         && map_bs_error(.Truncated) == .Internal
         && map_bs_error(.Corrupt) == .Internal
@@ -206,10 +206,10 @@ test "Pool satisfies Portable and Shareable and error mapping is zero-alloc" {
     assert_portable_shareable<Pool>()
     assert_portable_shareable<OpenOptions>()
     assert check_error_and_mode_zero_alloc()
-    assert ascii_eq_lower("WAL", "wal")
-    assert ascii_eq_lower("wal", "wal")
-    assert !ascii_eq_lower("delete", "wal")
-    assert !ascii_eq_lower("wall", "wal")
+    assert std.text.eq_ignore_ascii_case("WAL", "wal")
+    assert std.text.eq_ignore_ascii_case("wal", "wal")
+    assert !std.text.eq_ignore_ascii_case("delete", "wal")
+    assert !std.text.eq_ignore_ascii_case("wall", "wal")
 }
 
 test "missing schema names are Usage while a missing row is NotFound" {
@@ -1198,7 +1198,7 @@ priv fn run_batch_in_tx(tx_id: u64, title: str) -> Vec<sql.BatchOut> needs { sql
     }
 }
 
-test "sql.sqlite rejects Val.Ext with Usage across operations and stays usable" {
+test "bsqlite.sql rejects Val.Ext with Usage across operations and stays usable" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs } {
         provide { Memory } {
             setup_todos()?
@@ -1225,7 +1225,7 @@ test "sql.sqlite rejects Val.Ext with Usage across operations and stays usable" 
     }
 }
 
-test "sql.sqlite run_batch handles empty, mixed, short-circuit, tx, dangling tx, pool readers, and poison" {
+test "bsqlite.sql run_batch handles empty, mixed, short-circuit, tx, dangling tx, pool readers, and poison" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs } {
         provide { Memory } {
             setup_todos()?
@@ -1379,7 +1379,7 @@ test "Sqlite peer service provides begin_immediate, pragmas, rowid, changes, and
 
             assert err_of(try Sqlite.pragma_i64("encoding")) == .Some(sql.Error.Decode)
             assert err_of(try Sqlite.pragma_str("user_version")) == .Some(sql.Error.Decode)
-            assert err_of(try Sqlite.pragma_i64("no_such_pragma")) == .Some(sql.Error.Unsupported)
+            assert err_of(try Sqlite.pragma_i64("no_such_pragma")) == .Some(sql.Error.Usage)
             assert err_of(try Sqlite.pragma_i64("bad; pragma")) == .Some(sql.Error.Usage)
             assert err_of(try Sqlite.pragma_str("bad.name")) == .Some(sql.Error.Usage)
             assert err_of(try Sqlite.pragma_exec("")) == .Some(sql.Error.Usage)
@@ -1409,7 +1409,7 @@ test "Sqlite peer service provides begin_immediate, pragmas, rowid, changes, and
         defer remove_wal_test_dir(dir)
         let db_path = std.path.join(dir, "ckpt.db")
         provide { Open(db_path, .{}) } {
-            assert ascii_eq_lower(Sqlite.pragma_str("journal_mode")?, "wal")
+            assert std.text.eq_ignore_ascii_case(Sqlite.pragma_str("journal_mode")?, "wal")
             setup_todos()?
             let _ = insert_todo("wal-row", 1i64)?
             let p = Sqlite.wal_checkpoint()?
@@ -1892,7 +1892,7 @@ test "sql.savepoint works end-to-end on real SQLite with commit, rollback, and n
     }
 }
 
-test "sql.sqlite maps constraint subcodes across Memory and SqlitePool without staleness" {
+test "bsqlite.sql maps constraint subcodes across Memory and SqlitePool without staleness" {
     provide { std.sys.Clock.Fixed, Memory } {
         sql.exec_script("""
             CREATE TABLE p(id INTEGER PRIMARY KEY, u TEXT UNIQUE, nn INT NOT NULL, ck INT CHECK(ck > 0));
@@ -2784,7 +2784,7 @@ test "Sqlite.last_insert_rowid and changes enforce poison, close, and concurrent
     }
 }
 
-test "full disk through sql.sqlite maps to Error.Internal, not Error.Connection" {
+test "full disk through bsqlite.sql maps to Error.Internal, not Error.Connection" {
     provide { std.sys.Clock.Fixed } {
         provide { std.sim.SimDisk } {
             provide { std.sys.SimFs } {
@@ -2927,12 +2927,21 @@ test "SQLite rebuild reserves the writer until rollback and rejects partial susp
             let m = sql.Migration { version: 1, name: "partial", up: up.clone() }
             assert (try sql.migrate([m])) is .Err(sql.Error.Usage)
         }
-        assert (try sql.scalar<i64>("SELECT count(*) FROM schema_migrations", [])) is .Err(sql.Error.Usage)
-        let id = sql.Db.begin_sqlite_rebuild()?
+        assert sql.scalar<i64>("SELECT count(*) FROM schema_migrations", [])? == 0
+        let (id, prior) = sql.Db.begin_with_foreign_keys(.Off)?
+        assert prior == .On
         assert (try sql.exec("CREATE TABLE unrelated(id INT)", [])) is .Err(sql.Error.Busy)
         assert (try Sqlite.pragma_i64("foreign_keys")) is .Err(sql.Error.Busy)
         sql.Db.rollback(id)?
         assert Sqlite.pragma_i64("foreign_keys")? == 1
+        // Prior OFF is preserved across toggling ON and back.
+        Sqlite.pragma_exec("foreign_keys = OFF")?
+        let (id2, prior2) = sql.Db.begin_with_foreign_keys(.On)?
+        assert prior2 == .Off
+        assert decode_scalar_i64_rows(db_tx_query(id2, "PRAGMA foreign_keys", [])?)? == 1
+        sql.Db.commit(id2)?
+        assert Sqlite.pragma_i64("foreign_keys")? == 0
+        Sqlite.pragma_exec("foreign_keys = ON")?
     }
 }
 
@@ -2947,11 +2956,14 @@ test "SQLite rebuild restores enforcement after middleware interrupts the migrat
         assert_parent_links()?
         assert sql.scalar<i64>("SELECT count(*) FROM parent", [])? == 2
         provide { sql.ReadOnly } {
-            assert (try sql.Db.begin_sqlite_rebuild()) is .Err(sql.Error.Usage)
+            assert (try sql.Db.begin_with_foreign_keys(.Off)) is .Err(sql.Error.Usage)
         }
         let id = sql.Db.begin(.Immediate)?
         provide { sql.InTx(id) } {
-            assert (try sql.Db.begin_sqlite_rebuild()) is .Err(sql.Error.Unsupported)
+            assert (try sql.Db.begin_with_foreign_keys(.Off)) is .Err(sql.Error.Transaction)
+            let (sp, prior) = sql.Db.begin_with_foreign_keys(.On)?
+            assert prior == .On
+            sql.Db.commit(sp)?
         }
         sql.Db.rollback(id)?
     }

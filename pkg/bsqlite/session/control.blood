@@ -821,12 +821,7 @@ priv fn ctl_at_end(b: [u8], at: u64) -> bool {
 
 @inline
 priv fn ctl_word_eq(b: [u8], start: u64, end: u64, upper_word: str) -> bool {
-    let n = end - start
-    if n != upper_word.len { return false }
-    for i in 0..n {
-        if std.text.ascii_upper(b[start + i]) != upper_word.byte(i) { return false }
-    }
-    true
+    std.bytes.eq_ignore_ascii_case(b, start, end, upper_word)
 }
 
 @inline

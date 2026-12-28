@@ -1,5 +1,5 @@
-/// Clock-stamping regression tests for `sql.sqlite`.
-namespace sql.sqlite
+/// Clock-stamping regression tests for `bsqlite.sql`.
+namespace bsqlite.sql
 
 priv fn first_text(rows: sql.Rows) -> str {
     assert rows.items.len() == 1u64
@@ -7,7 +7,7 @@ priv fn first_text(rows: sql.Rows) -> str {
     s.clone()
 }
 
-test "sql.sqlite stamps CURRENT_TIMESTAMP and datetime('now') from std.sys.Clock" {
+test "bsqlite.sql stamps CURRENT_TIMESTAMP and datetime('now') from std.sys.Clock" {
     // Clock.Fixed always yields Unix epoch (1970-01-01 00:00:00), never bsqlite's 2026-12-15 fallback.
     provide { std.sys.Clock.Fixed, Memory } {
         sql.exec_script("CREATE TABLE ev(id INTEGER PRIMARY KEY, ts TEXT DEFAULT CURRENT_TIMESTAMP)")?
@@ -118,7 +118,7 @@ test "sql.sqlite stamps CURRENT_TIMESTAMP and datetime('now') from std.sys.Clock
     }
 }
 
-test "sql.sqlite.Open stamps writer and reopened WAL reader connections from std.sys.Clock" {
+test "bsqlite.sql.Open stamps writer and reopened WAL reader connections from std.sys.Clock" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
         let dir = std.r#test.TempDir.with_prefix("sql-sqlite-clock")?
         defer std.r#test.TempDir.close_quiet(move dir)

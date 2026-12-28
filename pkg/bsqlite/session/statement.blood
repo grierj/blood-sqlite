@@ -234,13 +234,8 @@ priv fn tok_span(t: Token) -> StrSpan { StrSpan { off: t.off.to_u32(), len: t.le
 
 @inline
 priv fn span_eq_ci(b: [u8], sp: StrSpan, s: str) -> bool {
-    let len = sp.len.to_u64()
-    if len != s.len { return false }
     let off = sp.off.to_u64()
-    for i in 0..len {
-        if std.text.ascii_upper(b[off + i]) != std.text.ascii_upper(s.byte(i)) { return false }
-    }
-    true
+    std.bytes.eq_ignore_ascii_case(b, off, off + sp.len.to_u64(), s)
 }
 
 @inline

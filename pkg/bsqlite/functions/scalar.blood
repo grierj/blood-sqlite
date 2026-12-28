@@ -739,14 +739,6 @@ priv fn val_real_whole(v: Val, buf: Buf) -> Option<f64> {
     .Some(real_of(parse_numeric(val_bytes(v, buf), true)?))
 }
 
-priv fn wrap_add_i64(a: i64, b: i64) -> i64 {
-    a.to_u64().wrapping_add(b.to_u64()).to_i64()
-}
-
-priv fn wrap_sub_i64(a: i64, b: i64) -> i64 {
-    a.to_u64().wrapping_sub(b.to_u64()).to_i64()
-}
-
 priv fn push_bounded(mut out: std.bytes.Bytes, chunk: [u8]) fails { Error } {
     if chunk.len > MAX_BUFFERED_RECORD || out.len() > MAX_BUFFERED_RECORD - chunk.len {
         fail Error.ResourceLimit
@@ -772,13 +764,13 @@ priv fn eval_substr(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.B
     let mut_p2: i64 = if args.len > 2 { integer_value(z, buf) } else { n + 1 }
     let neg_p2: bool = mut_p2 < 0
     if mut_p1 < 0 {
-        mut_p1 = wrap_add_i64(mut_p1, n)
+        mut_p1 = mut_p1.wrapping_add(n)
         if mut_p1 < 0 {
             if args.len > 2 {
                 if neg_p2 {
                     mut_p2 = 0
                 } else {
-                    mut_p2 = wrap_add_i64(mut_p2, mut_p1)
+                    mut_p2 = mut_p2.wrapping_add(mut_p1)
                     if mut_p2 < 0 { mut_p2 = 0 }
                 }
             }
@@ -790,12 +782,12 @@ priv fn eval_substr(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.B
         mut_p2 -= 1
     }
     if neg_p2 {
-        mut_p1 = wrap_add_i64(mut_p1, mut_p2)
+        mut_p1 = mut_p1.wrapping_add(mut_p2)
         if mut_p1 < 0 {
-            mut_p2 = wrap_sub_i64(mut_p2, mut_p1)
+            mut_p2 = mut_p2.wrapping_sub(mut_p1)
             mut_p1 = 0
         }
-        mut_p2 = wrap_sub_i64(0, mut_p2)
+        mut_p2 = 0i64.wrapping_sub(mut_p2)
     }
     if mut_p1 < 0 { mut_p1 = 0 }
     if mut_p1 > n { mut_p1 = n }

@@ -621,18 +621,6 @@ priv fn ss_source(b: [u8]) -> Token {
     t
 }
 
-/// ASCII case-insensitive prefix test on raw bytes.
-priv fn ss_prefix_ci(b: [u8], word: str) -> bool {
-    let w: [u8] = word
-    if b.len < w.len { return false }
-    for i in 0..w.len {
-        let c = b[i]
-        let lower = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
-        if lower != w[i] { return false }
-    }
-    true
-}
-
 /// The VALUES skeleton is the header through VALUES plus the conflict/RETURNING
 /// tail for streamed tuples. A nested read retains the full SQL as its key.
 priv fn ss_write_insert_key(b: [u8], mut key: std.bytes.Bytes) -> bool {

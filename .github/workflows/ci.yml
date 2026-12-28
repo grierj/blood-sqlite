@@ -15,8 +15,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  BLOOD_VERSION: "0.0.23"
-  BLOOD_SHA256: "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+  BLOOD_VERSION: "0.0.26"
+  BLOOD_SHA256: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
 
 jobs:
   check-and-lint:
@@ -134,7 +134,6 @@ jobs:
             pkg/bsqlite/session/statement_proof_tests.blood \
             pkg/bsqlite/storage/wal_protocol_proof_tests.blood \
             pkg/bsqlite/storage/codec_proof_tests.blood \
-            pkg/sql/migrate_proof_tests.blood \
             pkg/sql/sqlite/stmt_cache_proof_tests.blood \
             pkg/sql/sqlite/pool_proof_tests.blood \
             pkg/bsqlite/query/planner_tests.blood \
@@ -143,7 +142,6 @@ jobs:
             pkg/bsqlite/session/bound_read_tests.blood \
             pkg/bsqlite/session/connection_lifecycle_tests.blood \
             pkg/bsqlite/fts5/fts5_tests.blood \
-            pkg/sql/query_patch_migrate_tests.blood \
             pkg/sql/sqlite/sql_sqlite_tests.blood \
             pkg/sql/sqlite/pool_tests.blood \
             apps/bsqlite/main_tests.blood

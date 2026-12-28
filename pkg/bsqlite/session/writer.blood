@@ -1011,7 +1011,7 @@ priv fn ss_index_tree(cat: Catalog, ii: u64) -> TreeId fails { Error } {
 priv fn ss_create_target(name: str, same_kind: Option<u64>, other_kind: Option<u64>, optional: bool) fails { Error } {
     // Reserved before existence, as stock: compare raw bytes, since a UTF-8
     // name need not have a character boundary at byte 7.
-    if ss_prefix_ci(std.bytes.of_str(name), "sqlite_") { fail Error.Unsupported }
+    if admit_prefix(name, "sqlite_") { fail Error.Unsupported }
     if same_kind is .Some {
         if optional { return }
         fail Error.Constraint

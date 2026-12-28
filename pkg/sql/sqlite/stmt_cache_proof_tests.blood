@@ -1,4 +1,4 @@
-namespace sql.sqlite
+namespace bsqlite.sql
 
 // Keys 1..3 collide. Key 4 shares SQL with key 1 but has a different ID.
 priv fn cache_id(k: u64) -> u64 { if k == 4 { 42 } else { 99 } }

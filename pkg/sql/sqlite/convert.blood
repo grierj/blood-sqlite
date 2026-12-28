@@ -1,5 +1,5 @@
 /// Direct value, error, and prepared-statement conversions between `pkg/sql` and `pkg/bsqlite`.
-namespace sql.sqlite
+namespace bsqlite.sql
 
 priv const MAX_PARAMS: u64 = sql.Dialect.Sqlite.caps().max_bind_params
 
@@ -17,7 +17,7 @@ priv fn map_bs_error(e: bsqlite.Error) -> sql.Error {
         .IntegerOverflow => .Decode,
         .Transaction => .Transaction,
         .Usage => .Usage,
-        .Unsupported => .Unsupported,
+        .Unsupported => .Usage,
         .Ambiguous => .Usage,
         .Truncated => .Internal,
         .Corrupt => .Internal,
@@ -229,14 +229,6 @@ priv fn run_exec_script(mut db: bsqlite.Database, script: str) needs { std.sys.F
     }
 }
 
-priv fn ascii_eq_lower(s: str, lower: str) -> bool {
-    if s.len() != lower.len() { return false }
-    for i in 0u64..s.len() {
-        if std.text.ascii_lower(s.byte(i)) != lower.byte(i) { return false }
-    }
-    true
-}
-
 priv fn is_ascii_space(b: u8) -> bool {
     b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8
 }
@@ -260,13 +252,7 @@ priv fn validate_pragma_expr(expr: str) fails { sql.Error } {
         if b == 0u8 || b == 59u8 { fail sql.Error.Usage }
     }
     if n - start >= 7u64 && is_ascii_space(expr.byte(start + 6u64)) {
-        let p0 = std.text.ascii_lower(expr.byte(start))
-        let p1 = std.text.ascii_lower(expr.byte(start + 1u64))
-        let p2 = std.text.ascii_lower(expr.byte(start + 2u64))
-        let p3 = std.text.ascii_lower(expr.byte(start + 3u64))
-        let p4 = std.text.ascii_lower(expr.byte(start + 4u64))
-        let p5 = std.text.ascii_lower(expr.byte(start + 5u64))
-        if p0 == 112u8 && p1 == 114u8 && p2 == 97u8 && p3 == 103u8 && p4 == 109u8 && p5 == 97u8 {
+        if std.bytes.eq_ignore_ascii_case(expr, start, start + 6u64, "pragma") {
             fail sql.Error.Usage
         }
     }
