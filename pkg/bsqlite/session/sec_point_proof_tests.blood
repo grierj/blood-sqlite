@@ -1,0 +1,665 @@
+namespace bsqlite
+
+// Formal verification and differential parity suite for single-column
+// secondary-index point lookups (`FastSecPoint`) and clean in-memory PK
+// point lookups (`seek_memory_rowid_hinted`).
+
+@derive(Copy, Eq, Hash, Show)
+priv enum SecModelPhase { Ready, Row, Done }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum SecBindKind { Missing, Single, Dup, NullVal, CaseFold }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum SecAction {
+    Bind(SecBindKind),
+    Step,
+    Reset,
+    FlipStale,
+}
+
+@derive(Copy, Eq, Show)
+priv enum SecFault {
+    Sound,
+    SkipUntrustedVerify,
+    DropDuplicates,
+    NullMatchesNull,
+    CaseSensitiveNoCase,
+    StaleResetBuffer,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct SecState {
+    priv phase: SecModelPhase = .Ready,
+    priv bound: SecBindKind = .NullVal,
+    priv stale: bool = false,
+    priv yielded: u8 = 0,
+    priv pending: u8 = 0,
+    priv leaked_stale: bool = false,
+    priv wrong_count: bool = false,
+    priv null_matched: bool = false,
+    priv invalid: bool = false,
+}
+
+@derive(Copy)
+priv struct SecSpec {
+    priv nocase: bool,
+    priv fault: SecFault = .Sound,
+}
+
+impl verify.Named<SecAction> for SecSpec {
+    fn action_name(_m: Self, a: SecAction) -> str { "$a" }
+}
+
+/// Oracle row count for a table containing:
+///   row 1: 'alpha'  (when `stale == true`, table row 1 is patched to 'omega' while index keeps 'alpha')
+///   row 2: 'dup'
+///   row 3: 'DUP'    (matches 'dup' only under NOCASE; under BINARY only row 2 matches 'dup', row 3 matches 'DUP')
+///   row 4: 'dup'
+///   row 5: NULL
+priv fn sec_oracle_count(nocase: bool, bound: SecBindKind, stale: bool) -> u8 {
+    match bound {
+        .Missing | .NullVal => 0u8,
+        .Single => if stale { 0u8 } else { 1u8 },
+        .Dup => if nocase { 3u8 } else { 2u8 },
+        .CaseFold => if nocase { 3u8 } else { 1u8 },
+    }
+}
+
+impl verify.Model<SecState, SecAction> for SecSpec {
+    fn init(_m: Self, mut out: Vec<SecState>) {
+        out.push(SecState {})
+    }
+
+    fn actions(_m: Self, s: SecState, mut out: Vec<SecAction>) {
+        if s.phase == .Ready {
+            out.push(.Bind(.Missing))
+            out.push(.Bind(.Single))
+            out.push(.Bind(.Dup))
+            out.push(.Bind(.NullVal))
+            out.push(.Bind(.CaseFold))
+            out.push(.FlipStale)
+        }
+        out.push(.Step)
+        out.push(.Reset)
+    }
+
+    fn step(m: Self, s: SecState, a: SecAction) -> Option<SecState> {
+        let t = SecState { ..s }
+        match a {
+            .Bind(bk) => {
+                if s.phase != .Ready { return .None }
+                t.bound = bk
+                .Some(t)
+            }
+            .FlipStale => {
+                if s.phase != .Ready { return .None }
+                t.stale = !s.stale
+                .Some(t)
+            }
+            .Reset => {
+                t.phase = .Ready
+                t.yielded = 0u8
+                if m.fault != .StaleResetBuffer { t.pending = 0u8 }
+                .Some(t)
+            }
+            .Step => {
+                if s.phase == .Done { return .Some(t) }
+                if s.phase == .Ready {
+                    let expected = sec_oracle_count(m.nocase, s.bound, s.stale)
+                    let actual = if m.fault == .StaleResetBuffer && s.pending > 0u8 {
+                        s.pending
+                    } else if m.fault == .SkipUntrustedVerify && s.bound == .Single && s.stale {
+                        t.leaked_stale = true
+                        1u8
+                    } else if m.fault == .NullMatchesNull && s.bound == .NullVal {
+                        t.null_matched = true
+                        1u8
+                    } else if m.fault == .CaseSensitiveNoCase && m.nocase && s.bound == .CaseFold {
+                        1u8
+                    } else if m.fault == .DropDuplicates && expected > 1u8 {
+                        1u8
+                    } else {
+                        expected
+                    }
+                    if actual != expected { t.wrong_count = true }
+                    if actual == 0u8 {
+                        t.phase = .Done
+                        t.yielded = 0u8
+                        t.pending = 0u8
+                    } else {
+                        t.phase = .Row
+                        t.yielded = 1u8
+                        t.pending = actual - 1u8
+                    }
+                    return .Some(t)
+                }
+                // phase == .Row
+                if s.pending == 0u8 {
+                    t.phase = .Done
+                } else {
+                    t.phase = .Row
+                    t.yielded = s.yielded + 1u8
+                    t.pending = s.pending - 1u8
+                }
+                .Some(t)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: SecState, mut broken: Vec<verify.FailureId>) {
+        if s.leaked_stale {
+            broken.push(verify.FailureId.invariant("sec_point", .Custom("untrusted_stale")))
+        }
+        if s.null_matched {
+            broken.push(verify.FailureId.invariant("sec_point", .Custom("null_semantics")))
+        }
+        if s.wrong_count {
+            broken.push(verify.FailureId.invariant("sec_point", .Custom("row_parity")))
+        }
+        if s.phase == .Ready && s.pending != 0u8 {
+            broken.push(verify.FailureId.invariant("sec_point", .Custom("reset_buffer")))
+        }
+        if s.invalid {
+            broken.push(verify.FailureId.invariant("sec_point", .Custom("sut_invalid")))
+        }
+    }
+}
+
+priv struct SecSut {
+    priv nocase: bool,
+    priv trace: Vec<SecAction> = [],
+    priv state: SecState = SecState {},
+    priv observed: Map<Vec<SecAction>, SecState> = Map.new(),
+}
+
+priv fn sec_bind_val(bk: SecBindKind) -> OwnedVal {
+    match bk {
+        .Missing => .Text(own_bytes(b"zzz_miss")),
+        .Single => .Text(own_bytes(b"alpha")),
+        .Dup => .Text(own_bytes(b"dup")),
+        .NullVal => .Null,
+        .CaseFold => .Text(own_bytes(b"DUP")),
+    }
+}
+
+priv fn sec_make_db(path: str, nocase: bool, stale: bool) needs { std.sys.Fs } fails { Error } {
+    let coll = if nocase { "COLLATE NOCASE" } else { "COLLATE BINARY" }
+    {
+        let w = Database.open_writer(path, "")?
+        defer Database.close(move w)
+        let _ = w.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT $coll, v INT);
+            CREATE INDEX ix_k ON t(k);
+            INSERT INTO t VALUES (1, 'alpha', 10), (2, 'dup', 20), (3, 'DUP', 30), (4, 'dup', 40), (5, NULL, 50);")?
+    }
+    if stale {
+        let root = jp_table_root(path, "t")?
+        let img = std.sys.Fs.read(path) catch { _ => fail Error.Io }
+        let leaves: Vec<u32> = []
+        jp_collect_table_leaves(img.view_of(), root, mut leaves)?
+        // Patch table row 1 'alpha' -> 'alphz' without updating ix_k.
+        assert jp_patch_in_pages(mut img, leaves.view_of(), b"alpha", 4, 'z') == 1
+        std.sys.Fs.write(path, img) catch { _ => fail Error.Io }
+    }
+}
+
+priv fn sec_replay(nocase: bool, trace: [SecAction]) -> SecState needs { std.sys.Fs } fails { Error } {
+    sec_make_db("/sp_clean.db", nocase, false)?
+    sec_make_db("/sp_stale.db", nocase, true)?
+    let db_clean = Database.open("/sp_clean.db")?
+    defer Database.close(move db_clean)
+    let db_stale = Database.open("/sp_stale.db")?
+    defer Database.close(move db_stale)
+    let st_clean = db_clean.prepare("SELECT id, v FROM t WHERE k = ?1")?
+    defer test_close_statement(move st_clean, mut db_clean)
+    let st_stale = db_stale.prepare("SELECT id, v FROM t WHERE k = ?1")?
+    defer test_close_statement(move st_stale, mut db_stale)
+    if !(st_clean.plan.body is .SecPoint) || !(st_stale.plan.body is .SecPoint) {
+        return SecState { invalid: true }
+    }
+    let s = SecState {}
+    let cur_stale = false
+    for a in trace {
+        match a {
+            .FlipStale => {
+                cur_stale = !cur_stale
+                s.stale = cur_stale
+                let v = sec_bind_val(s.bound)
+                if cur_stale { st_stale.bind(1, v)? } else { st_clean.bind(1, v)? }
+            }
+            .Bind(bk) => {
+                s.bound = bk
+                let v = sec_bind_val(bk)
+                st_clean.bind(1, v)?
+                st_stale.bind(1, v)?
+            }
+            .Reset => {
+                if cur_stale { st_stale.reset(mut db_stale)? } else { st_clean.reset(mut db_clean)? }
+                s.phase = .Ready
+                s.yielded = 0u8
+                s.pending = 0u8
+            }
+            .Step => {
+                let expected = sec_oracle_count(nocase, s.bound, cur_stale)
+                let res = if cur_stale { st_stale.step(mut db_stale)? } else { st_clean.step(mut db_clean)? }
+                if s.phase == .Ready {
+                    if res is .Row {
+                        s.phase = .Row
+                        s.yielded = 1u8
+                        if expected == 0u8 { s.wrong_count = true; s.pending = 0u8 }
+                        else { s.pending = expected - 1u8 }
+                    } else {
+                        s.phase = .Done
+                        s.yielded = 0u8
+                        s.pending = 0u8
+                        if expected != 0u8 { s.wrong_count = true }
+                    }
+                } else if s.phase == .Row {
+                    if res is .Row {
+                        s.yielded += 1u8
+                        if s.pending == 0u8 { s.wrong_count = true } else { s.pending -= 1u8 }
+                    } else {
+                        s.phase = .Done
+                        if s.pending != 0u8 { s.wrong_count = true }
+                    }
+                } else {
+                    if !(res is .Done) { s.invalid = true }
+                }
+            }
+        }
+    }
+    // Verify active reader accounting matches phase.
+    let active_readers = if cur_stale { db_stale.active_readers } else { db_clean.active_readers }
+    if (s.phase == .Row) != (active_readers == 1u32) { s.invalid = true }
+    s
+}
+
+priv fn sec_replay_obs(mut sut: SecSut) -> bool {
+    if sut.observed.lookup(sut.trace) is .Some(st) { sut.state = st; return true }
+    provide { std.sys.MemFs } {
+        match try sec_replay(sut.nocase, sut.trace) {
+            .Ok(st) => {
+                sut.state = st
+                sut.observed.insert(sut.trace.clone(), st)
+                true
+            }
+            .Err(_) => { sut.state = SecState { invalid: true }; true }
+        }
+    }
+}
+
+impl verify.Sut<SecState, SecAction> for SecSut {
+    fn reset(mut sut: Self) {
+        sut.trace.clear()
+        let _ = sec_replay_obs(mut sut)
+    }
+
+    fn apply(mut sut: Self, a: SecAction) fails { verify.Refused } {
+        let can = match a {
+            .Bind(_) | .FlipStale => sut.state.phase == .Ready,
+            .Step | .Reset => true,
+        }
+        if !can { fail verify.Refused {} }
+        sut.trace.push(a)
+        let _ = sec_replay_obs(mut sut)
+    }
+
+    fn observe(sut: Self) -> SecState { sut.state }
+}
+
+priv fn prove_sec_model(nocase: bool) needs { std.test.Asserts } {
+    let sp = verify.spec<SecSpec, SecState, SecAction>(SecSpec { nocase })
+    let found = sp.try_explore(.{ name: "sec_point", deadlock: true })
+    found.verdict.assert_proved()
+    let sut = SecSut { nocase }
+    sp.conform(found.space, mut sut, .{ name: "sec_point nocase=$nocase" })
+}
+
+test "sec_point formal model and MemFs SUT conform for BINARY and NOCASE" {
+    prove_sec_model(false)
+    prove_sec_model(true)
+}
+
+priv fn sec_gate(nocase: bool, fault: SecFault, invariant: str) -> verify.BreakVerdict {
+    let sp = verify.spec<SecSpec, SecState, SecAction>(SecSpec { nocase, fault })
+    verify.breaks(invariant, sp.try_explore(.{}).verdict, op: .Some("sec_point"), kind: .Some(.Custom(invariant.clone())))
+}
+
+test "sec_point mutation gates catch stale leak, dropped dupes, NULL match, NOCASE bug, and reset leak" {
+    verify.assert_all_break([
+        sec_gate(false, .SkipUntrustedVerify, "untrusted_stale"),
+        sec_gate(false, .DropDuplicates, "row_parity"),
+        sec_gate(false, .NullMatchesNull, "null_semantics"),
+        sec_gate(true, .CaseSensitiveNoCase, "row_parity"),
+        sec_gate(false, .StaleResetBuffer, "reset_buffer"),
+    ])
+}
+
+priv fn sec_collect_stmt(mut db: Database, mut st: Statement, param: OwnedVal) -> Vec<Vec<OwnedVal>> needs { std.sys.Fs } fails { Error } {
+    st.bind(1, param)?
+    let out: Vec<Vec<OwnedVal>> = []
+    let ncols = st.column_count()
+    let run = try {
+        while st.step(mut db)? is .Row {
+            let row: Vec<OwnedVal> = Vec.with_capacity(ncols.to_u64())
+            for c in 0u32..ncols {
+                let cv: OwnedVal = match st.column(c)? {
+                    .Null => .Null,
+                    .Int(v) => .Int(v),
+                    .Real(r) => .Real(r),
+                    .Text(t) => .Text(own_bytes(t.view_of())),
+                    .Blob(b) => .Blob(own_bytes(b.view_of())),
+                }
+                row.push(move cv)
+            }
+            out.push(move row)
+        }
+    }
+    st.reset(mut db)?
+    if run is .Err(e) { fail e }
+    out
+}
+
+priv fn sec_check_vs_full_scan(mut db_fast: Database, mut db_slow: Database, sql: str,
+                               params: [OwnedVal], expect_sec: bool) needs { std.sys.Fs } fails { Error } {
+    let st_f = db_fast.prepare(sql)?
+    defer test_close_statement(move st_f, mut db_fast)
+    let st_s = db_slow.prepare(sql)?
+    defer test_close_statement(move st_s, mut db_slow)
+    assert (st_f.plan.body is .SecPoint) == expect_sec
+    assert !(st_s.plan.body is .SecPoint)
+    for p in params {
+        let lhs = sec_collect_stmt(mut db_fast, mut st_f, p)?
+        let rhs = sec_collect_stmt(mut db_slow, mut st_s, p)?
+        assert jc_rows_eq(lhs.view_of(), rhs.view_of())
+    }
+}
+
+test "sec_point differential parity across multi-leaf B-trees, ASC/DESC, UNIQUE/non-unique, duplicates, NULLs, affinity, and mid-scan mutation" {
+    provide { std.sys.MemFs } {
+        let schema = "PRAGMA page_size=512;
+            CREATE TABLE items(
+                id INTEGER PRIMARY KEY,
+                code TEXT,
+                ucode TEXT UNIQUE,
+                nc TEXT COLLATE NOCASE,
+                kint INT,
+                ukint INT UNIQUE,
+                val INT,
+                score REAL
+            );
+            CREATE INDEX ix_code_asc ON items(code);
+            CREATE INDEX ix_nc_desc ON items(nc DESC);
+            CREATE INDEX ix_kint_asc ON items(kint);
+            CREATE TABLE ditems(id INTEGER PRIMARY KEY, code TEXT, kint INT, v INT);
+            CREATE INDEX ix_dcode_desc ON ditems(code DESC);
+            CREATE INDEX ix_dkint_desc ON ditems(kint DESC);
+            CREATE TABLE empty_t(id INTEGER PRIMARY KEY, code TEXT, kint INT);
+            CREATE INDEX ix_ec ON empty_t(code);
+            CREATE INDEX ix_ek ON empty_t(kint);"
+
+        let fast = Database.open_memory_rw()?
+        defer Database.close(move fast)
+        let slow = Database.open_memory_rw()?
+        defer Database.close(move slow)
+        let _ = slow.exec("PRAGMA bsqlite_fast_paths = 0")?
+        let _ = fast.exec(schema)?
+        let _ = slow.exec(schema)?
+
+        // Seed 260 rows spanning dozens of 512-byte leaves and interior dividers,
+        // including multi-leaf duplicate clusters, NULLs, mixed-case NOCASE keys,
+        // short (3B), medium (4..7B), and long (8..16B) keys, plus numeric-looking text.
+        let ins1 = "BEGIN;"
+        for i in 1i64..=260 {
+            let code = if i >= 40 && i <= 65 { "'dup_span'" }
+                else if i == 10 || i == 11 { "NULL" }
+                else if i == 25 { "'12345'" }
+                else if i <= 9 { "'c${i}'" }
+                else if i <= 39 { "'k_${i}'" }
+                else { "'code_${10000 + i}'" }
+            let ucode = "'u_${10000 + i}'"
+            let nc = if i >= 70 && i <= 85 { if i % 2 == 0 { "'MixKey'" } else { "'mixkey'" } }
+                else if i == 12 { "NULL" }
+                else { "'Nc_${i}'" }
+            let kint = if i >= 100 && i <= 130 { "777" }
+                else if i == 13 || i == 14 { "NULL" }
+                else { "${i * 3}" }
+            let ukint = "${i * 10}"
+            let score = "${i}.25"
+            ins1.push("INSERT INTO items VALUES($i, $code, $ucode, $nc, $kint, $ukint, ${i * 7}, $score);")
+            ins1.push("INSERT INTO ditems VALUES($i, $code, $kint, ${i * 5});")
+        }
+        ins1.push("COMMIT;")
+        let _ = fast.exec(ins1)?
+        let _ = slow.exec(ins1)?
+
+        let text_params: Vec<OwnedVal> = [
+            .Text(own_bytes(b"c1")),
+            .Text(own_bytes(b"k_20")),
+            .Text(own_bytes(b"code_10001")),
+            .Text(own_bytes(b"code_10150")),
+            .Text(own_bytes(b"code_10260")),
+            .Text(own_bytes(b"dup_span")),
+            .Text(own_bytes(b"missing_low_0")),
+            .Text(own_bytes(b"code_99999")),
+            .Text(own_bytes(b"zzz_past_end")),
+            .Null,
+            .Text(own_bytes(b"12345")),
+            .Int(12345),
+            .Real(12345.0),
+            .Blob([0x63u8, 0x31u8]),
+            .Text(own_bytes(b"code_10200")),
+        ]
+        sec_check_vs_full_scan(mut fast, mut slow, "SELECT id, val, score FROM items WHERE code = ?1", text_params.view_of(), true)?
+        sec_check_vs_full_scan(mut fast, mut slow, "SELECT id, code FROM items WHERE code = ?1", text_params.view_of(), true)?
+        sec_check_vs_full_scan(mut fast, mut slow, "SELECT id, v FROM ditems WHERE code = ?1", text_params.view_of(), true)?
+        sec_check_vs_full_scan(mut fast, mut slow, "SELECT id, val FROM items WHERE ucode = ?1", [
+            .Text(own_bytes(b"u_10001")), .Text(own_bytes(b"u_10128")), .Text(own_bytes(b"u_10260")),
+            .Text(own_bytes(b"u_99999")), .Null,
+        ], true)?
+
+        // NOCASE DESC index with mixed case and multi-leaf duplicates.
+        let nc_params: Vec<OwnedVal> = [
+            .Text(own_bytes(b"MIXKEY")),
+            .Text(own_bytes(b"mixkey")),
+            .Text(own_bytes(b"nc_1")),
+            .Text(own_bytes(b"NC_260")),
+            .Text(own_bytes(b"no_such")),
+            .Null,
+        ]
+        sec_check_vs_full_scan(mut fast, mut slow, "SELECT id, nc, val FROM items WHERE nc = ?1", nc_params.view_of(), true)?
+
+        // INT ASC/DESC, UNIQUE/non-unique, NULL, and affinity coercion (.Real, .Text, .Blob).
+        let int_params: Vec<OwnedVal> = [
+            .Int(3), .Int(777), .Int(780), .Int(-5), .Int(999999), .Null,
+            .Real(777.0), .Real(777.5), .Text(own_bytes(b"777")), .Text(own_bytes(b"abc")), .Blob([1u8]),
+            .Int(600),
+        ]
+        sec_check_vs_full_scan(mut fast, mut slow, "SELECT id, val, score FROM items WHERE kint = ?1", int_params.view_of(), true)?
+        sec_check_vs_full_scan(mut fast, mut slow, "SELECT id, v FROM ditems WHERE kint = ?1", int_params.view_of(), true)?
+        sec_check_vs_full_scan(mut fast, mut slow, "SELECT id, val FROM items WHERE ukint = ?1", [
+            .Int(10), .Int(1300), .Int(2600), .Int(15), .Null,
+        ], true)?
+
+        // Empty table.
+        sec_check_vs_full_scan(mut fast, mut slow, "SELECT id, code FROM empty_t WHERE code = ?1", [
+            .Text(own_bytes(b"x")), .Null,
+        ], true)?
+        sec_check_vs_full_scan(mut fast, mut slow, "SELECT id FROM empty_t WHERE kint = ?1", [
+            .Int(1), .Null,
+        ], true)?
+
+        // Steady-state zero-alloc check on warm memory DB.
+        let st_z = fast.prepare("SELECT id, val, score FROM items WHERE code = ?1")?
+        defer test_close_statement(move st_z, mut fast)
+        assert st_z.plan.body is .SecPoint
+        for i in 100i64..110 {
+            st_z.bind_text(1, "code_${10000 + i}")?
+            while st_z.step(mut fast)? is .Row { let _ = st_z.column(1)? }
+            st_z.reset(mut fast)?
+        }
+        let a0 = std.perf.heap_allocs()
+        for i in 110i64..160 {
+            st_z.bind_text(1, "code_${10000 + i}")?
+            while st_z.step(mut fast)? is .Row { let _ = st_z.column(1)? }
+            st_z.reset(mut fast)?
+        }
+        assert std.perf.heap_allocs() - a0 == 0
+
+        // Mid-scan same-connection mutation while parked inside a duplicate run.
+        let st_m = fast.prepare("SELECT id, val FROM items WHERE code = ?1")?
+        defer test_close_statement(move st_m, mut fast)
+        assert st_m.plan.body is .SecPoint
+        st_m.bind_text(1, "dup_span")?
+        assert st_m.step(mut fast)? is .Row
+        let first_id = match st_m.column(0)? { .Int(v) => v, _ => -1i64 }
+        assert first_id == 40
+        // Insert a new row with higher id and delete row 41 while parked on row 40.
+        let _ = fast.exec("INSERT INTO items VALUES(300, 'dup_span', 'u_99300', 'nc300', 1, 99300, 999, 1.0); DELETE FROM items WHERE id = 41;")?
+        let rest_ids: Vec<i64> = []
+        while st_m.step(mut fast)? is .Row {
+            if st_m.column(0)? is .Int(v) { rest_ids.push(v) }
+        }
+        st_m.reset(mut fast)?
+        // Must have skipped deleted 41, continued at 42..=65, and seen newly inserted 300.
+        assert rest_ids.len() == 25 && rest_ids[0] == 42 && rest_ids[rest_ids.len() - 1] == 300
+    }
+}
+
+test "sec_point untrusted stale/dangling index rejection vs trusted covering table skip" {
+    provide { std.sys.MemFs } {
+        {
+            let w = Database.open_writer("/sp_sec.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, kb TEXT, kn TEXT COLLATE NOCASE, ki INT, v INT);
+                CREATE INDEX ix_kb ON t(kb);
+                CREATE INDEX ix_kn ON t(kn);
+                CREATE INDEX ix_ki ON t(ki);
+                INSERT INTO t VALUES
+                    (1, 'ztag1', 'MixOne', 4242, 11),
+                    (2, 'ztag1', 'mixone', 4242, 22),
+                    (3, 'ztag2', 'MixTwo', 5353, 33);")?
+        }
+        let t_root = jp_table_root("/sp_sec.db", "t")?
+        let img = std.sys.Fs.read("/sp_sec.db")?
+        let leaves: Vec<u32> = []
+        jp_collect_table_leaves(img.view_of(), t_root, mut leaves)?
+        // Patch row 1's kb 'ztag1'->'ztag9', kn 'MixOne'->'MixOn9', and ki 4242 (0x1092) -> 0x1093 (4243) in table only.
+        assert jp_patch_in_pages(mut img, leaves.view_of(), [0x7au8, 0x74u8, 0x61u8, 0x67u8, 0x31u8, 0x4du8], 4, 0x39u8) == 1
+        assert jp_patch_in_pages(mut img, leaves.view_of(), b"MixOne", 5, 0x39u8) == 1
+        assert jp_patch_in_pages(mut img, leaves.view_of(), [0x10u8, 0x92u8, 11u8], 1, 0x93u8) == 1
+        std.sys.Fs.write("/sp_sec_stale.db", img)?
+
+        // Untrusted open and open_writer MUST reject stale table rows even on covering projections!
+        for as_writer in [false, true] {
+            let db = if as_writer { Database.open_writer("/sp_sec_stale.db", "")? } else { Database.open("/sp_sec_stale.db")? }
+            defer Database.close(move db)
+            assert !db.session.trusted
+            let st_kb = db.prepare("SELECT id, kb FROM t WHERE kb = ?1")?
+            defer test_close_statement(move st_kb, mut db)
+            let st_kn = db.prepare("SELECT id, kn FROM t WHERE kn = ?1")?
+            defer test_close_statement(move st_kn, mut db)
+            let st_ki = db.prepare("SELECT id, ki FROM t WHERE ki = ?1")?
+            defer test_close_statement(move st_ki, mut db)
+            assert st_kb.plan.body is .SecPoint && st_kn.plan.body is .SecPoint && st_ki.plan.body is .SecPoint
+
+            let r_kb = sec_collect_stmt(mut db, mut st_kb, .Text(own_bytes(b"ztag1")))?
+            assert r_kb.len() == 1 && r_kb[0][0] is .Int(2)
+            let r_kn = sec_collect_stmt(mut db, mut st_kn, .Text(own_bytes(b"MIXONE")))?
+            assert r_kn.len() == 1 && r_kn[0][0] is .Int(2)
+            let r_ki = sec_collect_stmt(mut db, mut st_ki, .Int(4242))?
+            assert r_ki.len() == 1 && r_ki[0][0] is .Int(2)
+        }
+
+        // Trusted open on clean DB skips table fetch for covering projections (lower pager.requests)
+        // and preserves exact NOCASE stored casing from index.
+        {
+            let td = Database.open_writer_trusted("/sp_sec.db", "")?
+            defer Database.close(move td)
+            assert td.session.trusted
+            let st_cov = td.prepare("SELECT id, kn FROM t WHERE kn = ?1")?
+            defer test_close_statement(move st_cov, mut td)
+            let st_non = td.prepare("SELECT id, kn, v FROM t WHERE kn = ?1")?
+            defer test_close_statement(move st_non, mut td)
+            assert st_cov.plan.body is .SecPoint && st_non.plan.body is .SecPoint
+
+            let req0 = td.session.pager.requests
+            let rc = sec_collect_stmt(mut td, mut st_cov, .Text(own_bytes(b"mixtwo")))?
+            let cov_reqs = td.session.pager.requests - req0
+            assert rc.len() == 1 && rc[0][0] is .Int(3) && rc[0][1] is .Text(s) && s.view_of().eq(b"MixTwo")
+
+            let req1 = td.session.pager.requests
+            let rn = sec_collect_stmt(mut td, mut st_non, .Text(own_bytes(b"mixtwo")))?
+            let non_reqs = td.session.pager.requests - req1
+            assert rn.len() == 1 && rn[0][2] is .Int(33)
+            assert cov_reqs < non_reqs
+        }
+
+        // Dangling rowid in untrusted DB MUST fail Error.Corrupt.
+        {
+            let w = Database.open_writer("/sp_dang.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size=512; CREATE TABLE d(id INTEGER PRIMARY KEY, k TEXT, v INT); CREATE INDEX ix_dk ON d(k); INSERT INTO d VALUES(1, 'ghost', 7);")?
+        }
+        let d_root = jp_table_root("/sp_dang.db", "d")?
+        let d_img = std.sys.Fs.read("/sp_dang.db")?
+        // Empty the table root leaf (set cell count to 0) while leaving ix_dk pointing to rowid 1.
+        let t_off = (d_root.to_u64() - 1) * 512
+        h_put_be16(mut d_img, t_off + 3, 0u16)
+        h_put_be16(mut d_img, t_off + 5, 512u16)
+        std.sys.Fs.write("/sp_dang.db", d_img)?
+        {
+            let ro = Database.open("/sp_dang.db")?
+            defer Database.close(move ro)
+            let st = ro.prepare("SELECT id, v FROM d WHERE k = ?1")?
+            defer test_close_statement(move st, mut ro)
+            assert st.plan.body is .SecPoint
+            st.bind_text(1, "ghost")?
+            assert (try st.step(mut ro)) is .Err(.Corrupt)
+            let _ = try st.reset(mut ro)
+        }
+    }
+}
+
+test "pk_point in-memory direct path and leaf hint handle dense, sparse, misses, and mutations" {
+    provide { std.sys.MemFs } {
+        let fast = Database.open_memory_rw()?
+        defer Database.close(move fast)
+        let slow = Database.open_memory_rw()?
+        defer Database.close(move slow)
+        let _ = slow.exec("PRAGMA bsqlite_fast_paths = 0")?
+        let ddl = "PRAGMA page_size=512; CREATE TABLE p(id INTEGER PRIMARY KEY, val INT, score REAL, name TEXT); BEGIN;"
+        for i in 1i64..=300 {
+            ddl.push("INSERT INTO p VALUES($i, ${i * 11}, ${i}.5, 'nm_${i % 17}');")
+        }
+        ddl.push("COMMIT;")
+        let _ = fast.exec(ddl)?
+        let _ = slow.exec(ddl)?
+
+        let st_f = fast.prepare("SELECT id, val, score, name FROM p WHERE id = ?1")?
+        defer test_close_statement(move st_f, mut fast)
+        let st_s = slow.prepare("SELECT id, val, score, name FROM p WHERE id = ?1")?
+        defer test_close_statement(move st_s, mut slow)
+        assert st_f.plan.body is .Point
+
+        // Sequential same-leaf hits, cross-leaf jumps, misses, and NULLs.
+        let keys: Vec<OwnedVal> = [
+            .Int(1), .Int(2), .Int(3), .Int(250), .Int(251), .Int(150),
+            .Int(0), .Int(301), .Int(-10), .Null, .Text(own_bytes(b"42")), .Real(42.0),
+        ]
+        for k in keys {
+            let a = sec_collect_stmt(mut fast, mut st_f, k)?
+            let b = sec_collect_stmt(mut slow, mut st_s, k)?
+            assert jc_rows_eq(a.view_of(), b.view_of())
+        }
+
+        // Delete a row on the hinted leaf and verify the leaf hint invalidates cleanly.
+        let _ = fast.exec("DELETE FROM p WHERE id = 2; UPDATE p SET val = 9999 WHERE id = 3;")?
+        let _ = slow.exec("DELETE FROM p WHERE id = 2; UPDATE p SET val = 9999 WHERE id = 3;")?
+        for id in [1i64, 2i64, 3i64] {
+            let a = sec_collect_stmt(mut fast, mut st_f, .Int(id))?
+            let b = sec_collect_stmt(mut slow, mut st_s, .Int(id))?
+            assert jc_rows_eq(a.view_of(), b.view_of())
+        }
+    }
+}

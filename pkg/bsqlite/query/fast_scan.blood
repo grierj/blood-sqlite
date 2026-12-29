@@ -558,17 +558,54 @@ priv fn point_store_bytes(mut cells: Vec<OwnedVal>, k: u64, reuse: bool, src: [u
     cells.push(if is_text { .Text(move raw) } else { .Blob(move raw) })
 }
 
-@overflow(wrap)
-priv fn point_cells_fast(plan: FastPoint, payload: [u8], rowid: i64, mut cells: Vec<OwnedVal>) -> bool fails { Error } {
-    if plan.count > 8u64 || plan.need > 8u64 { return false }
-    let reuse = cells.len() == plan.count
+@inline(always) @overflow(wrap)
+priv fn point_emit_packed(fields: [PointField; 8], count: u64, payload: [u8], rowid: i64,
+                          fcount: u64, types: u64, offs: u64, mut cells: Vec<OwnedVal>) {
+    let reuse = cells.len() == count
     if !reuse && cells.len() != 0 { cells.clear() }
+    for k in 0..count {
+        match fields[k] {
+            .Rowid => point_store_val(mut cells, k, reuse, .Int(rowid)),
+            .Stored { slot, affinity } => {
+                if slot >= fcount {
+                    point_store_val(mut cells, k, reuse, .Null)
+                } else {
+                    let sh = slot << 3u64
+                    let st = ((types >> sh) & 0xffu64).to_u8()
+                    let off = (offs >> sh) & 0xffu64
+                    if st == 0u8 {
+                        point_store_val(mut cells, k, reuse, .Null)
+                    } else if st == 7u8 {
+                        let f = std.f64.from_bits(std.bytes.load_u64_be(payload, off))
+                        point_store_val(mut cells, k, reuse, if std.f64.is_nan(f) { .Null } else { .Real(f) })
+                    } else if st >= 12u8 {
+                        let w = (st - 12u8).to_u64() >> 1u64
+                        point_store_bytes(mut cells, k, reuse, payload[off..(off + w)], (st & 1u8) == 1u8)
+                    } else {
+                        let w = serial_width_1b(st)
+                        let v = page_int_inline(payload, off, st, w)
+                        point_store_val(mut cells, k, reuse, if affinity is .Real { .Real(v.to_f64()) } else { .Int(v) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Non-failing fast decode for 1-byte-header, 1-byte-serial-type local records
+/// with `count <= 8`, `need <= 8`. Never mutates `cells` when returning `false`.
+/// Since every 1-byte serial type has width `<= 57` bytes, total retained bytes
+/// across `<= 8` columns are at most 712 bytes (`<< MAX_RETAINED` / `MAX_BUFFERED_RECORD`).
+@overflow(wrap)
+priv fn point_cells_fast_noerr(plan: FastPoint, payload: [u8], rowid: i64, mut cells: Vec<OwnedVal>) -> bool {
+    if plan.count > 8u64 || plan.need > 8u64 { return false }
     if plan.need == 0u64 {
-        let bytes = 0u64
+        let reuse = cells.len() == plan.count
+        if !reuse && cells.len() != 0 { cells.clear() }
         for k in 0..plan.count {
             match plan.fields[k] {
-                .Rowid => { charge(mut bytes, 32u64)?; point_store_val(mut cells, k, reuse, .Int(rowid)) }
-                .Stored { slot: _, affinity: _ } => { charge(mut bytes, 32u64)?; point_store_val(mut cells, k, reuse, .Null) }
+                .Rowid => point_store_val(mut cells, k, reuse, .Int(rowid)),
+                .Stored { slot: _, affinity: _ } => point_store_val(mut cells, k, reuse, .Null),
             }
         }
         return true
@@ -579,6 +616,28 @@ priv fn point_cells_fast(plan: FastPoint, payload: [u8], rowid: i64, mut cells: 
     if hb < 2u8 || hb >= 0x80u8 { return false }
     let hlen = hb.to_u64()
     if hlen > plen { return false }
+    if plen < 256u64 {
+        let types = 0u64
+        let offs = 0u64
+        let at = 1u64
+        let boff = hlen
+        let fcount = 0u64
+        while at < hlen && fcount < plan.need {
+            let s = payload[at]
+            if s >= 0x80u8 || s == 10u8 || s == 11u8 { return false }
+            let w = fast_serial_len(s)
+            if w > plen - boff { return false }
+            let sh = fcount << 3u64
+            types |= s.to_u64() << sh
+            offs |= boff << sh
+            boff += w
+            at += 1u64
+            fcount += 1u64
+        }
+        if at == hlen && boff != plen { return false }
+        point_emit_packed(plan.fields, plan.count, payload, rowid, fcount, types, offs, mut cells)
+        return true
+    }
     let types = 0u64
     let offs = [0u32; 8]
     let at = 1u64
@@ -596,41 +655,40 @@ priv fn point_cells_fast(plan: FastPoint, payload: [u8], rowid: i64, mut cells: 
         fcount += 1u64
     }
     if at == hlen && boff != plen { return false }
-    let bytes = 0u64
-    let data = 0u64
+    let reuse = cells.len() == plan.count
+    if !reuse && cells.len() != 0 { cells.clear() }
     for k in 0..plan.count {
         match plan.fields[k] {
-            .Rowid => { charge(mut bytes, 32u64)?; point_store_val(mut cells, k, reuse, .Int(rowid)) }
+            .Rowid => point_store_val(mut cells, k, reuse, .Int(rowid)),
             .Stored { slot, affinity } => {
                 if slot >= fcount {
-                    charge(mut bytes, 32u64)?
                     point_store_val(mut cells, k, reuse, .Null)
                 } else {
                     let st = ((types >> (slot << 3u64)) & 0xffu64).to_u8()
                     let off = offs[slot].to_u64()
                     if st == 0u8 {
-                        charge(mut bytes, 32u64)?
                         point_store_val(mut cells, k, reuse, .Null)
                     } else if st == 7u8 {
                         let f = std.f64.from_bits(std.bytes.load_u64_be(payload, off))
-                        charge(mut bytes, 32u64)?
                         point_store_val(mut cells, k, reuse, if std.f64.is_nan(f) { .Null } else { .Real(f) })
                     } else if st >= 12u8 {
                         let w = (st - 12u8).to_u64() >> 1u64
-                        if w > MAX_BUFFERED_RECORD - data { fail Error.ResourceLimit }
-                        data += w
-                        charge(mut bytes, 32u64 + w)?
                         point_store_bytes(mut cells, k, reuse, payload[off..(off + w)], (st & 1u8) == 1u8)
                     } else {
                         let w = serial_width_1b(st)
                         let v = page_int_inline(payload, off, st, w)
-                        charge(mut bytes, 32u64)?
                         point_store_val(mut cells, k, reuse, if affinity is .Real { .Real(v.to_f64()) } else { .Int(v) })
                     }
                 }
             }
         }
     }
+    true
+}
+
+priv fn point_cells_fast(plan: FastPoint, payload: [u8], rowid: i64, mut cells: Vec<OwnedVal>) -> bool fails { Error } {
+    if !point_cells_fast_noerr(plan, payload, rowid, mut cells) { return false }
+    if cells.len() != plan.count { fail Error.Corrupt }
     true
 }
 
@@ -697,6 +755,994 @@ priv fn start_point(mut s: Session, plan: FastPoint, values: [OwnedVal], mut cel
             }
         }
     }
+}
+
+
+// ---- secondary-index point projections -----------------------------------------
+
+/// A bound `SELECT c1, ..., ck FROM t WHERE col = ?N` backed by a single-column
+/// non-partial secondary index on a plain rowid table. Valid only under the
+/// statement's schema stamp.
+priv struct FastSecPoint {
+    priv slot: u32,
+    priv table_root: u32,
+    priv idx_root: u32,
+    priv table: u64,
+    priv index: u64,
+    priv budget: u64,
+    priv count: u64,
+    priv need: u64,
+    priv proj_need: u64,
+    priv key_slot: u64,
+    priv key_aff: Affinity,
+    priv key_kind: SecKeyKind,
+    priv desc: bool,
+    priv unique: bool,
+    priv covering: bool,
+    priv field_is_key: u8,
+    priv fields: [PointField; 8],
+}
+
+@inline
+priv fn sec_index_root_current(p: Pager, schema: Schema, idx_root: u32, index: u64) -> bool {
+    idx_root >= 2 && idx_root.to_u64() <= page_count(p) &&
+        index < schema.indexes.len() && schema.indexes[index].root == idx_root
+}
+
+@derive(Copy, Eq)
+priv enum SecRowCheck { Matched, Stale, Fallback }
+
+/// Single-pass table record decode + optional untrusted key-column verification
+/// for `< 256`-byte, 1-byte-header, 1-byte-serial-type rows with `need <= 8`.
+/// Leaves `cells` untouched on `.Stale` or `.Fallback`.
+@overflow(wrap)
+priv fn sec_decode_table_fast(plan: FastSecPoint, payload: [u8], rowid: i64, verify_key: bool,
+                              target: [u8], eq_int: i64, mut cells: Vec<OwnedVal>) -> SecRowCheck {
+    let need = if verify_key { plan.need } else { plan.proj_need }
+    if plan.count > 8u64 || need > 8u64 { return .Fallback }
+    let plen = payload.len()
+    if need == 0u64 {
+        let reuse = cells.len() == plan.count
+        if !reuse && cells.len() != 0 { cells.clear() }
+        for k in 0..plan.count {
+            match plan.fields[k] {
+                .Rowid => point_store_val(mut cells, k, reuse, .Int(rowid)),
+                .Stored { slot: _, affinity: _ } => point_store_val(mut cells, k, reuse, .Null),
+            }
+        }
+        return .Matched
+    }
+    if plen == 0u64 || plen >= 256u64 { return .Fallback }
+    let hb = payload[0]
+    if hb < 2u8 || hb >= 0x80u8 { return .Fallback }
+    let hlen = hb.to_u64()
+    if hlen > plen { return .Fallback }
+    let types = 0u64
+    let offs = 0u64
+    let at = 1u64
+    let boff = hlen
+    let fcount = 0u64
+    while at < hlen && fcount < need {
+        let s = payload[at]
+        if s >= 0x80u8 || s == 10u8 || s == 11u8 { return .Fallback }
+        let w = fast_serial_len(s)
+        if w > plen - boff { return .Fallback }
+        let sh = fcount << 3u64
+        types |= s.to_u64() << sh
+        offs |= boff << sh
+        boff += w
+        at += 1u64
+        fcount += 1u64
+    }
+    if at == hlen && boff != plen { return .Fallback }
+    if verify_key {
+        let kslot = plan.key_slot
+        if kslot >= fcount { return .Stale }
+        let ksh = kslot << 3u64
+        let kst = ((types >> ksh) & 0xffu64).to_u8()
+        if kst == 0u8 { return .Stale }
+        let koff = (offs >> ksh) & 0xffu64
+        match plan.key_kind {
+            .TextBin => {
+                if kst < 13u8 || (kst & 1u8) == 0u8 { return .Fallback }
+                let kw = ((kst - 13u8) >> 1u8).to_u64()
+                if kw != target.len() { return .Stale }
+                if kw >= 8u64 && kw <= 16u64 {
+                    if std.bytes.load_u64_be(payload, koff) != std.bytes.load_u64_be(target, 0) ||
+                       std.bytes.load_u64_be(payload, koff + kw - 8u64) != std.bytes.load_u64_be(target, kw - 8u64) {
+                        return .Stale
+                    }
+                } else if kw >= 4u64 && kw < 8u64 {
+                    if std.bytes.load_u32_be(payload, koff) != std.bytes.load_u32_be(target, 0) ||
+                       std.bytes.load_u32_be(payload, koff + kw - 4u64) != std.bytes.load_u32_be(target, kw - 4u64) {
+                        return .Stale
+                    }
+                } else if !payload[koff..(koff + kw)].eq(target) {
+                    return .Stale
+                }
+            }
+            .TextNoCase => {
+                if kst < 13u8 || (kst & 1u8) == 0u8 { return .Fallback }
+                let kw = ((kst - 13u8) >> 1u8).to_u64()
+                if kw != target.len() || !(cmp_text_nocase(payload[koff..(koff + kw)], target) is .Equal) { return .Stale }
+            }
+            .Int => {
+                if kst < 1u8 || kst > 9u8 || kst == 7u8 { return .Fallback }
+                let kw = serial_width_1b(kst)
+                if page_int_inline(payload, koff, kst, kw) != eq_int { return .Stale }
+            }
+        }
+    }
+    point_emit_packed(plan.fields, plan.count, payload, rowid, fcount, types, offs, mut cells)
+    .Matched
+}
+
+/// Full local-record decode + untrusted verification using `LocalFields` and
+/// SQLite `compare()` for records `>= 256` bytes, `need > 8`, multi-byte
+/// serial types, or mixed stored affinities. Returns `false` if stale.
+@cold
+priv fn sec_decode_table_slow(plan: FastSecPoint, payload: [u8], rowid: i64, verify_key: bool,
+                              target: [u8], eq_int: i64, mut cells: Vec<OwnedVal>) -> bool fails { Error } {
+    let need = if verify_key { plan.need } else { plan.proj_need }
+    let f = LocalFields { count: 0, types: [0u64; 32], offs: [0u64; 32] }
+    if need > 0u64 { f.read(payload, need)? }
+    if verify_key {
+        let v = f.val(payload, rowid, .Field(plan.key_slot), plan.key_aff)?
+        let buf = Buf { row: payload, lits: target, agg: b"" }
+        let param_val: Val = match plan.key_kind {
+            .TextBin | .TextNoCase => .LitText { off: 0u32, len: target.len().to_u32() },
+            .Int => .Int(eq_int),
+        }
+        let coll: Collation = match plan.key_kind {
+            .TextNoCase => .NoCase,
+            .TextBin | .Int => .Binary,
+        }
+        if !(compare(v, plan.key_aff, param_val, .None, coll, buf) is .Some(.Equal)) { return false }
+    }
+    if cells.len() != 0 { cells.clear() }
+    let bytes = 0u64
+    let data = 0u64
+    for k in 0..plan.count {
+        match plan.fields[k] {
+            .Rowid => { charge(mut bytes, 32u64)?; cells.push(.Int(rowid)) }
+            .Stored { slot, affinity } =>
+                push_local_stored(f, payload, rowid, slot, affinity, MAX_BUFFERED_RECORD, mut data, mut bytes, mut cells)?,
+        }
+    }
+    true
+}
+
+/// Emit a covering trusted secondary-index row without touching the table B-tree.
+@inline
+priv fn sec_emit_covering(plan: FastSecPoint, rowid: i64, key_bytes: [u8], eq_int: i64, mut cells: Vec<OwnedVal>) {
+    let reuse = cells.len() == plan.count
+    if !reuse && cells.len() != 0 { cells.clear() }
+    for k in 0..plan.count {
+        if (plan.field_is_key & (1u8 << k.to_u8())) != 0u8 {
+            match plan.key_kind {
+                .TextBin | .TextNoCase => point_store_bytes(mut cells, k, reuse, key_bytes, true),
+                .Int => {
+                    let is_real = match plan.fields[k] { .Stored { slot: _, affinity } => affinity is .Real, _ => false }
+                    point_store_val(mut cells, k, reuse, if is_real { .Real(eq_int.to_f64()) } else { .Int(eq_int) })
+                }
+            }
+        } else {
+            point_store_val(mut cells, k, reuse, .Int(rowid))
+        }
+    }
+}
+
+/// Extract target text or integer from the bound parameter, returning:
+/// `0u8` = NULL (guaranteed 0 rows), `1u8` = usable fast target, `2u8` = fallback.
+@inline
+priv fn sec_bind_target(key_kind: SecKeyKind, val: OwnedVal, mut eq_int: i64) -> u8 {
+    match val {
+        .Null => 0u8,
+        .Text(b) => match key_kind {
+            .TextBin | .TextNoCase => if text_could_be_num(b.view_of()) { 2u8 } else { 1u8 },
+            .Int => 2u8,
+        },
+        .Int(v) => match key_kind {
+            .Int => { eq_int = v; 1u8 }
+            .TextBin | .TextNoCase => 2u8,
+        },
+        _ => 2u8,
+    }
+}
+
+@inline
+priv fn sec_param_text(val: OwnedVal) -> [u8] from { val } {
+    match val {
+        .Text(b) => b.view_of(),
+        _ => b"",
+    }
+}
+
+/// Decode and optionally verify one table rowid on the disk-capable path,
+/// assembling overflow payloads cleanly when needed.
+priv fn sec_fetch_table_fs(mut p: Pager, plan: FastSecPoint, rowid: i64, verify_key: bool,
+                           target: [u8], eq_int: i64, mut cells: Vec<OwnedVal>) -> bool needs { std.sys.Fs } fails { Error } {
+    match seek_local_rowid(mut p, plan.table_root, rowid)? {
+        .Missing => fail Error.Corrupt,
+        .Local(payload) => match sec_decode_table_fast(plan, payload, rowid, verify_key, target, eq_int, mut cells) {
+            .Matched => true,
+            .Stale => false,
+            .Fallback => sec_decode_table_slow(plan, payload, rowid, verify_key, target, eq_int, mut cells)?,
+        },
+        .Overflow(hit) => {
+            let u = usable(p)
+            let page_copy = std.bytes.Bytes.new()
+            page_copy.push_bytes(page_view(p, hit.ticket)?)
+            let assembled = std.bytes.Bytes.new()
+            let cell = hit.cell
+            assemble_upto(mut p, page_copy.view_range(0, u), cell.payload_off, cell.total, cell.local, cell.total, mut assembled)?
+            sec_decode_table_slow(plan, assembled.view_of(), rowid, verify_key, target, eq_int, mut cells)?
+        }
+    }
+}
+
+/// Serve a bound secondary-index point lookup on the disk-capable path.
+/// Returns `.None` only to hand unusual shapes (overflow index keys, mixed
+/// param types, `> SEC_POINT_MAX_MATCHES` duplicates) to `promote_read`.
+priv fn start_sec_point(mut s: Session, plan: FastSecPoint, mut st: Statement) -> Option<StepResult> needs { std.sys.Fs } fails { Error } {
+    stamp_sql_clock(mut s.pager)
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    if s.reading.len() != 0 || plan.slot.to_u64() >= st.values.len() { fail Error.Corrupt }
+    if !point_root_current(s.pager, cat.schema, plan.table_root, plan.table) ||
+       !sec_index_root_current(s.pager, cat.schema, plan.idx_root, plan.index) {
+        fail Error.Corrupt
+    }
+    if binding_bytes(st.values[plan.slot]) > plan.budget { fail Error.ResourceLimit }
+    plan_rules(mut s, plan.table_root)?
+    let eq_int = 0i64
+    let kind = sec_bind_target(plan.key_kind, st.values[plan.slot], mut eq_int)
+    if kind == 0u8 {
+        st.rb_pos = 0
+        st.rb_len = 0
+        st.eager_done = true
+        return .Some(.Done)
+    }
+    if kind == 2u8 { return .None }
+    let mark = seek_mark(s.pager)
+    let found = {
+        let target = sec_param_text(st.values[plan.slot])
+        seek_local_sec_point(mut s.pager, plan.idx_root, plan.key_kind, target, eq_int, plan.desc, mut st.rb_rowids)?
+    }
+    let verify_key = !s.trusted
+    match found {
+        .Missing => {
+            st.rb_pos = 0
+            st.rb_len = 0
+            st.eager_done = true
+            .Some(.Done)
+        }
+        .Fallback => {
+            st.rb_pos = 0
+            st.rb_len = 0
+            seek_undo(mut s.pager, mark)
+            .None
+        }
+        .One { rowid, idx_slot, key_off, key_len } => {
+            if !verify_key && plan.covering {
+                if !(plan.key_kind is .TextNoCase) {
+                    let target = sec_param_text(st.values[plan.slot])
+                    sec_emit_covering(plan, rowid, target, eq_int, mut st.cells)
+                    st.rb_pos = 0
+                    st.rb_len = 0
+                    st.rb_start_last = .Some(rowid)
+                    st.rb_start_at = s.pager.mutation.raw
+                    st.eager_done = true
+                    return .Some(.Row)
+                }
+                if idx_slot != std.u32.MAX {
+                    let u = usable(s.pager)
+                    let ko = key_off.to_u64()
+                    let kl = key_len.to_u64()
+                    if idx_slot.to_u64() < s.pager.pool.slabs.len() && ko + kl <= u {
+                        let kb = s.pager.pool.slabs[idx_slot.to_u64()].view_range(ko, ko + kl)
+                        sec_emit_covering(plan, rowid, kb, eq_int, mut st.cells)
+                        st.rb_pos = 0
+                        st.rb_len = 0
+                        st.rb_start_last = .Some(rowid)
+                        st.rb_start_at = s.pager.mutation.raw
+                        st.eager_done = true
+                        return .Some(.Row)
+                    }
+                }
+            }
+            let target = sec_param_text(st.values[plan.slot])
+            if sec_fetch_table_fs(mut s.pager, plan, rowid, verify_key, target, eq_int, mut st.cells)? {
+                st.rb_pos = 0
+                st.rb_len = 0
+                st.rb_start_last = .Some(rowid)
+                st.rb_start_at = s.pager.mutation.raw
+                st.eager_done = true
+                .Some(.Row)
+            } else {
+                st.rb_pos = 0
+                st.rb_len = 0
+                st.rb_start_last = .None
+                st.eager_done = true
+                .Some(.Done)
+            }
+        }
+        .Many { count } => {
+            let pos = 0u64
+            let cnt = count.to_u64()
+            let target = sec_param_text(st.values[plan.slot])
+            while pos < cnt {
+                let rid = st.rb_rowids[pos]
+                let matched = if !verify_key && plan.covering && !(plan.key_kind is .TextNoCase) {
+                    sec_emit_covering(plan, rid, target, eq_int, mut st.cells)
+                    true
+                } else {
+                    sec_fetch_table_fs(mut s.pager, plan, rid, verify_key, target, eq_int, mut st.cells)?
+                }
+                if matched {
+                    st.rb_start_last = .Some(rid)
+                    st.rb_start_at = s.pager.mutation.raw
+                    if pos + 1 < cnt {
+                        st.rb_pos = (pos + 1).to_u32()
+                        st.rb_len = count
+                        st.eager_done = false
+                    } else {
+                        st.rb_pos = 0
+                        st.rb_len = 0
+                        st.eager_done = true
+                    }
+                    return .Some(.Row)
+                }
+                pos += 1
+            }
+            st.rb_pos = 0
+            st.rb_len = 0
+            st.rb_start_last = .None
+            st.eager_done = true
+            .Some(.Done)
+        }
+    }
+}
+
+/// Resume subsequent duplicate rows of a multi-match secondary-index point lookup.
+/// Handles same-connection mid-scan mutations by re-seeking past `rb_start_last`.
+priv fn resume_sec_point(mut s: Session, plan: FastSecPoint, mut st: Statement) -> StepResult needs { std.sys.Fs } fails { Error } {
+    if st.rb_len == 0 && (st.eager_done && s.pager.mutation.raw == st.rb_start_at) {
+        st.rb_pos = 0
+        st.rb_len = 0
+        st.eager_done = true
+        return .Done
+    }
+    let .Some(cat) = s.catalog else { fail Error.Corrupt }
+    if plan.slot.to_u64() >= st.values.len() ||
+       !point_root_current(s.pager, cat.schema, plan.table_root, plan.table) ||
+       !sec_index_root_current(s.pager, cat.schema, plan.idx_root, plan.index) {
+        fail Error.Corrupt
+    }
+    let eq_int = 0i64
+    let kind = sec_bind_target(plan.key_kind, st.values[plan.slot], mut eq_int)
+    if kind != 1u8 { fail Error.Corrupt }
+    if s.pager.mutation.raw != st.rb_start_at {
+        let .Some(last_rid) = st.rb_start_last else { s.pager.err_primary = ABI_BUSY; fail Error.Busy }
+        let re = {
+            let target = sec_param_text(st.values[plan.slot])
+            seek_local_sec_point(mut s.pager, plan.idx_root, plan.key_kind, target, eq_int, plan.desc, mut st.rb_rowids)?
+        }
+        match re {
+            .Missing => { st.rb_pos = 0; st.rb_len = 0; st.rb_start_at = s.pager.mutation.raw; st.eager_done = true; return .Done }
+            .Fallback => { s.pager.err_primary = ABI_BUSY; fail Error.Busy }
+            .One { rowid, .. } => {
+                if rowid <= last_rid { st.rb_pos = 0; st.rb_len = 0; st.rb_start_at = s.pager.mutation.raw; st.eager_done = true; return .Done }
+                if st.rb_rowids.len() == 0 { st.rb_rowids = Vec.filled(SEC_POINT_MAX_MATCHES, 0i64) }
+                st.rb_rowids[0] = rowid
+                st.rb_pos = 0
+                st.rb_len = 1
+            }
+            .Many { count } => {
+                let p0 = 0u64
+                let cnt = count.to_u64()
+                while p0 < cnt && st.rb_rowids[p0] <= last_rid { p0 += 1 }
+                if p0 >= cnt { st.rb_pos = 0; st.rb_len = 0; st.rb_start_at = s.pager.mutation.raw; st.eager_done = true; return .Done }
+                st.rb_pos = p0.to_u32()
+                st.rb_len = count
+            }
+        }
+        st.rb_start_at = s.pager.mutation.raw
+    }
+    let verify_key = !s.trusted
+    let pos = st.rb_pos.to_u64()
+    let cnt = st.rb_len.to_u64()
+    let target = sec_param_text(st.values[plan.slot])
+    while pos < cnt {
+        let rid = st.rb_rowids[pos]
+        let matched = if !verify_key && plan.covering && !(plan.key_kind is .TextNoCase) {
+            sec_emit_covering(plan, rid, target, eq_int, mut st.cells)
+            true
+        } else {
+            sec_fetch_table_fs(mut s.pager, plan, rid, verify_key, target, eq_int, mut st.cells)?
+        }
+        if matched {
+            st.rb_start_last = .Some(rid)
+            st.rb_start_at = s.pager.mutation.raw
+            if pos + 1 < cnt {
+                st.rb_pos = (pos + 1).to_u32()
+                st.eager_done = false
+            } else {
+                st.rb_pos = 0
+                st.rb_len = 0
+                st.eager_done = true
+            }
+            return .Row
+        }
+        pos += 1
+    }
+    st.rb_pos = 0
+    st.rb_len = 0
+    st.rb_start_last = .None
+    st.eager_done = true
+    .Done
+}
+
+/// Resident-only secondary-index point lookup (zero `Fs`, zero error frame).
+/// Any non-resident page, overflow, error, or slow-decode case restores
+/// `seek_mark` and returns `.NeedFs` so `start_sec_point` handles it cleanly.
+priv fn resident_sec_point(mut s: Session, plan: FastSecPoint, mut st: Statement) -> ResidentStep {
+    let .Some(cat) = s.catalog else { return .NeedFs }
+    if plan.slot.to_u64() >= st.values.len() ||
+       !point_root_current(s.pager, cat.schema, plan.table_root, plan.table) ||
+       !sec_index_root_current(s.pager, cat.schema, plan.idx_root, plan.index) {
+        return .NeedFs
+    }
+    if binding_bytes(st.values[plan.slot]) > plan.budget { return .NeedFs }
+    let eq_int = 0i64
+    let kind = sec_bind_target(plan.key_kind, st.values[plan.slot], mut eq_int)
+    if kind == 0u8 {
+        st.rb_pos = 0
+        st.rb_len = 0
+        st.eager_done = true
+        return .Done
+    }
+    if kind == 2u8 { return .NeedFs }
+    let mark = seek_mark(s.pager)
+    let found_res = {
+        let target = sec_param_text(st.values[plan.slot])
+        try seek_resident_sec_point(mut s.pager, plan.idx_root, plan.key_kind, target, eq_int, plan.desc, mut st.rb_rowids)
+    }
+    let .Ok(found) = found_res else {
+        st.rb_pos = 0; st.rb_len = 0; seek_undo(mut s.pager, mark); return .NeedFs
+    }
+    let verify_key = !s.trusted
+    match found {
+        .Missing => {
+            st.rb_pos = 0
+            st.rb_len = 0
+            st.eager_done = true
+            .Done
+        }
+        .Fallback => {
+            st.rb_pos = 0
+            st.rb_len = 0
+            seek_undo(mut s.pager, mark)
+            .NeedFs
+        }
+        .One { rowid, idx_slot, key_off, key_len } => {
+            if !verify_key && plan.covering {
+                if !(plan.key_kind is .TextNoCase) {
+                    let target = sec_param_text(st.values[plan.slot])
+                    sec_emit_covering(plan, rowid, target, eq_int, mut st.cells)
+                    st.rb_pos = 0; st.rb_len = 0; st.rb_start_last = .Some(rowid); st.rb_start_at = s.pager.mutation.raw; st.eager_done = true
+                    return .Row
+                }
+                if idx_slot != std.u32.MAX {
+                    let u = usable(s.pager)
+                    let ko = key_off.to_u64()
+                    let kl = key_len.to_u64()
+                    if idx_slot.to_u64() < s.pager.pool.slabs.len() && ko + kl <= u {
+                        let kb = s.pager.pool.slabs[idx_slot.to_u64()].view_range(ko, ko + kl)
+                        sec_emit_covering(plan, rowid, kb, eq_int, mut st.cells)
+                        st.rb_pos = 0; st.rb_len = 0; st.rb_start_last = .Some(rowid); st.rb_start_at = s.pager.mutation.raw; st.eager_done = true
+                        return .Row
+                    }
+                }
+            }
+            let target = sec_param_text(st.values[plan.slot])
+            match (try seek_resident_rowid(mut s.pager, plan.table_root, rowid)) {
+                .Ok(.Some(.Local(payload))) => match sec_decode_table_fast(plan, payload, rowid, verify_key, target, eq_int, mut st.cells) {
+                    .Matched => {
+                        st.rb_pos = 0; st.rb_len = 0; st.rb_start_last = .Some(rowid); st.rb_start_at = s.pager.mutation.raw; st.eager_done = true
+                        .Row
+                    }
+                    .Stale => {
+                        st.rb_pos = 0; st.rb_len = 0; st.rb_start_last = .None; st.eager_done = true
+                        .Done
+                    }
+                    .Fallback => { seek_undo(mut s.pager, mark); .NeedFs }
+                },
+                _ => { seek_undo(mut s.pager, mark); .NeedFs }
+            }
+        }
+        .Many { count } => {
+            let pos = 0u64
+            let cnt = count.to_u64()
+            let target = sec_param_text(st.values[plan.slot])
+            while pos < cnt {
+                let rid = st.rb_rowids[pos]
+                if !verify_key && plan.covering && !(plan.key_kind is .TextNoCase) {
+                    sec_emit_covering(plan, rid, target, eq_int, mut st.cells)
+                    st.rb_start_last = .Some(rid)
+                    st.rb_start_at = s.pager.mutation.raw
+                    if pos + 1 < cnt {
+                        st.rb_pos = (pos + 1).to_u32(); st.rb_len = count; st.eager_done = false
+                    } else {
+                        st.rb_pos = 0; st.rb_len = 0; st.eager_done = true
+                    }
+                    return .Row
+                }
+                match (try seek_resident_rowid(mut s.pager, plan.table_root, rid)) {
+                    .Ok(.Some(.Local(payload))) => match sec_decode_table_fast(plan, payload, rid, verify_key, target, eq_int, mut st.cells) {
+                        .Matched => {
+                            st.rb_start_last = .Some(rid)
+                            st.rb_start_at = s.pager.mutation.raw
+                            if pos + 1 < cnt {
+                                st.rb_pos = (pos + 1).to_u32(); st.rb_len = count; st.eager_done = false
+                            } else {
+                                st.rb_pos = 0; st.rb_len = 0; st.eager_done = true
+                            }
+                            return .Row
+                        }
+                        .Stale => pos += 1,
+                        .Fallback => { st.rb_pos = 0; st.rb_len = 0; seek_undo(mut s.pager, mark); return .NeedFs }
+                    },
+                    _ => { st.rb_pos = 0; st.rb_len = 0; seek_undo(mut s.pager, mark); return .NeedFs }
+                }
+            }
+            st.rb_pos = 0; st.rb_len = 0; st.rb_start_last = .None; st.eager_done = true
+            .Done
+        }
+    }
+}
+
+/// Resident-only resume for subsequent duplicate rows of a multi-match `.SecPoint`.
+priv fn resident_sec_point_resume(mut s: Session, plan: FastSecPoint, mut st: Statement) -> ResidentStep {
+    if st.rb_len == 0 || s.pager.mutation.raw != st.rb_start_at { return .NeedFs }
+    let .Some(cat) = s.catalog else { return .NeedFs }
+    if plan.slot.to_u64() >= st.values.len() ||
+       !point_root_current(s.pager, cat.schema, plan.table_root, plan.table) ||
+       !sec_index_root_current(s.pager, cat.schema, plan.idx_root, plan.index) {
+        return .NeedFs
+    }
+    let eq_int = 0i64
+    if sec_bind_target(plan.key_kind, st.values[plan.slot], mut eq_int) != 1u8 { return .NeedFs }
+    let mark = seek_mark(s.pager)
+    let saved_pos = st.rb_pos
+    let verify_key = !s.trusted
+    let pos = st.rb_pos.to_u64()
+    let cnt = st.rb_len.to_u64()
+    let target = sec_param_text(st.values[plan.slot])
+    while pos < cnt {
+        let rid = st.rb_rowids[pos]
+        if !verify_key && plan.covering && !(plan.key_kind is .TextNoCase) {
+            sec_emit_covering(plan, rid, target, eq_int, mut st.cells)
+            st.rb_start_last = .Some(rid)
+            if pos + 1 < cnt {
+                st.rb_pos = (pos + 1).to_u32(); st.eager_done = false
+            } else {
+                st.rb_pos = 0; st.rb_len = 0; st.eager_done = true
+            }
+            return .Row
+        }
+        match (try seek_resident_rowid(mut s.pager, plan.table_root, rid)) {
+            .Ok(.Some(.Local(payload))) => match sec_decode_table_fast(plan, payload, rid, verify_key, target, eq_int, mut st.cells) {
+                .Matched => {
+                    st.rb_start_last = .Some(rid)
+                    if pos + 1 < cnt {
+                        st.rb_pos = (pos + 1).to_u32(); st.eager_done = false
+                    } else {
+                        st.rb_pos = 0; st.rb_len = 0; st.eager_done = true
+                    }
+                    return .Row
+                }
+                .Stale => pos += 1,
+                .Fallback => { st.rb_pos = saved_pos; seek_undo(mut s.pager, mark); return .NeedFs }
+            },
+            _ => { st.rb_pos = saved_pos; seek_undo(mut s.pager, mark); return .NeedFs }
+        }
+    }
+    st.rb_pos = 0; st.rb_len = 0; st.rb_start_last = .None; st.eager_done = true
+    .Done
+}
+
+
+/// Whether every committed page of `p` lives directly and cleanly in
+/// `p.memory.bytes` with zero pending pool flushes or uncommitted edits.
+@inline
+priv fn pager_memory_direct_ok(p: Pager) -> bool {
+    p.lease.scope is .PrivateVolume && p.files.main is .None &&
+        p.phase is .Snapshot && p.snap.base is .Main &&
+        p.edits.heads.count == 0 && p.edits.live is .None &&
+        p.pool.memory_dirty_count == 0 &&
+        p.memory.bytes.len() >= p.snap.main_bytes &&
+        valid_geometry(p.pool.geometry)
+}
+
+@derive(Copy)
+priv enum MemRowResult { Missing, Local([u8]), Fallback }
+
+/// Decode a local table-leaf cell at slot `idx` (`< count`) directly from `page`.
+/// Returns `(rowid, body, total)` or `.None` on overflow/multi-byte/malformed.
+@inline(always) @overflow(wrap)
+priv fn mem_table_leaf_cell(page: [u8], u: u64, first: u64, content: u64, idx: u64) -> Option<(i64, u64, u64)> {
+    let off = std.bytes.load_u16_be(page, first + (idx << 1u64)).to_u64()
+    if off < content || off >= u { return .None }
+    let max_local = u - 35u64
+    if off + 4u64 <= u {
+        let wb = std.bytes.load_u32_be(page, off)
+        if wb - 0x0100_0000u32 < 0x7f00_0000u32 && (wb & 0x0080_8080u32) != 0x0080_8080u32 {
+            let total = (wb >> 24u32).to_u64()
+            if total > max_local { return .None }
+            let b0 = ((wb >> 16u32) & 0xffu32).to_u64()
+            let (raw_id, body) = if b0 < 0x80u64 {
+                (b0, off + 2u64)
+            } else {
+                let b1 = ((wb >> 8u32) & 0xffu32).to_u64()
+                let v1 = ((b0 & 0x7fu64) << 7u64) | (b1 & 0x7fu64)
+                if b1 < 0x80u64 {
+                    (v1, off + 3u64)
+                } else {
+                    ((v1 << 7u64) | (wb & 0x7fu32).to_u64(), off + 4u64)
+                }
+            }
+            if body <= u && total <= u - body {
+                return .Some((raw_id.to_i64(), body, total))
+            }
+            return .None
+        }
+    }
+    let (total, key_at) = page_varint(page, off)
+    if key_at == 0 || key_at >= u || total == 0 || total > max_local { return .None }
+    let (raw_id, body) = page_varint(page, key_at)
+    if body == 0 || body > u || total > u - body { return .None }
+    .Some((raw_id.to_i64(), body, total))
+}
+
+/// Fast table-leaf search directly on `page` (`0..u`), checking exact rowid
+/// match on both dense O(1) slots and sparse binary search.
+@inline(always) @overflow(wrap)
+priv fn mem_table_leaf_search(page: [u8], u: u64, first: u64, count: u64, content: u64,
+                              low: i64, high: i64, target: i64) -> MemRowResult from { page } {
+    if count == 0u64 || target < low || target > high { return .Missing }
+    if high.to_u64() - low.to_u64() == count - 1u64 {
+        let idx = target.to_u64() - low.to_u64()
+        let .Some((rid, body, total)) = mem_table_leaf_cell(page, u, first, content, idx) else { return .Fallback }
+        if rid == target { return .Local(page[body..(body + total)]) }
+        return .Fallback
+    }
+    let lo = 0u64
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) >> 1u64
+        let .Some((rid, body, total)) = mem_table_leaf_cell(page, u, first, content, mid) else { return .Fallback }
+        if rid == target { return .Local(page[body..(body + total)]) }
+        if rid < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    .Missing
+}
+
+/// Zero-copy table rowid seek directly over a clean `p.memory.bytes` snapshot,
+/// enforcing exact B-tree branch bounds and returning leaf metadata for hinting.
+@overflow(wrap)
+priv fn seek_memory_rowid_meta(mut p: Pager, root: u32, target: i64,
+                               mut out_leaf_pg: u32, mut out_lo: i64, mut out_hi: i64,
+                               mut out_h: PageLayout) -> MemRowResult from { p } {
+    if root < 2 { return .Fallback }
+    let g = p.pool.geometry
+    let ps_shift = g.size.trailing_zeros()
+    let u = g.usable
+    let max_pg = page_count(p)
+    let img_len = p.memory.bytes.len()
+    if u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE { return .Fallback }
+    let bounds = RowRange {}
+    let cur = root
+    for depth in 0u64..MAX_BTREE_DEPTH {
+        if cur < 2 || cur.to_u64() > max_pg || is_lock_page(g, cur.to_u64()) { return .Fallback }
+        let poff = (cur.to_u64() - 1u64) << ps_shift
+        if poff + u > img_len || !charge_requests(mut p, 1) { return .Fallback }
+        let page = p.memory.bytes.view_range(poff, poff + u)
+        let w = std.bytes.load_u64_be(page, 0)
+        let kind = (w >> 56u64).to_u8()
+        let fb = (w >> 40u64) & 0xffffu64
+        let count = (w >> 24u64) & 0xffffu64
+        let start = (w >> 8u64) & 0xffffu64
+        let frag = w & 0xffu64
+        let content = if start == 0u64 { MAX_PAGE_SIZE } else { start }
+        if fb != 0u64 || frag > 60u64 || content > u { return .Fallback }
+        if kind == PAGE_LEAF_TABLE {
+            if 8u64 + (count << 1u64) > content { return .Fallback }
+            if count == 0u64 {
+                if depth != 0u64 { return .Fallback }
+                return .Missing
+            }
+            let .Some((low, _, _)) = mem_table_leaf_cell(page, u, 8u64, content, 0u64) else { return .Fallback }
+            let .Some((high, _, _)) = (if count == 1u64 {
+                Option.Some((low, 0u64, 0u64))
+            } else {
+                mem_table_leaf_cell(page, u, 8u64, content, count - 1u64)
+            }) else { return .Fallback }
+            if low < bounds.lo || high > bounds.hi || (count > 1u64 && low >= high) { return .Fallback }
+            out_leaf_pg = cur
+            out_lo = low
+            out_hi = high
+            out_h = PageLayout { kind: PAGE_LEAF_TABLE, first: 8u64, count, content }
+            return mem_table_leaf_search(page, u, 8u64, count, content, low, high, target)
+        }
+        if kind != PAGE_INTERIOR_TABLE || count == 0u64 || 12u64 + (count << 1u64) > content { return .Fallback }
+        // Fast interpolation-guided interior descent via `table_child_fast`.
+        let off0 = std.bytes.load_u16_be(page, 12u64).to_u64()
+        let off_hi = std.bytes.load_u16_be(page, 12u64 + ((count - 1u64) << 1u64)).to_u64()
+        if off0 < content || off0 + 5u64 > u || off_hi < content || off_hi + 5u64 > u { return .Fallback }
+        let ilow = interior_key_short(page, off0, u)
+        let ihigh = if count == 1u64 { ilow } else { interior_key_short(page, off_hi, u) }
+        if ilow >= 0i64 && ihigh >= 0i64 && ilow >= bounds.lo && ihigh <= bounds.hi && (count == 1u64 || ilow < ihigh) {
+            let hpack = 12u64 | (count << 16u64) | (content << 32u64)
+            let next_fast = table_child_fast(page, hpack, ilow, ihigh, target, mut bounds)
+            if next_fast >= 2u32 {
+                cur = next_fast
+                continue
+            }
+            if next_fast == 1u32 { return .Fallback }
+        }
+        // Fallback binary search for negative / 5..9-byte / near-tail keys.
+        let lo = 0u64
+        let hi = count
+        while lo < hi {
+            let mid = (lo + hi) >> 1u64
+            let off = std.bytes.load_u16_be(page, 12u64 + (mid << 1u64)).to_u64()
+            if off < content || off + 5u64 > u { return .Fallback }
+            let k = interior_key_short(page, off, u)
+            if k < 0i64 {
+                let (raw, next) = page_varint(page, off + 4u64)
+                if next == 0 || next > u { return .Fallback }
+                k = raw.to_i64()
+            }
+            if k < bounds.lo || k > bounds.hi { return .Fallback }
+            if k < target { lo = mid + 1u64 } else { hi = mid }
+        }
+        if lo > 0u64 {
+            let poff_prev = std.bytes.load_u16_be(page, 12u64 + ((lo - 1u64) << 1u64)).to_u64()
+            if poff_prev < content || poff_prev + 5u64 > u { return .Fallback }
+            let pk = interior_key_short(page, poff_prev, u)
+            if pk < 0i64 {
+                let (raw, next) = page_varint(page, poff_prev + 4u64)
+                if next == 0 || next > u { return .Fallback }
+                pk = raw.to_i64()
+            }
+            if pk < bounds.lo || pk > bounds.hi || pk == std.i64.MAX { return .Fallback }
+            bounds.lo = pk + 1i64
+        }
+        let next_pg = 0u32
+        if lo == count {
+            next_pg = std.bytes.load_u32_be(page, 8u64)
+        } else {
+            let coff = std.bytes.load_u16_be(page, 12u64 + (lo << 1u64)).to_u64()
+            if coff < content || coff + 5u64 > u { return .Fallback }
+            let ck = interior_key_short(page, coff, u)
+            if ck < 0i64 {
+                let (raw, next) = page_varint(page, coff + 4u64)
+                if next == 0 || next > u { return .Fallback }
+                ck = raw.to_i64()
+            }
+            if ck < bounds.lo || ck > bounds.hi { return .Fallback }
+            bounds.hi = ck
+            next_pg = std.bytes.load_u32_be(page, coff)
+        }
+        if next_pg < 2 { return .Fallback }
+        cur = next_pg
+    }
+    .Fallback
+}
+
+/// Zero-copy direct `p.memory.bytes` rowid seek with a 1-entry statement leaf
+/// hint stored in `rb_start_*` (validated by `p.mutation.raw` and leaf bounds).
+@inline @overflow(wrap)
+priv fn seek_memory_rowid_hinted(mut p: Pager, root: u32, target: i64,
+                                 mut h_rem: u64, mut h_at: u64,
+                                 mut h_last: Option<i64>, mut h_leaf: Option<CursorLeaf>) -> MemRowResult from { p } {
+    let mut_raw = p.mutation.raw
+    if h_rem == mut_raw && h_at != 0u64 {
+        if h_leaf is .Some(cl) && cl.proven {
+            if h_last is .Some(lo) && target >= lo && target <= cl.high {
+                let g = p.pool.geometry
+                let ps_shift = g.size.trailing_zeros()
+                let u = g.usable
+                let poff = (h_at - 1u64) << ps_shift
+                if poff + u <= p.memory.bytes.len() && charge_requests(mut p, 1) {
+                    let page = p.memory.bytes.view_range(poff, poff + u)
+                    return mem_table_leaf_search(page, u, cl.layout.first, cl.layout.count, cl.layout.content, lo, cl.high, target)
+                }
+            }
+        }
+    }
+    let leaf_pg = 0u32
+    let lo = 0i64
+    let hi = 0i64
+    let lh = PageLayout { kind: 0, first: 0, count: 0, content: 0 }
+    let res = seek_memory_rowid_meta(mut p, root, target, mut leaf_pg, mut lo, mut hi, mut lh)
+    if leaf_pg >= 2u32 {
+        h_rem = mut_raw
+        h_at = leaf_pg.to_u64()
+        h_last = .Some(lo)
+        h_leaf = .Some(CursorLeaf { layout: lh, src: .Owned, end: lh.count, proven: true, high: hi })
+    }
+    res
+}
+
+/// Zero-copy direct `p.memory.bytes` secondary-index point lookup (0 pool
+/// lookups, 0 memo misses, 0 evictions, full untrusted table verification).
+priv fn memory_sec_point(mut s: Session, plan: FastSecPoint, mut st: Statement) -> ResidentStep {
+    let .Some(cat) = s.catalog else { return .NeedFs }
+    if plan.slot.to_u64() >= st.values.len() ||
+       !point_root_current(s.pager, cat.schema, plan.table_root, plan.table) ||
+       !sec_index_root_current(s.pager, cat.schema, plan.idx_root, plan.index) {
+        return .NeedFs
+    }
+    if binding_bytes(st.values[plan.slot]) > plan.budget { return .NeedFs }
+    let eq_int = 0i64
+    let kind = sec_bind_target(plan.key_kind, st.values[plan.slot], mut eq_int)
+    if kind == 0u8 {
+        st.rb_pos = 0
+        st.rb_len = 0
+        st.eager_done = true
+        return .Done
+    }
+    if kind == 2u8 { return .NeedFs }
+    let mark = seek_mark(s.pager)
+    let found = {
+        let target = sec_param_text(st.values[plan.slot])
+        seek_memory_sec_point(mut s.pager, plan.idx_root, plan.key_kind, target, eq_int, plan.desc, mut st.rb_rowids)
+    }
+    let verify_key = !s.trusted
+    let ps_shift = s.pager.pool.geometry.size.trailing_zeros()
+    match found {
+        .Missing => {
+            st.rb_pos = 0
+            st.rb_len = 0
+            st.eager_done = true
+            .Done
+        }
+        .Fallback => {
+            st.rb_pos = 0
+            st.rb_len = 0
+            seek_undo(mut s.pager, mark)
+            .NeedFs
+        }
+        .One { rowid, idx_slot, key_off, key_len } => {
+            if !verify_key && plan.covering {
+                if !(plan.key_kind is .TextNoCase) {
+                    let target = sec_param_text(st.values[plan.slot])
+                    sec_emit_covering(plan, rowid, target, eq_int, mut st.cells)
+                    st.rb_pos = 0; st.rb_len = 0; st.rb_start_last = .Some(rowid); st.rb_start_at = s.pager.mutation.raw; st.eager_done = true
+                    return .Row
+                }
+                let poff = (idx_slot.to_u64() - 1u64) << ps_shift
+                let ko = poff + key_off.to_u64()
+                let kl = key_len.to_u64()
+                if idx_slot >= 2 && ko + kl <= s.pager.memory.bytes.len() {
+                    let kb = s.pager.memory.bytes.view_range(ko, ko + kl)
+                    sec_emit_covering(plan, rowid, kb, eq_int, mut st.cells)
+                    st.rb_pos = 0; st.rb_len = 0; st.rb_start_last = .Some(rowid); st.rb_start_at = s.pager.mutation.raw; st.eager_done = true
+                    return .Row
+                }
+            }
+            let target = sec_param_text(st.values[plan.slot])
+            let lpg = 0u32
+            let lo = 0i64
+            let hi = 0i64
+            let lh = PageLayout { kind: 0, first: 0, count: 0, content: 0 }
+            match seek_memory_rowid_meta(mut s.pager, plan.table_root, rowid, mut lpg, mut lo, mut hi, mut lh) {
+                .Local(payload) => match sec_decode_table_fast(plan, payload, rowid, verify_key, target, eq_int, mut st.cells) {
+                    .Matched => { st.rb_pos = 0; st.rb_len = 0; st.rb_start_last = .Some(rowid); st.rb_start_at = s.pager.mutation.raw; st.eager_done = true; .Row }
+                    .Stale => { st.rb_pos = 0; st.rb_len = 0; st.rb_start_last = .None; st.eager_done = true; .Done }
+                    .Fallback => { seek_undo(mut s.pager, mark); .NeedFs }
+                },
+                _ => { seek_undo(mut s.pager, mark); .NeedFs }
+            }
+        }
+        .Many { count } => {
+            let pos = 0u64
+            let cnt = count.to_u64()
+            let target = sec_param_text(st.values[plan.slot])
+            let lpg = 0u32
+            let lo = 0i64
+            let hi = 0i64
+            let lh = PageLayout { kind: 0, first: 0, count: 0, content: 0 }
+            while pos < cnt {
+                let rid = st.rb_rowids[pos]
+                if !verify_key && plan.covering && !(plan.key_kind is .TextNoCase) {
+                    sec_emit_covering(plan, rid, target, eq_int, mut st.cells)
+                    st.rb_start_last = .Some(rid)
+                    st.rb_start_at = s.pager.mutation.raw
+                    if pos + 1 < cnt {
+                        st.rb_pos = (pos + 1).to_u32(); st.rb_len = count; st.eager_done = false
+                    } else {
+                        st.rb_pos = 0; st.rb_len = 0; st.eager_done = true
+                    }
+                    return .Row
+                }
+                match seek_memory_rowid_meta(mut s.pager, plan.table_root, rid, mut lpg, mut lo, mut hi, mut lh) {
+                    .Local(payload) => match sec_decode_table_fast(plan, payload, rid, verify_key, target, eq_int, mut st.cells) {
+                        .Matched => {
+                            st.rb_start_last = .Some(rid)
+                            st.rb_start_at = s.pager.mutation.raw
+                            if pos + 1 < cnt {
+                                st.rb_pos = (pos + 1).to_u32(); st.rb_len = count; st.eager_done = false
+                            } else {
+                                st.rb_pos = 0; st.rb_len = 0; st.eager_done = true
+                            }
+                            return .Row
+                        }
+                        .Stale => pos += 1,
+                        .Fallback => { st.rb_pos = 0; st.rb_len = 0; seek_undo(mut s.pager, mark); return .NeedFs }
+                    },
+                    _ => { st.rb_pos = 0; st.rb_len = 0; seek_undo(mut s.pager, mark); return .NeedFs }
+                }
+            }
+            st.rb_pos = 0; st.rb_len = 0; st.rb_start_last = .None; st.eager_done = true
+            .Done
+        }
+    }
+}
+
+/// Zero-copy direct `p.memory.bytes` resume for multi-match `.SecPoint`.
+priv fn memory_sec_point_resume(mut s: Session, plan: FastSecPoint, mut st: Statement) -> ResidentStep {
+    if st.rb_len == 0 || s.pager.mutation.raw != st.rb_start_at { return .NeedFs }
+    let .Some(cat) = s.catalog else { return .NeedFs }
+    if plan.slot.to_u64() >= st.values.len() ||
+       !point_root_current(s.pager, cat.schema, plan.table_root, plan.table) ||
+       !sec_index_root_current(s.pager, cat.schema, plan.idx_root, plan.index) {
+        return .NeedFs
+    }
+    let eq_int = 0i64
+    if sec_bind_target(plan.key_kind, st.values[plan.slot], mut eq_int) != 1u8 { return .NeedFs }
+    let mark = seek_mark(s.pager)
+    let saved_pos = st.rb_pos
+    let verify_key = !s.trusted
+    let pos = st.rb_pos.to_u64()
+    let cnt = st.rb_len.to_u64()
+    let target = sec_param_text(st.values[plan.slot])
+    let lpg = 0u32
+    let lo = 0i64
+    let hi = 0i64
+    let lh = PageLayout { kind: 0, first: 0, count: 0, content: 0 }
+    while pos < cnt {
+        let rid = st.rb_rowids[pos]
+        if !verify_key && plan.covering && !(plan.key_kind is .TextNoCase) {
+            sec_emit_covering(plan, rid, target, eq_int, mut st.cells)
+            st.rb_start_last = .Some(rid)
+            if pos + 1 < cnt {
+                st.rb_pos = (pos + 1).to_u32(); st.eager_done = false
+            } else {
+                st.rb_pos = 0; st.rb_len = 0; st.eager_done = true
+            }
+            return .Row
+        }
+        match seek_memory_rowid_meta(mut s.pager, plan.table_root, rid, mut lpg, mut lo, mut hi, mut lh) {
+            .Local(payload) => match sec_decode_table_fast(plan, payload, rid, verify_key, target, eq_int, mut st.cells) {
+                .Matched => {
+                    st.rb_start_last = .Some(rid)
+                    if pos + 1 < cnt {
+                        st.rb_pos = (pos + 1).to_u32(); st.eager_done = false
+                    } else {
+                        st.rb_pos = 0; st.rb_len = 0; st.eager_done = true
+                    }
+                    return .Row
+                }
+                .Stale => pos += 1,
+                .Fallback => { st.rb_pos = saved_pos; seek_undo(mut s.pager, mark); return .NeedFs }
+            },
+            _ => { st.rb_pos = saved_pos; seek_undo(mut s.pager, mark); return .NeedFs }
+        }
+    }
+    st.rb_pos = 0; st.rb_len = 0; st.rb_start_last = .None; st.eager_done = true
+    .Done
 }
 
 

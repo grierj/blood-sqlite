@@ -91,6 +91,74 @@ priv fn seek_page_valid_bounds(u: u64, first: u64, content: u64, count: u64) -> 
     u >= MIN_USABLE_SIZE && u <= MAX_PAGE_SIZE && first >= 8 && content <= u && first <= content && count <= ((content - first) >> 1)
 }
 
+/// Tight lower-bound search for 8..=16-byte BINARY TEXT targets on pages with
+/// `usable >= 620` (so every 1-byte payload length `<= 127` is wholly local).
+/// Handles any local 1-byte TEXT cell of length `>= 8` inline; shorter text,
+/// NULLs, or non-text return `pack_res(lo, hi, 5 + hi_ord)` so the caller
+/// finishes from the narrowed `[lo, hi)` window.
+@inline(always) @overflow(wrap)
+priv fn seek_page_text_bin_8_16(page: [u8], first: u64, content: u64, count: u64,
+                                target: [u8], t0: u64, t_tail: u64, flags: u64) -> u64 {
+    let u = page.len()
+    let t_len = target.len()
+    if u < 620 || u > MAX_PAGE_SIZE || t_len < 8 || t_len > 16 || first < 8 ||
+       content > u || first > content || count > ((content - first) >> 1) {
+        return pack_res(0u64, 0u64, 4u64)
+    }
+    let skip = first - 8
+    let uniq = (flags & 1u64) != 0u64
+    let desc = (flags & 2u64) != 0u64
+    let (lo, hi, hi_ord) = (0u64, count, 2u64)
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        let off = std.bytes.load_u16_be(page, first + (mid << 1)).to_u64()
+        let p_at = off + skip
+        if off < content || p_at + 4 > u { return pack_res(lo, hi, 4) }
+        let w = std.bytes.load_u32_le(page, p_at)
+        let st = (w >> 16u32) & 0xffu32
+        if (w & 0x8080u32) != 0u32 || st < 29u32 || st >= 0x80u32 || (st & 1u32) == 0u32 {
+            return seek_4_7_mismatch(w, p_at, u, lo, hi, hi_ord)
+        }
+        let total = (w & 0xffu32).to_u64()
+        let hlen = ((w >> 8u32) & 0xffu32).to_u64()
+        let kw = ((st - 13u32) >> 1u32).to_u64()
+        let start = p_at + 1
+        if total > u - start || hlen < 2 || hlen + kw > total || (hlen == 2 && total != 2 + kw) {
+            return pack_res(lo, hi, 4)
+        }
+        let voff = start + hlen
+        let xa = std.bytes.load_u64_be(page, voff)
+        let lt = false
+        let eq = false
+        if xa != t0 {
+            lt = xa < t0
+        } else if kw == t_len {
+            let ta = std.bytes.load_u64_be(page, voff + t_len - 8)
+            lt = ta < t_tail
+            eq = ta == t_tail
+        } else {
+            let n = if kw < t_len { kw } else { t_len }
+            let tail_off = n - 8
+            let ta = std.bytes.load_u64_be(page, voff + tail_off)
+            let tb = if n == t_len { t_tail } else { std.bytes.load_u64_be(target, tail_off) }
+            if ta != tb {
+                lt = ta < tb
+            } else {
+                lt = kw < t_len
+            }
+        }
+        if eq {
+            if uniq { return pack_res(mid, mid, 0) }
+            hi = mid; hi_ord = 0
+        } else if lt != desc {
+            lo = mid + 1
+        } else {
+            hi = mid; hi_ord = 1
+        }
+    }
+    pack_res(lo, hi, hi_ord)
+}
+
 @inline(always)
 @overflow(wrap)
 priv fn seek_page_text_core(page: [u8], target: [u8], meta: u64, t0: u64, t_tail: u64, nocase: bool) -> u64 {
@@ -105,15 +173,25 @@ priv fn seek_page_text_core(page: [u8], target: [u8], meta: u64, t0: u64, t_tail
     let hi = count
     let hi_ord = 2u64
     let t_len = target.len()
-    if !nocase && u >= 620 && t_len >= 4 && t_len < 8 {
-        let t4_64 = (std.bytes.load_u32_be(target, 0).to_u64() << 32) | std.bytes.load_u32_be(target, t_len - 4).to_u64()
-        let fl4 = ((meta >> 52) & 1) | (if desc { 2u64 } else { 0u64 })
-        let fast_r = seek_page_text_bin_4_7(page, first, content, count, t_len, t4_64, fl4)
-        let tag = fast_r >> 32
-        if tag < 5 { return fast_r }
-        lo = fast_r & 0xffff
-        hi = (fast_r >> 16) & 0xffff
-        hi_ord = tag - 5
+    if !nocase && u >= 620 {
+        if t_len >= 8 && t_len <= 16 {
+            let fl8 = ((meta >> 52) & 1) | (if desc { 2u64 } else { 0u64 })
+            let fast_r = seek_page_text_bin_8_16(page, first, content, count, target, t0, t_tail, fl8)
+            let tag = fast_r >> 32
+            if tag < 5 { return fast_r }
+            lo = fast_r & 0xffff
+            hi = (fast_r >> 16) & 0xffff
+            hi_ord = tag - 5
+        } else if t_len >= 4 && t_len < 8 {
+            let t4_64 = (std.bytes.load_u32_be(target, 0).to_u64() << 32) | std.bytes.load_u32_be(target, t_len - 4).to_u64()
+            let fl4 = ((meta >> 52) & 1) | (if desc { 2u64 } else { 0u64 })
+            let fast_r = seek_page_text_bin_4_7(page, first, content, count, t_len, t4_64, fl4)
+            let tag = fast_r >> 32
+            if tag < 5 { return fast_r }
+            lo = fast_r & 0xffff
+            hi = (fast_r >> 16) & 0xffff
+            hi_ord = tag - 5
+        }
     }
     let skip = first - 8
     let max_local = max_local_1b(u)
@@ -165,11 +243,13 @@ priv fn seek_page_text_core(page: [u8], target: [u8], meta: u64, t0: u64, t_tail
     pack_res(lo, hi, hi_ord)
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn seek_page_text_bin(page: [u8], target: [u8], meta: u64, t0: u64, t_tail: u64) -> u64 {
     seek_page_text_core(page, target, meta, t0, t_tail, false)
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn seek_page_text_nocase(page: [u8], target: [u8], meta: u64, t0: u64, t_tail: u64) -> u64 {
     seek_page_text_core(page, target, meta, t0, t_tail, true)
@@ -1364,6 +1444,7 @@ priv fn seek_resident_index_text(mut p: Pager, root: u32, target: [u8], desc: bo
     .None
 }
 
+
 @derive(Copy)
 priv enum TextIndexStep {
     Local { start: u64, total: u64 },
@@ -1424,4 +1505,751 @@ priv fn seek_local_index_text(mut p: Pager, root: u32, target: [u8], desc: bool)
         }
     }
     .None
+}
+
+// ---- single-column secondary-index point seeks ---------------------------------
+
+@derive(Copy, Eq)
+priv enum SecKeyKind { TextBin, TextNoCase, Int }
+
+priv const SEC_POINT_MAX_MATCHES: u64 = 128
+
+/// Outcome of a direct single-column secondary-index equality seek.
+/// `One` guarantees zero further matches exist in the index; `idx_slot != u32.MAX`
+/// means `p.pool.slabs[idx_slot][key_off..key_off+key_len]` is still resident and
+/// holds the exact stored key bytes (for covering trusted reads).
+/// `Many` stores `count` (`2..=SEC_POINT_MAX_MATCHES`) strictly increasing rowids
+/// in `out_rowids[0..count]`.
+@derive(Copy)
+priv enum SecSeekResult {
+    Missing,
+    One { rowid: i64, idx_slot: u32, key_off: u32, key_len: u32 },
+    Many { count: u32 },
+    Fallback,
+}
+
+/// Decode a local 1-byte-varint arity-1 secondary index cell (leaf or interior)
+/// at `at`, returning `(rowid, key_off, key_len)` in `page`.
+@inline(always) @overflow(wrap)
+priv fn sec_cell_arity1(page: [u8], h: PageLayout, at: u64, max_local: u64, key_kind: SecKeyKind) -> Option<(i64, u64, u64)> {
+    let u = page.len()
+    if u > MAX_PAGE_SIZE || at >= h.count || h.first < 8 || h.content > u || h.first > h.content { return .None }
+    if at >= ((h.content - h.first) >> 1) { return .None }
+    let off = std.bytes.load_u16_be(page, h.first + (at << 1)).to_u64()
+    let p_at = off + (h.first - 8)
+    if off < h.content || p_at + 4 > u { return .None }
+    let b0 = page[p_at]
+    if b0 < 3 || b0 >= 0x80 { return .None }
+    let total = b0.to_u64()
+    let start = p_at + 1
+    if total > max_local || total > u - start || page[start] != 3 { return .None }
+    let t0 = page[start + 1]
+    let t1 = page[start + 2]
+    if t1 < 1 || t1 > 9 || t1 == 7 { return .None }
+    let w1 = int_w(t1)
+    let key_off = start + 3
+    match key_kind {
+        .TextBin | .TextNoCase => {
+            if t0 < 13 || (t0 & 1) == 0 || t0 >= 0x80 { return .None }
+            let w0 = ((t0 - 13) >> 1).to_u64()
+            if 3 + w0 + w1 != total { return .None }
+            .Some((page_int_inline(page, key_off + w0, t1, w1), key_off, w0))
+        }
+        .Int => {
+            if t0 < 1 || t0 > 9 || t0 == 7 { return .None }
+            let w0 = int_w(t0)
+            if 3 + w0 + w1 != total { return .None }
+            .Some((page_int_inline(page, key_off + w0, t1, w1), key_off, w0))
+        }
+    }
+}
+
+/// Compare an arity-1 secondary index cell (leaf or interior) at `at` against
+/// the search target in physical index order (`desc`).
+/// Returns `0` = equal, `1` = strictly greater (past target), `2` = strictly less,
+/// `3` = fallback (overflow, multi-byte, unexpected serial type, or corrupt cell).
+@inline(always) @overflow(wrap)
+priv fn sec_peek_cell_cmp(page: [u8], h: PageLayout, at: u64, max_local: u64, key_kind: SecKeyKind,
+                          target: [u8], t0: u64, t_tail: u64, eq_int: i64, desc: bool) -> u8 {
+    let u = page.len()
+    if u > MAX_PAGE_SIZE || at >= h.count || h.first < 8 || h.content > u || h.first > h.content { return 3u8 }
+    if at >= ((h.content - h.first) >> 1) { return 3u8 }
+    let off = std.bytes.load_u16_be(page, h.first + (at << 1)).to_u64()
+    let p_at = off + (h.first - 8)
+    if off < h.content || p_at + 4 > u { return 3u8 }
+    let b0 = page[p_at]
+    if b0 < 3 || b0 >= 0x80 { return 3u8 }
+    let total = b0.to_u64()
+    let start = p_at + 1
+    if total > max_local || total > u - start || page[start] != 3 { return 3u8 }
+    let st0 = page[start + 1]
+    let st1 = page[start + 2]
+    if st1 < 1 || st1 > 9 || st1 == 7 { return 3u8 }
+    let w1 = int_w(st1)
+    if st0 == 0 {
+        if 3 + w1 != total { return 3u8 }
+        return if desc { 1u8 } else { 2u8 }
+    }
+    let key_off = start + 3
+    let raw: Ordering = match key_kind {
+        .TextBin => {
+            if st0 < 13 || (st0 & 1) == 0 || st0 >= 0x80 { return 3u8 }
+            let w0 = ((st0 - 13) >> 1).to_u64()
+            if 3 + w0 + w1 != total { return 3u8 }
+            cmp_page_bin_short(page, key_off, w0, target, t0, t_tail)
+        }
+        .TextNoCase => {
+            if st0 < 13 || (st0 & 1) == 0 || st0 >= 0x80 { return 3u8 }
+            let w0 = ((st0 - 13) >> 1).to_u64()
+            if 3 + w0 + w1 != total { return 3u8 }
+            cmp_text_nocase(page[key_off..(key_off + w0)], target)
+        }
+        .Int => {
+            if st0 < 1 || st0 > 9 || st0 == 7 { return 3u8 }
+            let w0 = int_w(st0)
+            if 3 + w0 + w1 != total { return 3u8 }
+            page_int_inline(page, key_off, st0, w0).cmp(eq_int)
+        }
+    }
+    match raw {
+        .Equal => 0u8,
+        .Greater => if desc { 2u8 } else { 1u8 },
+        .Less => if desc { 1u8 } else { 2u8 },
+    }
+}
+
+@derive(Copy)
+priv enum SecPageStep {
+    Descend { next: u32, at: u64, count: u64 },
+    LeafMiss,
+    LeafHitOne { rowid: i64, key_off: u32, key_len: u32 },
+    LeafHitMore { h: PageLayout, next_at: u64, rowid: i64, key_off: u32, key_len: u32 },
+    LeafEnd,
+    Fallback,
+}
+
+@inline(always) @overflow(wrap)
+priv fn seek_sec_step_page(page: [u8], key_kind: SecKeyKind, target: [u8], t0: u64, t_tail: u64,
+                           eq_int: i64, desc: bool, max_local: u64) -> SecPageStep {
+    let .Ok(h) = (try index_page_layout(page)) else { return .Fallback }
+    let fl: u8 = if desc { SF_DESC } else { 0u8 }
+    let meta = pack_meta(h, fl)
+    let packed = match key_kind {
+        .TextBin => seek_page_text_bin(page, target, meta, t0, t_tail),
+        .TextNoCase => seek_page_text_nocase(page, target, meta, t0, t_tail),
+        .Int => seek_page_int_eq(page, meta, eq_int),
+    }
+    let at = packed & 0xffff
+    let tag = packed >> 32
+    if tag == 4 { return .Fallback }
+    if h.kind == PAGE_INTERIOR_INDEX {
+        let next = if at == h.count {
+            let .Ok(rc) = (try page_right_child(page, 0)) else { return .Fallback }
+            rc
+        } else {
+            let .Ok(co) = (try h.cell(page, at)) else { return .Fallback }
+            let .Ok(ch) = (try be32(page, co)) else { return .Fallback }
+            ch
+        }
+        if next < 2 { return .Fallback }
+        return .Descend { next, at, count: h.count }
+    }
+    if tag == 1 {
+        if at < h.count && valid_rowid_arity1_cell(page, h, at) { return .LeafMiss }
+        return .Fallback
+    }
+    if tag == 0 {
+        let .Some((rowid, key_off, key_len)) = sec_cell_arity1(page, h, at, max_local, key_kind) else { return .Fallback }
+        if at + 1 < h.count {
+            let next_ord = sec_peek_cell_cmp(page, h, at + 1, max_local, key_kind, target, t0, t_tail, eq_int, desc)
+            if next_ord == 1u8 {
+                return .LeafHitOne { rowid, key_off: key_off.to_u32(), key_len: key_len.to_u32() }
+            }
+            if next_ord == 0u8 {
+                return .LeafHitMore { h, next_at: at + 1, rowid, key_off: key_off.to_u32(), key_len: key_len.to_u32() }
+            }
+            return .Fallback
+        }
+        return .LeafHitMore { h, next_at: h.count, rowid, key_off: key_off.to_u32(), key_len: key_len.to_u32() }
+    }
+    .LeafEnd
+}
+
+@inline(always)
+priv fn sec_record_match(rid: i64, mut count: u64, mut first_rid: i64, mut prev_rid: i64, mut out_rowids: Vec<i64>) -> bool {
+    if count == 0 {
+        first_rid = rid
+        prev_rid = rid
+        count = 1
+        return true
+    }
+    if rid <= prev_rid || count >= SEC_POINT_MAX_MATCHES { return false }
+    if count == 1 {
+        if out_rowids.len() < SEC_POINT_MAX_MATCHES { out_rowids = Vec.filled(SEC_POINT_MAX_MATCHES, 0i64) }
+        out_rowids[0] = first_rid
+    }
+    out_rowids[count] = rid
+    prev_rid = rid
+    count += 1
+    true
+}
+
+@inline
+priv fn sec_text_preloads(key_kind: SecKeyKind, target: [u8]) -> (u64, u64) {
+    let tlen = target.len()
+    if tlen < 8 { return (0u64, 0u64) }
+    let w0 = std.bytes.load_u64_be(target, 0)
+    let wt = std.bytes.load_u64_be(target, tlen - 8)
+    match key_kind {
+        .TextBin => (w0, wt),
+        .TextNoCase => (swar_ascii_lower(w0), swar_ascii_lower(wt)),
+        .Int => (0u64, 0u64),
+    }
+}
+
+/// Pack one ancestor interior frame `(pgno: u32, at: u16, count: u16)` into `u64`
+/// so the hot descent keeps a single 64-byte `[u64; 8]` stack frame instead of 256 bytes.
+@inline(always)
+priv fn pack_sec_anc(pgno: u32, at: u64, count: u64) -> u64 {
+    (pgno.to_u64() << 32u64) | ((at & 0xffffu64) << 16u64) | (count & 0xffffu64)
+}
+
+/// Cold continuation for interior hits, leaf-boundary hits, and multi-match
+/// non-unique runs on resident pages. Always clears `idx_slot` to `u32.MAX`
+/// when a second page is fetched so callers never read an evicted frame.
+@cold @overflow(wrap)
+priv fn sec_walk_more_resident(mut p: Pager, gen: u64, limit: u64, u: u64, max_pg: u64, max_local: u64,
+                               key_kind: SecKeyKind, target: [u8], t0: u64, t_tail: u64, eq_int: i64, desc: bool,
+                               path_in: [u64; 8], mut depth: u64,
+                               at_leaf_in: bool, leaf_slot_in: u32, leaf_h_in: PageLayout, leaf_at_in: u64,
+                               count_in: u64, first_rid_in: i64, mut out_rowids: Vec<i64>) -> SecSeekResult fails { Error } {
+    let path = [0u64; 32]
+    for k in 0u64..depth { path[k] = path_in[k] }
+    let at_leaf = at_leaf_in
+    let leaf_slot = leaf_slot_in
+    let leaf_h = leaf_h_in
+    let leaf_at = leaf_at_in
+    let count = count_in
+    let first_rid = first_rid_in
+    let rem_pages = reachable_pages(p)
+    let visited = depth + 1
+    let prev_rid = first_rid
+    let touched_extra_page = false
+    let first_slot = leaf_slot
+    let first_koff = 0u32
+    let first_klen = 0u32
+    loop {
+        if at_leaf {
+            let page = p.pool.slabs[leaf_slot.to_u64()].view_range(0, u)
+            let done = false
+            while leaf_at < leaf_h.count {
+                let cmp = sec_peek_cell_cmp(page, leaf_h, leaf_at, max_local, key_kind, target, t0, t_tail, eq_int, desc)
+                if cmp == 1u8 { done = true; break }
+                if cmp != 0u8 { return .Fallback }
+                let .Some((rid, ko, kl)) = sec_cell_arity1(page, leaf_h, leaf_at, max_local, key_kind) else { return .Fallback }
+                if count == 0 { first_slot = leaf_slot; first_koff = ko.to_u32(); first_klen = kl.to_u32() }
+                if !sec_record_match(rid, mut count, mut first_rid, mut prev_rid, mut out_rowids) { return .Fallback }
+                leaf_at += 1
+            }
+            if done { break }
+            at_leaf = false
+        }
+        while depth > 0 && ((path[depth - 1] >> 16u64) & 0xffffu64) >= (path[depth - 1] & 0xffffu64) {
+            depth -= 1
+        }
+        if depth == 0 { break }
+        let anc_w = path[depth - 1]
+        let anc_pg = (anc_w >> 32u64).to_u32()
+        let anc_at = (anc_w >> 16u64) & 0xffffu64
+        if anc_pg < 2 || anc_pg.to_u64() > max_pg || visited >= rem_pages { return .Fallback }
+        visited += 1
+        touched_extra_page = true
+        let .Some(anc_slot) = index_resident_slot(mut p, anc_pg, gen, limit)? else { return .Fallback }
+        let next_child = 0u32
+        let stop = false
+        {
+            let anc_page = p.pool.slabs[anc_slot.to_u64()].view_range(0, u)
+            let .Ok(anc_h) = (try index_page_layout(anc_page)) else { return .Fallback }
+            if anc_h.kind != PAGE_INTERIOR_INDEX || anc_at >= anc_h.count { return .Fallback }
+            let cmp = sec_peek_cell_cmp(anc_page, anc_h, anc_at, max_local, key_kind, target, t0, t_tail, eq_int, desc)
+            if cmp == 1u8 {
+                stop = true
+            } else if cmp == 0u8 {
+                let .Some((rid, ko, kl)) = sec_cell_arity1(anc_page, anc_h, anc_at, max_local, key_kind) else { return .Fallback }
+                if count == 0 { first_slot = anc_slot; first_koff = ko.to_u32(); first_klen = kl.to_u32() }
+                if !sec_record_match(rid, mut count, mut first_rid, mut prev_rid, mut out_rowids) { return .Fallback }
+                let next_idx = anc_at + 1
+                path[depth - 1] = pack_sec_anc(anc_pg, next_idx, anc_h.count)
+                next_child = if next_idx == anc_h.count {
+                    let .Ok(rc) = (try page_right_child(anc_page, 0)) else { return .Fallback }
+                    rc
+                } else {
+                    let .Ok(co) = (try anc_h.cell(anc_page, next_idx)) else { return .Fallback }
+                    let .Ok(ch) = (try be32(anc_page, co)) else { return .Fallback }
+                    ch
+                }
+            } else {
+                return .Fallback
+            }
+        }
+        if stop { break }
+        if next_child < 2 { return .Fallback }
+        let cur = next_child
+        loop {
+            if cur < 2 || cur.to_u64() > max_pg || visited >= rem_pages || depth >= 32 { return .Fallback }
+            visited += 1
+            let .Some(cslot) = index_resident_slot(mut p, cur, gen, limit)? else { return .Fallback }
+            let cpage = p.pool.slabs[cslot.to_u64()].view_range(0, u)
+            let .Ok(ch) = (try index_page_layout(cpage)) else { return .Fallback }
+            if ch.kind == PAGE_LEAF_INDEX {
+                leaf_slot = cslot
+                leaf_h = ch
+                leaf_at = 0
+                at_leaf = true
+                break
+            }
+            path[depth] = pack_sec_anc(cur, 0u64, ch.count)
+            depth += 1
+            cur = if ch.count == 0 {
+                let .Ok(rc) = (try page_right_child(cpage, 0)) else { return .Fallback }
+                rc
+            } else {
+                let .Ok(co) = (try ch.cell(cpage, 0)) else { return .Fallback }
+                let .Ok(child) = (try be32(cpage, co)) else { return .Fallback }
+                child
+            }
+        }
+    }
+    if count == 0 { return .Missing }
+    if count == 1 {
+        let out_slot = if touched_extra_page { std.u32.MAX } else { first_slot }
+        return .One { rowid: first_rid, idx_slot: out_slot, key_off: first_koff, key_len: first_klen }
+    }
+    .Many { count: count.to_u32() }
+}
+
+/// Resident-only single-column secondary-index point lookup.
+@overflow(wrap)
+priv fn seek_resident_sec_point(mut p: Pager, root: u32, key_kind: SecKeyKind, target: [u8], eq_int: i64,
+                                desc: bool, mut out_rowids: Vec<i64>) -> SecSeekResult fails { Error } {
+    if p.phase is .Poisoned || root < 2 { return .Fallback }
+    let gen = seek_memo_gen_fast(mut p)
+    if gen == 0 { return .Fallback }
+    let u = usable(p)
+    let max_pg = page_count(p)
+    let limit = main_seek_limit(p)
+    let max_local = max_local_1b(u)
+    let (t0, t_tail) = sec_text_preloads(key_kind, target)
+    let path = [0u64; 8]
+    let depth = 0u64
+    let cur = root
+    for _step in 0..8 {
+        if cur < 2 || cur.to_u64() > max_pg { return .Fallback }
+        let .Some(slot) = index_resident_slot(mut p, cur, gen, limit)? else { return .Fallback }
+        let step = {
+            let page = p.pool.slabs[slot.to_u64()].view_range(0, u)
+            seek_sec_step_page(page, key_kind, target, t0, t_tail, eq_int, desc, max_local)
+        }
+        match step {
+            .Descend { next, at, count } => {
+                if depth >= 8 { return .Fallback }
+                path[depth] = pack_sec_anc(cur, at, count)
+                depth += 1
+                cur = next
+            }
+            .LeafMiss => return .Missing,
+            .LeafHitOne { rowid, key_off, key_len } => {
+                return .One { rowid, idx_slot: slot, key_off, key_len }
+            }
+            .LeafHitMore { h, next_at, rowid, key_off, key_len } => {
+                if next_at >= h.count && depth == 0 {
+                    return .One { rowid, idx_slot: slot, key_off, key_len }
+                }
+                return sec_walk_more_resident(
+                    mut p, gen, limit, u, max_pg, max_local,
+                    key_kind, target, t0, t_tail, eq_int, desc,
+                    path, mut depth,
+                    next_at < h.count, slot, h, next_at, 1u64, rowid, mut out_rowids,
+                )?
+            }
+            .LeafEnd => {
+                if depth == 0 { return .Missing }
+                let empty_h = PageLayout { kind: 0, first: 0, count: 0, content: 0 }
+                return sec_walk_more_resident(
+                    mut p, gen, limit, u, max_pg, max_local,
+                    key_kind, target, t0, t_tail, eq_int, desc,
+                    path, mut depth,
+                    false, slot, empty_h, 0u64, 0u64, 0i64, mut out_rowids,
+                )?
+            }
+            .Fallback => return .Fallback,
+        }
+    }
+    .Fallback
+}
+
+/// Cold continuation for interior hits, leaf-boundary hits, and multi-match
+/// runs directly over a clean in-memory `p.memory.bytes` image.
+@cold @overflow(wrap)
+priv fn sec_walk_more_memory(mut p: Pager, ps_shift: u64, u: u64, max_pg: u64, max_local: u64,
+                             key_kind: SecKeyKind, target: [u8], t0: u64, t_tail: u64, eq_int: i64, desc: bool,
+                             path_in: [u64; 8], mut depth: u64,
+                             at_leaf_in: bool, leaf_pg_in: u32, leaf_h_in: PageLayout, leaf_at_in: u64,
+                             count_in: u64, first_rid_in: i64, first_koff_in: u32, first_klen_in: u32,
+                             mut out_rowids: Vec<i64>) -> SecSeekResult {
+    let path = [0u64; 32]
+    for k in 0u64..depth { path[k] = path_in[k] }
+    let at_leaf = at_leaf_in
+    let leaf_pg = leaf_pg_in
+    let leaf_h = leaf_h_in
+    let leaf_at = leaf_at_in
+    let count = count_in
+    let first_rid = first_rid_in
+    let first_pg = leaf_pg_in
+    let first_koff = first_koff_in
+    let first_klen = first_klen_in
+    let rem_pages = reachable_pages(p)
+    let visited = depth + 1
+    let prev_rid = first_rid
+    let img_len = p.memory.bytes.len()
+    loop {
+        if at_leaf {
+            let loff = (leaf_pg.to_u64() - 1u64) << ps_shift
+            if loff + u > img_len { return .Fallback }
+            let page = p.memory.bytes.view_range(loff, loff + u)
+            let done = false
+            while leaf_at < leaf_h.count {
+                let cmp = sec_peek_cell_cmp(page, leaf_h, leaf_at, max_local, key_kind, target, t0, t_tail, eq_int, desc)
+                if cmp == 1u8 { done = true; break }
+                if cmp != 0u8 { return .Fallback }
+                let .Some((rid, ko, kl)) = sec_cell_arity1(page, leaf_h, leaf_at, max_local, key_kind) else { return .Fallback }
+                if count == 0 { first_pg = leaf_pg; first_koff = ko.to_u32(); first_klen = kl.to_u32() }
+                if !sec_record_match(rid, mut count, mut first_rid, mut prev_rid, mut out_rowids) { return .Fallback }
+                leaf_at += 1
+            }
+            if done { break }
+            at_leaf = false
+        }
+        while depth > 0 && ((path[depth - 1] >> 16u64) & 0xffffu64) >= (path[depth - 1] & 0xffffu64) {
+            depth -= 1
+        }
+        if depth == 0 { break }
+        let anc_w = path[depth - 1]
+        let anc_pg = (anc_w >> 32u64).to_u32()
+        let anc_at = (anc_w >> 16u64) & 0xffffu64
+        if anc_pg < 2 || anc_pg.to_u64() > max_pg || is_lock_page(p.pool.geometry, anc_pg.to_u64()) || visited >= rem_pages {
+            return .Fallback
+        }
+        visited += 1
+        if !charge_requests(mut p, 1) { return .Fallback }
+        let aoff = (anc_pg.to_u64() - 1u64) << ps_shift
+        if aoff + u > img_len { return .Fallback }
+        let next_child = 0u32
+        let stop = false
+        {
+            let anc_page = p.memory.bytes.view_range(aoff, aoff + u)
+            let .Ok(anc_h) = (try index_page_layout(anc_page)) else { return .Fallback }
+            if anc_h.kind != PAGE_INTERIOR_INDEX || anc_at >= anc_h.count { return .Fallback }
+            let cmp = sec_peek_cell_cmp(anc_page, anc_h, anc_at, max_local, key_kind, target, t0, t_tail, eq_int, desc)
+            if cmp == 1u8 {
+                stop = true
+            } else if cmp == 0u8 {
+                let .Some((rid, ko, kl)) = sec_cell_arity1(anc_page, anc_h, anc_at, max_local, key_kind) else { return .Fallback }
+                if count == 0 { first_pg = anc_pg; first_koff = ko.to_u32(); first_klen = kl.to_u32() }
+                if !sec_record_match(rid, mut count, mut first_rid, mut prev_rid, mut out_rowids) { return .Fallback }
+                let next_idx = anc_at + 1
+                path[depth - 1] = pack_sec_anc(anc_pg, next_idx, anc_h.count)
+                next_child = if next_idx == anc_h.count {
+                    let .Ok(rc) = (try page_right_child(anc_page, 0)) else { return .Fallback }
+                    rc
+                } else {
+                    let .Ok(co) = (try anc_h.cell(anc_page, next_idx)) else { return .Fallback }
+                    let .Ok(ch) = (try be32(anc_page, co)) else { return .Fallback }
+                    ch
+                }
+            } else {
+                return .Fallback
+            }
+        }
+        if stop { break }
+        if next_child < 2 { return .Fallback }
+        let cur = next_child
+        loop {
+            if cur < 2 || cur.to_u64() > max_pg || is_lock_page(p.pool.geometry, cur.to_u64()) || visited >= rem_pages || depth >= 32 {
+                return .Fallback
+            }
+            visited += 1
+            if !charge_requests(mut p, 1) { return .Fallback }
+            let coff = (cur.to_u64() - 1u64) << ps_shift
+            if coff + u > img_len { return .Fallback }
+            let cpage = p.memory.bytes.view_range(coff, coff + u)
+            let .Ok(ch) = (try index_page_layout(cpage)) else { return .Fallback }
+            if ch.kind == PAGE_LEAF_INDEX {
+                leaf_pg = cur
+                leaf_h = ch
+                leaf_at = 0
+                at_leaf = true
+                break
+            }
+            path[depth] = pack_sec_anc(cur, 0u64, ch.count)
+            depth += 1
+            cur = if ch.count == 0 {
+                let .Ok(rc) = (try page_right_child(cpage, 0)) else { return .Fallback }
+                rc
+            } else {
+                let .Ok(co) = (try ch.cell(cpage, 0)) else { return .Fallback }
+                let .Ok(child) = (try be32(cpage, co)) else { return .Fallback }
+                child
+            }
+        }
+    }
+    if count == 0 { return .Missing }
+    if count == 1 {
+        return .One { rowid: first_rid, idx_slot: first_pg, key_off: first_koff, key_len: first_klen }
+    }
+    .Many { count: count.to_u32() }
+}
+
+/// Zero-copy direct single-column secondary-index point lookup over a clean
+/// in-memory `p.memory.bytes` snapshot (`idx_slot` in `.One` is the `pgno`).
+@overflow(wrap)
+priv fn seek_memory_sec_point(mut p: Pager, root: u32, key_kind: SecKeyKind, target: [u8], eq_int: i64,
+                              desc: bool, mut out_rowids: Vec<i64>) -> SecSeekResult {
+    if root < 2 { return .Fallback }
+    let g = p.pool.geometry
+    let ps_shift = g.size.trailing_zeros()
+    let u = g.usable
+    let max_pg = page_count(p)
+    let img_len = p.memory.bytes.len()
+    let max_local = max_local_1b(u)
+    let (t0, t_tail) = sec_text_preloads(key_kind, target)
+    let path = [0u64; 8]
+    let depth = 0u64
+    let cur = root
+    for _step in 0..8 {
+        if cur < 2 || cur.to_u64() > max_pg || is_lock_page(g, cur.to_u64()) { return .Fallback }
+        let off = (cur.to_u64() - 1u64) << ps_shift
+        if off + u > img_len || !charge_requests(mut p, 1) { return .Fallback }
+        let step = {
+            let page = p.memory.bytes.view_range(off, off + u)
+            seek_sec_step_page(page, key_kind, target, t0, t_tail, eq_int, desc, max_local)
+        }
+        match step {
+            .Descend { next, at, count } => {
+                if depth >= 8 { return .Fallback }
+                path[depth] = pack_sec_anc(cur, at, count)
+                depth += 1
+                cur = next
+            }
+            .LeafMiss => return .Missing,
+            .LeafHitOne { rowid, key_off, key_len } => {
+                return .One { rowid, idx_slot: cur, key_off, key_len }
+            }
+            .LeafHitMore { h, next_at, rowid, key_off, key_len } => {
+                if next_at >= h.count && depth == 0 {
+                    return .One { rowid, idx_slot: cur, key_off, key_len }
+                }
+                return sec_walk_more_memory(
+                    mut p, ps_shift, u, max_pg, max_local,
+                    key_kind, target, t0, t_tail, eq_int, desc,
+                    path, mut depth,
+                    next_at < h.count, cur, h, next_at, 1u64, rowid, key_off, key_len, mut out_rowids,
+                )
+            }
+            .LeafEnd => {
+                if depth == 0 { return .Missing }
+                let empty_h = PageLayout { kind: 0, first: 0, count: 0, content: 0 }
+                return sec_walk_more_memory(
+                    mut p, ps_shift, u, max_pg, max_local,
+                    key_kind, target, t0, t_tail, eq_int, desc,
+                    path, mut depth,
+                    false, cur, empty_h, 0u64, 0u64, 0i64, 0u32, 0u32, mut out_rowids,
+                )
+            }
+            .Fallback => return .Fallback,
+        }
+    }
+    .Fallback
+}
+
+/// Disk-capable continuation for interior hits, leaf-boundary hits, and
+/// multi-match non-unique runs.
+@cold @overflow(wrap)
+priv fn sec_walk_more_fs(mut p: Pager, gen: u64, u: u64, max_pg: u64, max_local: u64,
+                         key_kind: SecKeyKind, target: [u8], t0: u64, t_tail: u64, eq_int: i64, desc: bool,
+                         mut path_pg: [u32; 32], mut path_at: [u16; 32], mut path_cnt: [u16; 32], mut depth: u64,
+                         at_leaf_in: bool, leaf_slot_in: u32, leaf_h_in: PageLayout, leaf_at_in: u64,
+                         count_in: u64, first_rid_in: i64, mut out_rowids: Vec<i64>) -> SecSeekResult needs { std.sys.Fs } fails { Error } {
+    let at_leaf = at_leaf_in
+    let leaf_slot = leaf_slot_in
+    let leaf_h = leaf_h_in
+    let leaf_at = leaf_at_in
+    let count = count_in
+    let first_rid = first_rid_in
+    let rem_pages = reachable_pages(p)
+    let visited = depth + 1
+    let prev_rid = first_rid
+    let touched_extra_page = false
+    let first_slot = leaf_slot
+    let first_koff = 0u32
+    let first_klen = 0u32
+    loop {
+        if at_leaf {
+            let page = p.pool.slabs[leaf_slot.to_u64()].view_range(0, u)
+            let done = false
+            while leaf_at < leaf_h.count {
+                let cmp = sec_peek_cell_cmp(page, leaf_h, leaf_at, max_local, key_kind, target, t0, t_tail, eq_int, desc)
+                if cmp == 1u8 { done = true; break }
+                if cmp != 0u8 { return .Fallback }
+                let .Some((rid, ko, kl)) = sec_cell_arity1(page, leaf_h, leaf_at, max_local, key_kind) else { return .Fallback }
+                if count == 0 { first_slot = leaf_slot; first_koff = ko.to_u32(); first_klen = kl.to_u32() }
+                if !sec_record_match(rid, mut count, mut first_rid, mut prev_rid, mut out_rowids) { return .Fallback }
+                leaf_at += 1
+            }
+            if done { break }
+            at_leaf = false
+        }
+        while depth > 0 && path_at[depth - 1].to_u64() >= path_cnt[depth - 1].to_u64() {
+            depth -= 1
+        }
+        if depth == 0 { break }
+        let anc_pg = path_pg[depth - 1]
+        let anc_at = path_at[depth - 1].to_u64()
+        if anc_pg < 2 || anc_pg.to_u64() > max_pg || visited >= rem_pages { return .Fallback }
+        visited += 1
+        touched_extra_page = true
+        let anc_t = seek_fetch_ticket(mut p, anc_pg, gen)?
+        if gen == 0 && (p.phase is .Opening || p.phase is .Poisoned) { return .Fallback }
+        let anc_slot = anc_t.slot.raw
+        let next_child = 0u32
+        let stop = false
+        {
+            let anc_page = p.pool.slabs[anc_slot.to_u64()].view_range(0, u)
+            let .Ok(anc_h) = (try index_page_layout(anc_page)) else { return .Fallback }
+            if anc_h.kind != PAGE_INTERIOR_INDEX || anc_at >= anc_h.count { return .Fallback }
+            let cmp = sec_peek_cell_cmp(anc_page, anc_h, anc_at, max_local, key_kind, target, t0, t_tail, eq_int, desc)
+            if cmp == 1u8 {
+                stop = true
+            } else if cmp == 0u8 {
+                let .Some((rid, ko, kl)) = sec_cell_arity1(anc_page, anc_h, anc_at, max_local, key_kind) else { return .Fallback }
+                if count == 0 { first_slot = anc_slot; first_koff = ko.to_u32(); first_klen = kl.to_u32() }
+                if !sec_record_match(rid, mut count, mut first_rid, mut prev_rid, mut out_rowids) { return .Fallback }
+                let next_idx = anc_at + 1
+                path_at[depth - 1] = next_idx.to_u16()
+                next_child = if next_idx == anc_h.count {
+                    let .Ok(rc) = (try page_right_child(anc_page, 0)) else { return .Fallback }
+                    rc
+                } else {
+                    let .Ok(co) = (try anc_h.cell(anc_page, next_idx)) else { return .Fallback }
+                    let .Ok(ch) = (try be32(anc_page, co)) else { return .Fallback }
+                    ch
+                }
+            } else {
+                return .Fallback
+            }
+        }
+        if stop { break }
+        if next_child < 2 { return .Fallback }
+        let cur = next_child
+        loop {
+            if cur < 2 || cur.to_u64() > max_pg || visited >= rem_pages || depth >= 32 { return .Fallback }
+            visited += 1
+            let ct = seek_fetch_ticket(mut p, cur, gen)?
+            if gen == 0 && (p.phase is .Opening || p.phase is .Poisoned) { return .Fallback }
+            let cslot = ct.slot.raw
+            let cpage = p.pool.slabs[cslot.to_u64()].view_range(0, u)
+            let .Ok(ch) = (try index_page_layout(cpage)) else { return .Fallback }
+            if ch.kind == PAGE_LEAF_INDEX {
+                leaf_slot = cslot
+                leaf_h = ch
+                leaf_at = 0
+                at_leaf = true
+                break
+            }
+            path_pg[depth] = cur
+            path_at[depth] = 0u16
+            path_cnt[depth] = ch.count.to_u16()
+            depth += 1
+            cur = if ch.count == 0 {
+                let .Ok(rc) = (try page_right_child(cpage, 0)) else { return .Fallback }
+                rc
+            } else {
+                let .Ok(co) = (try ch.cell(cpage, 0)) else { return .Fallback }
+                let .Ok(child) = (try be32(cpage, co)) else { return .Fallback }
+                child
+            }
+        }
+    }
+    if count == 0 { return .Missing }
+    if count == 1 {
+        let out_slot = if touched_extra_page { std.u32.MAX } else { first_slot }
+        return .One { rowid: first_rid, idx_slot: out_slot, key_off: first_koff, key_len: first_klen }
+    }
+    .Many { count: count.to_u32() }
+}
+
+/// Disk-capable single-column secondary-index point lookup. Warms `memo.pages`
+/// on cold/WAL pages; returns `.Fallback` on overflow, multi-byte varints,
+/// unexpected types, or `> SEC_POINT_MAX_MATCHES` duplicate hits.
+@overflow(wrap)
+priv fn seek_local_sec_point(mut p: Pager, root: u32, key_kind: SecKeyKind, target: [u8], eq_int: i64,
+                             desc: bool, mut out_rowids: Vec<i64>) -> SecSeekResult needs { std.sys.Fs } fails { Error } {
+    if p.phase is .Poisoned || root < 2 { return .Fallback }
+    let gen = seek_memo_gen_fast(mut p)
+    let u = usable(p)
+    let max_pg = page_count(p)
+    let max_local = max_local_1b(u)
+    let (t0, t_tail) = sec_text_preloads(key_kind, target)
+    let path_pg = [0u32; 32]
+    let path_at = [0u16; 32]
+    let path_cnt = [0u16; 32]
+    let depth = 0u64
+    let cur = root
+    for _step in 0..MAX_BTREE_DEPTH {
+        if cur < 2 || cur.to_u64() > max_pg { return .Fallback }
+        let t = seek_fetch_ticket(mut p, cur, gen)?
+        if gen == 0 && (p.phase is .Opening || p.phase is .Poisoned) { return .Fallback }
+        let slot = t.slot.raw
+        let step = {
+            let page = p.pool.slabs[slot.to_u64()].view_range(0, u)
+            seek_sec_step_page(page, key_kind, target, t0, t_tail, eq_int, desc, max_local)
+        }
+        match step {
+            .Descend { next, at, count } => {
+                if depth >= 32 { return .Fallback }
+                path_pg[depth] = cur
+                path_at[depth] = at.to_u16()
+                path_cnt[depth] = count.to_u16()
+                depth += 1
+                cur = next
+            }
+            .LeafMiss => return .Missing,
+            .LeafHitOne { rowid, key_off, key_len } => {
+                return .One { rowid, idx_slot: slot, key_off, key_len }
+            }
+            .LeafHitMore { h, next_at, rowid, key_off, key_len } => {
+                if next_at >= h.count && depth == 0 {
+                    return .One { rowid, idx_slot: slot, key_off, key_len }
+                }
+                return sec_walk_more_fs(
+                    mut p, gen, u, max_pg, max_local,
+                    key_kind, target, t0, t_tail, eq_int, desc,
+                    mut path_pg, mut path_at, mut path_cnt, mut depth,
+                    next_at < h.count, slot, h, next_at, 1u64, rowid, mut out_rowids,
+                )?
+            }
+            .LeafEnd => {
+                if depth == 0 { return .Missing }
+                let empty_h = PageLayout { kind: 0, first: 0, count: 0, content: 0 }
+                return sec_walk_more_fs(
+                    mut p, gen, u, max_pg, max_local,
+                    key_kind, target, t0, t_tail, eq_int, desc,
+                    mut path_pg, mut path_at, mut path_cnt, mut depth,
+                    false, slot, empty_h, 0u64, 0u64, 0i64, mut out_rowids,
+                )?
+            }
+            .Fallback => return .Fallback,
+        }
+    }
+    .Fallback
 }

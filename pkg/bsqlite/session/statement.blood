@@ -90,7 +90,7 @@ priv struct SchemaStamp { priv layout: Epoch, priv semantics: Epoch }
 // the tag directly and borrow only the selected payload. A read the
 // frame can serve is bound once as a `Select`; others rebind per execution.
 priv enum PreparedBody {
-    Single(FastSelect), Point(Box<FastPoint>), Select(Box<SelectPlan>), BoundRead(Vec<BoundReadPlan>), Join(Vec<JoinPlan>), Data(Box<Program>), Command(Control), Schema(Box<SchemaEdit>),
+    Single(FastSelect), Point(Box<FastPoint>), SecPoint(Box<FastSecPoint>), Select(Box<SelectPlan>), BoundRead(Vec<BoundReadPlan>), Join(Vec<JoinPlan>), Data(Box<Program>), Command(Control), Schema(Box<SchemaEdit>),
 }
 priv const EXPIRED_EPOCH: Epoch = Epoch { raw: 0 }
 priv const EXPIRED_STAMP: SchemaStamp = SchemaStamp { layout: EXPIRED_EPOCH, semantics: EXPIRED_EPOCH }
@@ -227,6 +227,7 @@ priv struct PointSyntax {
 priv enum PointPlan {
     Single { fast: FastSelect, name: str, decl: str, arity: u32 },
     Point { point: Box<FastPoint>, cols: Vec<ColSpec>, arity: u32 },
+    SecPoint { point: Box<FastSecPoint>, cols: Vec<ColSpec>, arity: u32 },
 }
 
 @inline
@@ -364,9 +365,82 @@ priv fn point_col_decl(table: Table, ci: u32) -> str {
     } else { table.cols[ci].decl.clone() }
 }
 
-/// Bind and plan a fresh [[PointSyntax]] directly into `FastSelect` or
-/// `FastPoint` without constructing a `Query` arena. Returns `.None` for any
-/// schema detail the general planner must inspect (defaults, views, errors).
+priv fn bind_sec_point_syntax(pages: u64, cat: Catalog, table: Table, ti: u64, ki: u32,
+                              idxs: [u32; 8], ncols: u64, slot: u32, budget: u64, arity: u32) -> Option<PointPlan> {
+    if ki == ROWID_COL || table.rowid_alias == .Some(ki) || ki.to_u64() >= table.cols.len() { return .None }
+    let kcol = table.cols[ki]
+    if kcol.coll is .Unknown || kcol.slot < 0 || kcol.slot.to_u64() >= LOCAL_FIELDS ||
+        kcol.generated_virtual || kcol.generated || !(kcol.dflt is .None | .Null) {
+        return .None
+    }
+    let key_kind: SecKeyKind = if kcol.affinity is .Text && kcol.coll is .Binary {
+        .TextBin
+    } else if kcol.affinity is .Text && kcol.coll is .NoCase {
+        .TextNoCase
+    } else if kcol.affinity is .Integer | .Numeric {
+        .Int
+    } else {
+        return .None
+    }
+    let best_ix: Option<u64> = .None
+    let best_unique = false
+    for i in 0u64..cat.schema.indexes.len() {
+        let ix = cat.schema.indexes[i]
+        if !name_eq(ix.table, table.name) || ix.predicate.len() != 0 { continue }
+        if ix.root < 2 || ix.root.to_u64() > pages { continue }
+        if ix.layout.arity != 1 || ix.layout.keys.len() != 1 { continue }
+        let k0 = ix.layout.keys[0]
+        if k0.column != ki || k0.coll != kcol.coll { continue }
+        if best_ix is .None || (ix.unique && !best_unique) {
+            best_ix = .Some(i)
+            best_unique = ix.unique
+            if best_unique { break }
+        }
+    }
+    let .Some(ix_i) = best_ix else { return .None }
+    let ix = cat.schema.indexes[ix_i]
+    let desc = ix.layout.keys[0].desc
+    let fields = [PointField.Rowid; 8]
+    let proj_need = 0u64
+    let covering = true
+    let field_is_key = 0u8
+    let columns: Vec<ColSpec> = Vec.with_capacity(ncols)
+    for k in 0..ncols {
+        let ci = idxs[k]
+        if ci == ROWID_COL || table.rowid_alias == .Some(ci) {
+            if ci != ROWID_COL && table.cols[ci].coll is .Unknown { return .None }
+            let coll = if ci == ROWID_COL { Collation.Binary } else { table.cols[ci].coll }
+            let spec = result_column(point_col_label(table, ci), .Integer, coll, k)
+            spec.decl = point_col_decl(table, ci)
+            spec.has_coll = ci != ROWID_COL
+            columns.push(move spec)
+        } else {
+            let col = table.cols[ci]
+            if col.coll is .Unknown || col.slot < 0 || col.slot.to_u64() >= LOCAL_FIELDS ||
+                col.generated_virtual || col.generated || !(col.dflt is .None | .Null) { return .None }
+            let fs = col.slot.to_u64()
+            fields[k] = .Stored { slot: fs, affinity: col.affinity }
+            if fs + 1 > proj_need { proj_need = fs + 1 }
+            if ci == ki { field_is_key |= (1u8 << k.to_u8()) } else { covering = false }
+            let spec = result_column(col.name.clone(), col.affinity, col.coll, k)
+            spec.decl = col.decl.clone()
+            spec.has_coll = true
+            columns.push(move spec)
+        }
+    }
+    let key_slot = kcol.slot.to_u64()
+    let need = std.num.max(proj_need, key_slot + 1)
+    let point = Box.new(FastSecPoint {
+        slot, table_root: table.root, idx_root: ix.root, table: ti, index: ix_i,
+        budget, count: ncols, need, proj_need, key_slot, key_aff: kcol.affinity,
+        key_kind, desc, unique: ix.unique, covering, field_is_key, fields,
+    })
+    .Some(.SecPoint { point: move point, cols: move columns, arity })
+}
+
+/// Bind and plan a fresh [[PointSyntax]] directly into `FastSelect`,
+/// `FastPoint`, or `FastSecPoint` without constructing a `Query` arena. Returns
+/// `.None` for any schema detail the general planner must inspect.
 priv fn bind_point_syntax(pages: u64, cat: Catalog, b: [u8], syn: PointSyntax) -> Option<PointPlan> {
     let arity = syn.arity
     let slot = arity - 1
@@ -435,7 +509,10 @@ priv fn bind_point_syntax(pages: u64, cat: Catalog, b: [u8], syn: PointSyntax) -
         let point = Box.new(FastPoint { slot, root: table.root, table: ti, budget, count: ncols, need, fields, key: .ClusterTextBin(term.desc) })
         return .Some(.Point { point: move point, cols: move columns, arity })
     }
-    if ki != ROWID_COL && (table.rowid_alias != .Some(ki) || table.cols[ki].coll is .Unknown) { return .None }
+    if ki != ROWID_COL && table.rowid_alias != .Some(ki) {
+        return bind_sec_point_syntax(pages, cat, table, ti, ki, idxs, ncols, slot, budget, arity)
+    }
+    if ki != ROWID_COL && table.cols[ki].coll is .Unknown { return .None }
     if ncols == 1 {
         let ci = idxs[0]
         let field: PointField = if ci == ROWID_COL || table.rowid_alias == .Some(ci) {
@@ -570,7 +647,7 @@ priv fn prepare_sql_next(mut s: Session, text: str, form: ReadForm) -> PreparedN
 priv fn has_fast_plan(plan: PreparedSql) -> bool {
     if plan.fast is .Some || plan.range_sum.root != 0 { return true }
     match plan.body {
-        .Single(_) | .Point(_) | .BoundRead(_) | .Join(_) => true,
+        .Single(_) | .Point(_) | .SecPoint(_) | .BoundRead(_) | .Join(_) => true,
         .Select(rp) => rp.view().range.count != 0,
         _ => false,
     }
@@ -611,6 +688,10 @@ priv fn prepare_sql_checked(mut s: Session, text: str, form: ReadForm) -> Prepar
                     }
                     .Point { point, cols, arity } => PreparedSql {
                         arity, page_access: false, writes: false, uses_clock: false, trusted_snapshot: false, stamp, expire, body: .Point(move point),
+                        source: "", single_name: "", single_decl: "", columns: move cols, fragments: [], fast: .None, hash_key: s.hash_key,
+                    }
+                    .SecPoint { point, cols, arity } => PreparedSql {
+                        arity, page_access: false, writes: false, uses_clock: false, trusted_snapshot: false, stamp, expire, body: .SecPoint(move point),
                         source: "", single_name: "", single_decl: "", columns: move cols, fragments: [], fast: .None, hash_key: s.hash_key,
                     }
                 }
