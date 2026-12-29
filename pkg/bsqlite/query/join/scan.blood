@@ -669,6 +669,308 @@ priv fn outer_projection(q: Query, t: TableRef, table: Table, scan: SourceScan, 
     .Some(source_projection(q, table, step.width, demand.view_of(), rowid)?)
 }
 
+/// Compact descriptor for a direct leaf-scan grouped hash join:
+/// single-term aggregate over an integer-keyed dense inner `IntLookup`
+/// (`<= 256` distinct keys spanning `< 256` integer values).
+@derive(Copy)
+priv struct DirectJoinGroup {
+    priv active: bool = false,
+    priv is_real: bool = false,
+    priv need: u8 = 0,
+    priv key_slot: u8 = 0,
+    priv val_slot: u8 = RANGE_ROWID,
+    priv agg_op: u8 = 0,
+    priv key_base: u64 = 0,
+    priv max_chain: u64 = 1,
+}
+
+priv fn find_fast_col(sscan: SourceScan, start: u64, ci: u64) -> Option<(u8, bool)> {
+    if ci < start { return .None }
+    let local = ci - start
+    if local == 0 && sscan.has_rowid && sscan.need_rowid {
+        return .Some((RANGE_ROWID, false))
+    }
+    for j in 0..sscan.fast_count.to_u64() {
+        if sscan.fast_dst[j].to_u64() == local {
+            return .Some((sscan.fast_slot[j], sscan.fast_real[j]))
+        }
+    }
+    .None
+}
+
+/// Bit layout of each `key_info[idx]` word in the 256-entry dense join map:
+/// - bits `0..15`: `gi + 1` (0 = absent or unwarmed)
+/// - bits `16..30`: exact `join_step` count for probing `key_base + idx`
+/// - bit `31`: `1` iff `key_base + idx` is present in `lookup`
+priv const DJ_PRESENT_BIT: u32 = 0x8000_0000u32
+
+/// Inspect a materialized `IntLookup` once before the outer scan to check if
+/// all keys are distinct and fit inside a 256-value integer window. Populates
+/// `key_info[idx]` with presence bit and exact `join_step` count (including
+/// hash-bucket collisions on both hits and misses).
+@overflow(wrap)
+priv fn direct_join_group_setup(
+    q: Query, sscan: SourceScan, start: u64, grouped: JoinGroupArgs, lookup: IntLookup,
+    mut key_info: [u32; 256],
+) -> DirectJoinGroup {
+    let off = DirectJoinGroup {}
+    if grouped.count != 1 || !sscan.fast_load || sscan.fast_need == 0 || sscan.fast_need > 7 ||
+       lookup.head.is_empty() || lookup.keys.is_empty() || lookup.keys.len() > 256 {
+        return off
+    }
+    let .Some((kslot, kreal)) = find_fast_col(sscan, start, lookup.key.left.to_u64()) else { return off }
+    if kreal || (kslot != RANGE_ROWID && kslot >= sscan.fast_need) { return off }
+    let agg_op: u8 = match q.agg_args[0].func {
+        .Count => if grouped.cols[0] == ROWID_COL { 0u8 } else { 1u8 },
+        .Sum | .Total | .Avg => 2u8,
+        _ => return off,
+    }
+    let vslot = RANGE_ROWID
+    let vreal = false
+    if agg_op != 0u8 {
+        let .Some((vs, vr)) = find_fast_col(sscan, start, grouped.cols[0].to_u64()) else { return off }
+        if vs != RANGE_ROWID && vs >= sscan.fast_need { return off }
+        vslot = vs
+        vreal = vr
+    }
+    if vreal && agg_op < 2u8 { return off }
+    // Ensure no extra non-key/non-agg demanded column can populate `tuple.bytes`
+    // differently from the `tuple.bytes.len() == 0` guard in `scan_rowid_outer`.
+    let expected_cols: u64 = if agg_op == 0u8 {
+        if kslot == RANGE_ROWID { 0 } else { 1 }
+    } else if vslot == kslot {
+        if kslot == RANGE_ROWID { 0 } else { 1 }
+    } else {
+        (if kslot == RANGE_ROWID { 0u64 } else { 1u64 }) + (if vslot == RANGE_ROWID { 0u64 } else { 1u64 })
+    }
+    if sscan.fast_count.to_u64() > expected_cols { return off }
+    let min_k = lookup.keys[0]
+    let max_k = min_k
+    for k in lookup.keys {
+        if k < min_k { min_k = k }
+        if k > max_k { max_k = k }
+    }
+    let span = max_k.to_u64().wrapping_sub(min_k.to_u64())
+    if span >= 256 { return off }
+    let key_base = min_k.to_u64()
+    for pos in 0..lookup.keys.len() {
+        let idx = lookup.keys[pos].to_u64().wrapping_sub(key_base)
+        if (key_info[idx] & DJ_PRESENT_BIT) != 0u32 { return off }
+        key_info[idx] = DJ_PRESENT_BIT
+    }
+    let max_chain = 1u64
+    for idx in 0u64..256u64 {
+        let target = key_base.wrapping_add(idx).to_i64()
+        let cur = lookup.head[lookup.hash_key.hash13_le(target.to_u64(), 8u64) & lookup.mask]
+        let steps = 0u64
+        while cur != EMPTY_SLOT {
+            steps += 1
+            cur = lookup.next[cur.to_u64()]
+        }
+        if steps > 32_767 { return off }
+        if steps > max_chain { max_chain = steps }
+        key_info[idx] |= (steps.to_u32() << 16)
+    }
+    DirectJoinGroup {
+        active: true, is_real: vreal, need: sscan.fast_need,
+        key_slot: kslot, val_slot: vslot, agg_op, key_base, max_chain,
+    }
+}
+
+/// Direct borrowed-leaf grouped hash-join kernel for single-term integer
+/// aggregates (`COUNT(*)`/`COUNT(col)`/`SUM`/`TOTAL`/`AVG`) over a dense
+/// integer-keyed dimension table. Uses `PrefixPairCache`, a single packed
+/// `key_info` word per key, and single-cache-line `[FlatIntAcc; 256]`.
+@inline(never) @overflow(wrap)
+priv fn fast_join_group_leaf_int1(
+    page: [u8], first: u64, content: u64, start: u64, end: u64,
+    dj: DirectJoinGroup, key_info: [u32; 256], mut pc: PrefixPairCache,
+    mut previous: Option<i64>, mut flat: [FlatIntAcc; 256],
+    mut steps_delta: u64, mut seen_delta: u64,
+) -> u64 {
+    let u = page.len()
+    let need = dj.need.to_u64()
+    if start >= end || u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || first > u ||
+       content > u || end > (u - first) >> 1 || need == 0 || need > 7 ||
+       dj.key_slot == RANGE_ROWID {
+        return start
+    }
+    let min_next = match previous {
+        .Some(id) => if id == std.i64.MAX { return start } else { id + 1 },
+        .None => std.i64.MIN,
+    }
+    let prev_id = 0i64
+    let pmask = std.u64.MAX >> ((7u64 - need) << 3)
+    let ksl = dj.key_slot
+    let op = dj.agg_op
+    let vsl = if op == 0u8 { RANGE_ROWID } else { dj.val_slot }
+    let key_base = dj.key_base
+    let sdelta = 0u64
+    let vdelta = 0u64
+    let ptr = first + (start << 1)
+    let i = start
+    while i < end {
+        let off = std.bytes.load_u16_be(page, ptr).to_u64()
+        if off < content { break }
+        let (total, raw_id, body) = (0u64, 0u64, 0u64)
+        if !fast_agg_cell(page, u, off, mut total, mut raw_id, mut body) { break }
+        let rowid = raw_id.to_i64()
+        if rowid < min_next { break }
+        let rem = u - body
+        if rem < 8 { break }
+        let raw = std.bytes.load_u64_le(page, body)
+        let pkey = raw & pmask
+        if pkey == 0u64 { break }
+        let ci = (pkey * SHORT_CACHE_MUL) >> 57
+        let m = pc.meta[ci]
+        if pc.keys[ci] != pkey {
+            if !pair_cache_miss_int2(raw, pkey, total, need, ksl, vsl, true, ci, mut pc, mut m) { break }
+        }
+        let boff = (m >> 32) & 0xffu64
+        let max_tot = (m >> 40) & 0xffu64
+        if total - boff > max_tot - boff { break }
+        let wide = rem >= (m >> 48)
+        let ktag = (m >> 8) & 0xffu64
+        if ktag != PAIR_TAG_NULL {
+            let kat = body + (m & 0xffu64)
+            let kval = if wide { fast_int8_by_tag(page, kat, ktag) } else { fast_int_by_tag(page, u, kat, ktag) }
+            let idx = kval.to_u64().wrapping_sub(key_base)
+            if idx >= 256 { break }
+            let info = key_info[idx]
+            let g1 = (info & 0xffffu32).to_u64()
+            if g1 == 0 {
+                if (info & DJ_PRESENT_BIT) != 0u32 { break }
+                sdelta += ((info >> 16) & 0x7fffu32).to_u64()
+            } else {
+                let gi = (g1 - 1) & 255
+                if op == 0u8 {
+                    flat[gi].cnt += 1
+                } else if vsl == RANGE_ROWID {
+                    if op > 1u8 {
+                        let cur = flat[gi].sum
+                        let nxt = cur + rowid
+                        if ((cur ^ nxt) & (rowid ^ nxt)) < 0i64 { break }
+                        flat[gi].sum = nxt
+                    }
+                    flat[gi].cnt += 1
+                } else {
+                    let vtag = (m >> 24) & 0xffu64
+                    if vtag != PAIR_TAG_NULL {
+                        if op > 1u8 {
+                            let vat = body + ((m >> 16) & 0xffu64)
+                            let v = if wide { fast_int8_by_tag(page, vat, vtag) } else { fast_int_by_tag(page, u, vat, vtag) }
+                            let cur = flat[gi].sum
+                            let nxt = cur + v
+                            if ((cur ^ nxt) & (v ^ nxt)) < 0i64 { break }
+                            flat[gi].sum = nxt
+                        }
+                        flat[gi].cnt += 1
+                    }
+                }
+                sdelta += ((info >> 16) & 0x7fffu32).to_u64()
+                vdelta += 1
+            }
+        }
+        prev_id = rowid
+        ptr += 2
+        i += 1
+        if rowid == std.i64.MAX { break }
+        min_next = rowid + 1
+    }
+    if i > start { previous = .Some(prev_id) }
+    steps_delta = sdelta
+    seen_delta = vdelta
+    i
+}
+
+/// REAL-aggregate counterpart of `fast_join_group_leaf_int1`.
+@inline(never) @overflow(wrap)
+priv fn fast_join_group_leaf_real1(
+    page: [u8], first: u64, content: u64, start: u64, end: u64,
+    dj: DirectJoinGroup, key_info: [u32; 256], mut pc: PrefixPairCache,
+    mut previous: Option<i64>, mut flat: [FlatRealAcc; 256],
+    mut steps_delta: u64, mut seen_delta: u64,
+) -> u64 {
+    let u = page.len()
+    let need = dj.need.to_u64()
+    if start >= end || u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || first > u ||
+       content > u || end > (u - first) >> 1 || need == 0 || need > 7 ||
+       dj.key_slot == RANGE_ROWID || dj.val_slot == RANGE_ROWID {
+        return start
+    }
+    let min_next = match previous {
+        .Some(id) => if id == std.i64.MAX { return start } else { id + 1 },
+        .None => std.i64.MIN,
+    }
+    let prev_id = 0i64
+    let pmask = std.u64.MAX >> ((7u64 - need) << 3)
+    let ksl = dj.key_slot
+    let vsl = dj.val_slot
+    let key_base = dj.key_base
+    let sdelta = 0u64
+    let vdelta = 0u64
+    let ptr = first + (start << 1)
+    let i = start
+    while i < end {
+        let off = std.bytes.load_u16_be(page, ptr).to_u64()
+        if off < content { break }
+        let (total, raw_id, body) = (0u64, 0u64, 0u64)
+        if !fast_agg_cell(page, u, off, mut total, mut raw_id, mut body) { break }
+        let rowid = raw_id.to_i64()
+        if rowid < min_next { break }
+        let rem = u - body
+        if rem < 8 { break }
+        let raw = std.bytes.load_u64_le(page, body)
+        let pkey = raw & pmask
+        if pkey == 0u64 { break }
+        let ci = (pkey * SHORT_CACHE_MUL) >> 57
+        let m = pc.meta[ci]
+        if pc.keys[ci] != pkey {
+            if !pair_cache_miss_int_real(raw, pkey, total, need, ksl, vsl, true, ci, mut pc, mut m) { break }
+        }
+        let boff = (m >> 32) & 0xffu64
+        let max_tot = (m >> 40) & 0xffu64
+        if total - boff > max_tot - boff { break }
+        let ktag = (m >> 8) & 0xffu64
+        if ktag != PAIR_TAG_NULL {
+            let kat = body + (m & 0xffu64)
+            let kval = if rem >= (m >> 48) { fast_int8_by_tag(page, kat, ktag) } else { fast_int_by_tag(page, u, kat, ktag) }
+            let idx = kval.to_u64().wrapping_sub(key_base)
+            if idx >= 256 { break }
+            let info = key_info[idx]
+            let g1 = (info & 0xffffu32).to_u64()
+            if g1 == 0 {
+                if (info & DJ_PRESENT_BIT) != 0u32 { break }
+                sdelta += ((info >> 16) & 0x7fffu32).to_u64()
+            } else {
+                let gi = (g1 - 1) & 255
+                if ((m >> 24) & 0xffu64) == 0u64 {
+                    let vat = body + ((m >> 16) & 0xffu64)
+                    let x = std.f64.from_bits(std.bytes.load_u64_be(page, vat))
+                    if !std.f64.is_nan(x) {
+                        let s = flat[gi].sum
+                        let t = s + x
+                        flat[gi].corr += if std.f64.abs(s) > std.f64.abs(x) { (s - t) + x } else { (x - t) + s }
+                        flat[gi].sum = t
+                        flat[gi].cnt += 1
+                    }
+                }
+                sdelta += ((info >> 16) & 0x7fffu32).to_u64()
+                vdelta += 1
+            }
+        }
+        prev_id = rowid
+        ptr += 2
+        i += 1
+        if rowid == std.i64.MAX { break }
+        min_next = rowid + 1
+    }
+    if i > start { previous = .Some(prev_id) }
+    steps_delta = sdelta
+    seen_delta = vdelta
+    i
+}
+
 priv fn scan_rowid_outer(
     mut p: Pager, mut q: Query, t: TableRef, schema: Schema, table: Table, sscan: SourceScan,
     split: Option<FilterSplit>, range: RowRange, emit_lo: i64, init_last: Option<i64>,
@@ -698,6 +1000,170 @@ priv fn scan_rowid_outer(
     // duplicate keys and collisions, for identical join-step accounting.
     let heads = [EMPTY_SLOT; 256]
     let keys = [0i64; 256]
+
+    if grouped.count == 1 && !bounded && on_f.is_empty() && post_f.is_empty() &&
+       split is .None && fast_paths && steps[1].step is .ProbeInt(lookup, .None) {
+        let key_info = [0u32; 256]
+        let dj = direct_join_group_setup(q, sscan, start, grouped, lookup, mut key_info)
+        if dj.active && dj.key_slot != RANGE_ROWID && (!dj.is_real || dj.val_slot != RANGE_ROWID) {
+            let flat_int = [FlatIntAcc {}; 256]
+            let flat_real = [FlatRealAcc {}; 256]
+            let pc = PrefixPairCache {}
+            let flat_ok = true
+            let flat_dirty = false
+            let flat_synced = false
+            while !acc.stopped {
+                let .Some(leaf) = next_leaf(mut walk, mut p)? else { break }
+                let count = leaf.layout.count
+                let i = 0u64
+                while i < count && !acc.stopped {
+                    if flat_ok && acc.buckets.groups.len() <= 256 &&
+                       tuple.steps <= 25_000_000 &&
+                       (count - i) * dj.max_chain <= 25_000_000 - tuple.steps {
+                        if !flat_synced {
+                            let ng_now = acc.buckets.groups.len()
+                            let compat = for g in 0..ng_now {
+                                let st = acc.buckets.aggs[g]
+                                if !dj.is_real {
+                                    if st.real { break false }
+                                    flat_int[g] = FlatIntAcc { sum: st.isum, cnt: st.count }
+                                } else {
+                                    if !st.real { break false }
+                                    flat_real[g] = FlatRealAcc { sum: st.sum, corr: st.correction, cnt: st.count }
+                                }
+                            } else { true }
+                            if compat { flat_synced = true } else { flat_ok = false }
+                        }
+                        if flat_ok {
+                            let sdelta = 0u64
+                            let vdelta = 0u64
+                            let prev = i
+                            {
+                                let page: [u8] = leaf.view(p)?
+                                if !dj.is_real {
+                                    i = fast_join_group_leaf_int1(
+                                        page, leaf.layout.first, leaf.layout.content, i, count,
+                                        dj, key_info, mut pc, mut walk.last, mut flat_int,
+                                        mut sdelta, mut vdelta,
+                                    )
+                                } else {
+                                    i = fast_join_group_leaf_real1(
+                                        page, leaf.layout.first, leaf.layout.content, i, count,
+                                        dj, key_info, mut pc, mut walk.last, mut flat_real,
+                                        mut sdelta, mut vdelta,
+                                    )
+                                }
+                            }
+                            tuple.steps += sdelta
+                            acc.seen += vdelta
+                            if i > prev { flat_dirty = true }
+                            if i >= count { break }
+                        }
+                    }
+                    if flat_dirty {
+                        let ng_now = acc.buckets.groups.len()
+                        if !dj.is_real {
+                            for g in 0..ng_now {
+                                acc.buckets.aggs[g].isum = flat_int[g].sum
+                                acc.buckets.aggs[g].count = flat_int[g].cnt
+                            }
+                        } else {
+                            for g in 0..ng_now {
+                                acc.buckets.aggs[g].sum = flat_real[g].sum
+                                acc.buckets.aggs[g].correction = flat_real[g].corr
+                                if flat_real[g].cnt > acc.buckets.aggs[g].count { acc.buckets.aggs[g].overflow = false }
+                                acc.buckets.aggs[g].count = flat_real[g].cnt
+                            }
+                        }
+                        flat_dirty = false
+                    }
+                    flat_synced = false
+                    let spill_cell: Option<TableCell> = .None
+                    let local_accepted = false
+                    {
+                        let page: [u8] = leaf.view(p)?
+                        let cell = walk.cell(page, leaf.layout, i)?
+                        i += 1
+                        tuple.bytes.clear()
+                        if cell.local == cell.total {
+                            let payload = page[cell.payload_off..(cell.payload_off + cell.local)]
+                            let loaded = load_local_filtered(
+                                fast_paths, q, t, src, sscan, .None, on_f, post_f,
+                                payload, cell.rowid, start, mut b.rec, mut tuple, mut cell_tmp, mut acc.tmp,
+                            )?
+                            local_accepted = filter_load_accepted(loaded)?
+                        } else {
+                            b.page.clear()
+                            b.page.push_bytes(page)
+                            spill_cell = .Some(cell)
+                        }
+                    }
+                    if spill_cell is .Some(sc) {
+                        let loaded = load_cell_filtered(
+                            mut p, q, t, table, sscan, .None, on_f, post_f,
+                            sc, start, mut b, mut tuple, mut cell_tmp, mut acc.tmp,
+                        )?
+                        local_accepted = filter_load_accepted(loaded)?
+                    }
+                    if !local_accepted { continue }
+                    if tuple.bytes.len() == 0 {
+                        let .Some(target) = probe_int_val(lookup.key, tuple) else { continue }
+                        let slot = target.to_u64() & 255
+                        if heads[slot] == EMPTY_SLOT || keys[slot] != target {
+                            keys[slot] = target
+                            heads[slot] = lookup.head[lookup.hash_key.hash13_le(target.to_u64(), 8u64) & lookup.mask]
+                        }
+                        let cursor = heads[slot]
+                        while cursor != EMPTY_SLOT {
+                            let pos = cursor.to_u64()
+                            cursor = lookup.next[pos]
+                            if lookup.keys[pos] != target { join_step(mut tuple)?; continue }
+                            if groups[pos] != 0 {
+                                join_step(mut tuple)?
+                                join_group_hit(q, tuple, grouped, groups[pos] - 1, mut acc)
+                            } else {
+                                let at = if lookup.rows.is_empty() { pos } else { lookup.rows[pos].to_u64() }
+                                let prior = acc.buckets.groups.len()
+                                let rel = env.tables[ids[steps[1].source]]
+                                let _ = join_try_row(mut p, mut q, t, schema, env, ids, scans, steps, 1, rel, at, 0, .None,
+                                                     mut tuple, mut probes, mut acc, mut out)?
+                                let gi = if acc.buckets.groups.len() > prior { prior } else { group_for_key_grouped(q, mut acc.buckets)? }
+                                groups[pos] = gi + 1
+                                let kidx = target.to_u64().wrapping_sub(dj.key_base)
+                                if kidx < 256 && gi < 256 {
+                                    key_info[kidx] = (key_info[kidx] & 0xffff_0000u32) | (gi + 1).to_u32()
+                                }
+                            }
+                        }
+                        if acc.buckets.groups.len() > 256 { flat_ok = false }
+                    } else {
+                        dispatch_outer_matched(
+                            mut p, mut q, t, schema, env, ids, scans, steps,
+                            mut tuple, mut probes, mut acc, mut out,
+                        )?
+                        flat_ok = false
+                    }
+                }
+            }
+            if flat_dirty {
+                let ng_now = acc.buckets.groups.len()
+                if !dj.is_real {
+                    for g in 0..ng_now {
+                        acc.buckets.aggs[g].isum = flat_int[g].sum
+                        acc.buckets.aggs[g].count = flat_int[g].cnt
+                    }
+                } else {
+                    for g in 0..ng_now {
+                        acc.buckets.aggs[g].sum = flat_real[g].sum
+                        acc.buckets.aggs[g].correction = flat_real[g].corr
+                        if flat_real[g].cnt > acc.buckets.aggs[g].count { acc.buckets.aggs[g].overflow = false }
+                        acc.buckets.aggs[g].count = flat_real[g].cnt
+                    }
+                }
+            }
+            return
+        }
+    }
 
     while !acc.stopped {
         let .Some(h) = walk.next(mut p, mut b.page)? else { break }

@@ -669,6 +669,81 @@ priv struct LastHdr {
     priv offs: u64 = 0,
 }
 
+/// Decode a short (`1..=127`-byte) table-leaf cell header at `page[off..u]`
+/// using a single 32-bit load for 1..3-byte rowids and `page_varint` for
+/// 4..9-byte rowids. Caller guarantees `u >= MIN_USABLE_SIZE && u <= page.len()`.
+@inline(always) @overflow(wrap)
+priv fn fast_agg_cell(page: [u8], u: u64, off: u64, mut total: u64, mut raw_id: u64, mut body: u64) -> bool {
+    if off > u - 4 { return false }
+    let w = std.bytes.load_u32_le(page, off)
+    let tb = w & 0xffu32
+    if tb == 0u32 || tb >= 0x80u32 { return false }
+    let tot = tb.to_u64()
+    let b0 = (w >> 8) & 0xffu32
+    let rv = 0u64
+    let b = 0u64
+    if b0 < 0x80u32 {
+        rv = b0.to_u64()
+        b = off + 2
+    } else {
+        let b1 = (w >> 16) & 0xffu32
+        let v1 = ((b0 & 0x7fu32).to_u64() << 7) | (b1 & 0x7fu32).to_u64()
+        if b1 < 0x80u32 {
+            rv = v1
+            b = off + 3
+        } else {
+            let b2 = w >> 24
+            if b2 < 0x80u32 {
+                rv = (v1 << 7) | b2.to_u64()
+                b = off + 4
+            } else {
+                let (p_rv, next) = page_varint(page, off + 1)
+                if next == 0 || next > u { return false }
+                rv = p_rv
+                b = next
+            }
+        }
+    }
+    if b > u || tot > u - b { return false }
+    total = tot
+    raw_id = rv
+    body = b
+    true
+}
+
+/// Direct register-only decode of the first `need` (`<= 7`) 1-byte serial types
+/// from one 64-bit little-endian load at `page[body..]`. Matches `fast_pack_hdr8`
+/// (`fcount >= need`, rejecting reserved 10/11, multi-byte serials, overflowing
+/// widths, and exact-header length mismatches) with zero cache lookups or
+/// tail-dependent branch mispredictions.
+@inline(always) @overflow(wrap)
+priv fn fast_leaf_header_direct(page: [u8], u: u64, body: u64, total: u64, need: u64) -> Option<(u64, u64)> {
+    if need == 0 { return .Some((0, 0)) }
+    if need > 7 || body + 8 > u { return .None }
+    let raw = std.bytes.load_u64_le(page, body)
+    let hlen = raw & 0xffu64
+    if hlen <= need || hlen >= 0x80u64 || hlen > total { return .None }
+    let hi_mask = 0x8080_8080_8080_8000u64 >> ((7u64 - need) << 3)
+    if (raw & hi_mask) != 0u64 { return .None }
+    let types = raw >> 8
+    let offs = 0u64
+    let boff = hlen
+    let cur = types
+    let sh = 0u64
+    let k = 0u64
+    while k < need {
+        let s = (cur & 0xffu64).to_u8()
+        if (s & 0xfeu8) == 10u8 { return .None }
+        offs |= boff << sh
+        boff += fast_serial_len(s)
+        cur >>= 8
+        sh += 8
+        k += 1
+    }
+    if boff > total || (hlen == need + 1 && boff != total) { return .None }
+    .Some((types, offs))
+}
+
 @inline(always) @overflow(wrap)
 priv fn fast_leaf_header(page: [u8], body: u64, total: u64, need: u64,
                          mut hc: FastAggHdrCache, mut last: LastHdr) -> Option<(u64, u64)> {
@@ -775,6 +850,700 @@ priv fn fast_leaf_numbers(page: [u8], body: u64, wide: bool, rowid: i64, types: 
 @derive(Copy)
 priv enum LeafGroups { Single, Integer([GsEntry]), Text([GsTextEntry], u64) }
 
+/// Compact single-cache-line grouped accumulators for up to 256 dense groups.
+@derive(Copy)
+priv struct FlatIntAcc { priv sum: i64 = 0, priv cnt: u64 = 0 }
+
+@derive(Copy)
+priv struct FlatRealAcc { priv sum: f64 = 0.0, priv corr: f64 = 0.0, priv cnt: u64 = 0 }
+
+/// 128-slot direct-mapped cache of proven leading `need` (`1..=7`) 1-byte
+/// serial prefixes (`raw & pmask`, ignoring unread tail columns and exact
+/// `total`). `keys[i]` holds the masked LE header prefix (`0` = empty; byte 0
+/// is `hlen >= 1`); `offs[i]` packs field offsets `0..need-1` in bits `0..55`
+/// and `boff` (end of field `need-1`, `< 128`) in bits `56..63`.
+/// Callers keep `need` constant for the lifetime of one `PrefixHdrCache`.
+priv struct PrefixHdrCache {
+    priv keys: [u64; 128] = [0u64; 128],
+    priv offs: [u64; 128] = [0u64; 128],
+}
+
+@cold @overflow(wrap)
+priv fn fast_prefix_hdr_miss(raw: u64, pkey: u64, total: u64, need: u64, ci: u64,
+                             mut pc: PrefixHdrCache) -> Option<(u64, u64)> {
+    let hlen = raw & 0xffu64
+    if hlen <= need || hlen >= 0x80u64 || hlen > total { return .None }
+    let hi_mask = 0x8080_8080_8080_8000u64 >> ((7u64 - need) << 3)
+    if (raw & hi_mask) != 0u64 { return .None }
+    let types = raw >> 8
+    let offs = 0u64
+    let boff = hlen
+    let cur = types
+    let sh = 0u64
+    let k = 0u64
+    while k < need {
+        let s = (cur & 0xffu64).to_u8()
+        if (s & 0xfeu8) == 10u8 { return .None }
+        offs |= boff << sh
+        boff += fast_serial_len(s)
+        cur >>= 8
+        sh += 8
+        k += 1
+    }
+    if boff > total || (hlen == need + 1 && boff != total) { return .None }
+    pc.keys[ci] = pkey
+    pc.offs[ci] = offs | (boff << 56)
+    .Some((types, offs))
+}
+
+/// Prefix-cached header decode for `1 <= need <= 7` and `total < 128`.
+/// Exact memoization of `fast_leaf_header_direct`: caches only the leading
+/// `need + 1` bytes so varying tail columns (`TEXT`/`BLOB`) never cause cache
+/// misses, while still checking `boff <= total` and exact-header end equality.
+@inline(always) @overflow(wrap)
+priv fn fast_leaf_header_prefix(page: [u8], u: u64, body: u64, total: u64,
+                                need: u64, pmask: u64, mut pc: PrefixHdrCache) -> Option<(u64, u64)> {
+    if body + 8 > u { return .None }
+    let raw = std.bytes.load_u64_le(page, body)
+    let pkey = raw & pmask
+    if pkey == 0u64 { return .None }
+    let ci = (pkey * SHORT_CACHE_MUL) >> 57
+    if pc.keys[ci] == pkey {
+        let packed = pc.offs[ci]
+        let boff = packed >> 56
+        if boff <= total && ((pkey & 0xffu64) != need + 1 || boff == total) {
+            return .Some((raw >> 8, packed))
+        }
+        return .None
+    }
+    fast_prefix_hdr_miss(raw, pkey, total, need, ci, mut pc)
+}
+
+/// 128-slot direct-mapped cache of proven 2-column (or 1-column) short header
+/// prefixes (`1 <= need <= 7`, `total < 128`). `keys[i]` holds the non-zero
+/// masked LE header prefix (`raw & pmask`); `meta[i]` packs:
+/// - bits `0..7`: `off0`
+/// - bits `8..15`: `tag0` (`(8 - w0) << 3` in `0..56` for `st in 1..6`, `64` for `0`, `65` for `1`, `66` for NULL; or `klen` in `0..8` for TEXT; or `0`=REAL/`1`=NULL for REAL)
+/// - bits `16..23`: `off1`
+/// - bits `24..31`: `tag1` (same encoding for column 1)
+/// - bits `32..39`: `boff` (end of field `need - 1`, `< 128`)
+/// - bits `40..47`: `max_tot` (`boff` when `hlen == need + 1`, else `127`)
+/// - bits `48..55`: `need_end` (`max(8, boff, end0, end1)` for safe wide loads)
+priv struct PrefixPairCache {
+    priv keys: [u64; 128] = [0u64; 128],
+    priv meta: [u64; 128] = [0u64; 128],
+}
+
+priv const PAIR_TAG_ZERO: u64 = 64u64
+priv const PAIR_TAG_ONE: u64 = 65u64
+priv const PAIR_TAG_NULL: u64 = 66u64
+
+/// Convert a 1-byte SQLite integer-or-NULL serial type to its `PrefixPairCache`
+/// tag (`(8 - w) << 3` for `1..=6`, `64` for `8`, `65` for `9`, `66` for `0`),
+/// or `255` for non-integer serial types (`7` or `>= 10`).
+@inline(always) @overflow(wrap)
+priv fn pair_int_tag(st: u8) -> u64 {
+    if st >= 1u8 && st <= 6u8 {
+        let w = (0x0864_3210u64 >> (st.to_u64() << 2)) & 0xfu64
+        (8u64 - w) << 3
+    } else if st == 8u8 { PAIR_TAG_ZERO }
+    else if st == 9u8 { PAIR_TAG_ONE }
+    else if st == 0u8 { PAIR_TAG_NULL }
+    else { 255u64 }
+}
+
+/// Decode a proven integer column (`tag < 66`) when `body + off + 8 <= u`.
+/// Fast-paths 1-byte signed integers (`tag == 56`, serial type 1) with a
+/// single sign-extending byte load (no `bswap` or shift).
+@inline(always) @overflow(wrap)
+priv fn fast_int8_by_tag(page: [u8], at: u64, tag: u64) -> i64 {
+    if tag == 56u64 { return page[at].to_i8().to_i64() }
+    if tag >= PAIR_TAG_ZERO { return (tag - PAIR_TAG_ZERO).to_i64() }
+    std.bytes.load_u64_le(page, at).swap_bytes().to_i64() >> tag.to_i64()
+}
+
+/// Decode a proven integer column (`tag < 66`) near page end (`u >= 8`).
+@inline(always) @overflow(wrap)
+priv fn fast_int_by_tag(page: [u8], u: u64, at: u64, tag: u64) -> i64 {
+    if tag == 56u64 { return page[at].to_i8().to_i64() }
+    if tag >= PAIR_TAG_ZERO { return (tag - PAIR_TAG_ZERO).to_i64() }
+    let base = u - 8
+    if at <= base {
+        std.bytes.load_u64_le(page, at).swap_bytes().to_i64() >> tag.to_i64()
+    } else {
+        (std.bytes.load_u64_le(page, base).swap_bytes() << ((at - base) << 3)).to_i64() >> tag.to_i64()
+    }
+}
+
+/// Validate leading `need` (`1..=7`) 1-byte serials in `raw` and compute
+/// `(types, offs, boff, max_tot)`. Returns `false` on any invalid or truncated
+/// header prefix.
+@inline(always) @overflow(wrap)
+priv fn pair_validate_prefix(raw: u64, total: u64, need: u64,
+                             mut out_types: u64, mut out_offs: u64,
+                             mut out_boff: u64, mut out_max_tot: u64) -> bool {
+    let hlen = raw & 0xffu64
+    if hlen <= need || hlen >= 0x80u64 || hlen > total { return false }
+    let hi_mask = 0x8080_8080_8080_8000u64 >> ((7u64 - need) << 3)
+    if (raw & hi_mask) != 0u64 { return false }
+    let types = raw >> 8
+    let offs = 0u64
+    let boff = hlen
+    let cur = types
+    let sh = 0u64
+    let k = 0u64
+    while k < need {
+        let s = (cur & 0xffu64).to_u8()
+        if (s & 0xfeu8) == 10u8 { return false }
+        offs |= boff << sh
+        boff += fast_serial_len(s)
+        cur >>= 8
+        sh += 8
+        k += 1
+    }
+    if boff > total || (hlen == need + 1 && boff != total) { return false }
+    out_types = types
+    out_offs = offs
+    out_boff = boff
+    out_max_tot = if hlen == need + 1 { boff } else { 127u64 }
+    true
+}
+
+/// Populate `PrefixPairCache` for `(slot0: int-or-NULL, slot1: int-or-NULL)`.
+/// When `allow_null0` is false, rejects `st0 == 0`. When `slot1 == RANGE_ROWID`,
+/// leaves column 1 unset (`off1 = 0, tag1 = 0`).
+@cold @overflow(wrap)
+priv fn pair_cache_miss_int2(raw: u64, pkey: u64, total: u64, need: u64,
+                             slot0: u8, slot1: u8, allow_null0: bool, ci: u64,
+                             mut pc: PrefixPairCache, mut out_meta: u64) -> bool {
+    let (types, offs, boff, max_tot) = (0u64, 0u64, 0u64, 0u64)
+    if !pair_validate_prefix(raw, total, need, mut types, mut offs, mut boff, mut max_tot) { return false }
+    let sh0 = (slot0.to_u64() & 7) << 3
+    let st0 = ((types >> sh0) & 0xff).to_u8()
+    let tag0 = pair_int_tag(st0)
+    if tag0 == 255u64 || (!allow_null0 && tag0 == PAIR_TAG_NULL) { return false }
+    let off0 = (offs >> sh0) & 0xff
+    let need_end = std.num.max(8u64, boff)
+    if tag0 < PAIR_TAG_ZERO { need_end = std.num.max(need_end, off0 + 8) }
+    let off1 = 0u64
+    let tag1 = 0u64
+    if slot1 != RANGE_ROWID {
+        let sh1 = (slot1.to_u64() & 7) << 3
+        let st1 = ((types >> sh1) & 0xff).to_u8()
+        tag1 = pair_int_tag(st1)
+        if tag1 == 255u64 { return false }
+        off1 = (offs >> sh1) & 0xff
+        if tag1 < PAIR_TAG_ZERO { need_end = std.num.max(need_end, off1 + 8) }
+    }
+    let meta = off0 | (tag0 << 8) | (off1 << 16) | (tag1 << 24) |
+        (boff << 32) | (max_tot << 40) | (need_end << 48)
+    pc.keys[ci] = pkey
+    pc.meta[ci] = meta
+    out_meta = meta
+    true
+}
+
+/// Populate `PrefixPairCache` for `(slot0: int-or-NULL [or RANGE_ROWID], slot1: REAL-or-NULL)`.
+/// `tag1 == 0` means `st1 == 7` (IEEE-754 f64), `tag1 == 1` means `st1 == 0` (NULL).
+@cold @overflow(wrap)
+priv fn pair_cache_miss_int_real(raw: u64, pkey: u64, total: u64, need: u64,
+                                 slot0: u8, slot1: u8, allow_null0: bool, ci: u64,
+                                 mut pc: PrefixPairCache, mut out_meta: u64) -> bool {
+    let (types, offs, boff, max_tot) = (0u64, 0u64, 0u64, 0u64)
+    if !pair_validate_prefix(raw, total, need, mut types, mut offs, mut boff, mut max_tot) { return false }
+    let off0 = 0u64
+    let tag0 = 0u64
+    let need_end = std.num.max(8u64, boff)
+    if slot0 != RANGE_ROWID {
+        let sh0 = (slot0.to_u64() & 7) << 3
+        let st0 = ((types >> sh0) & 0xff).to_u8()
+        tag0 = pair_int_tag(st0)
+        if tag0 == 255u64 || (!allow_null0 && tag0 == PAIR_TAG_NULL) { return false }
+        off0 = (offs >> sh0) & 0xff
+        if tag0 < PAIR_TAG_ZERO { need_end = std.num.max(need_end, off0 + 8) }
+    }
+    let sh1 = (slot1.to_u64() & 7) << 3
+    let st1 = ((types >> sh1) & 0xff).to_u8()
+    let tag1 = if st1 == 7u8 { 0u64 } else if st1 == 0u8 { 1u64 } else { return false }
+    let off1 = (offs >> sh1) & 0xff
+    if tag1 == 0u64 { need_end = std.num.max(need_end, off1 + 8) }
+    let meta = off0 | (tag0 << 8) | (off1 << 16) | (tag1 << 24) |
+        (boff << 32) | (max_tot << 40) | (need_end << 48)
+    pc.keys[ci] = pkey
+    pc.meta[ci] = meta
+    out_meta = meta
+    true
+}
+
+/// Populate `PrefixPairCache` for `(slot0: TEXT len 0..=8, slot1: int-or-NULL [or RANGE_ROWID])`.
+@cold @overflow(wrap)
+priv fn pair_cache_miss_text_int(raw: u64, pkey: u64, total: u64, need: u64,
+                                 slot0: u8, slot1: u8, ci: u64,
+                                 mut pc: PrefixPairCache, mut out_meta: u64) -> bool {
+    let (types, offs, boff, max_tot) = (0u64, 0u64, 0u64, 0u64)
+    if !pair_validate_prefix(raw, total, need, mut types, mut offs, mut boff, mut max_tot) { return false }
+    let sh0 = (slot0.to_u64() & 7) << 3
+    let st0 = (types >> sh0) & 0xff
+    if st0 < 13 || st0 > 29 || (st0 & 1) == 0 { return false }
+    let klen = (st0 - 13) >> 1
+    let off0 = (offs >> sh0) & 0xff
+    let need_end = std.num.max(8u64, boff)
+    if klen > 0 { need_end = std.num.max(need_end, off0 + 8) }
+    let off1 = 0u64
+    let tag1 = 0u64
+    if slot1 != RANGE_ROWID {
+        let sh1 = (slot1.to_u64() & 7) << 3
+        let st1 = ((types >> sh1) & 0xff).to_u8()
+        tag1 = pair_int_tag(st1)
+        if tag1 == 255u64 { return false }
+        off1 = (offs >> sh1) & 0xff
+        if tag1 < PAIR_TAG_ZERO { need_end = std.num.max(need_end, off1 + 8) }
+    }
+    let meta = off0 | (klen << 8) | (off1 << 16) | (tag1 << 24) |
+        (boff << 32) | (max_tot << 40) | (need_end << 48)
+    pc.keys[ci] = pkey
+    pc.meta[ci] = meta
+    out_meta = meta
+    true
+}
+
+/// Dedicated register-direct leaf loop for ungrouped, unfiltered, unbounded
+/// single-term REAL `SUM`/`TOTAL`/`AVG`. Hoists Neumaier `sum`/`corr`/`count`
+/// into registers and decodes headers via `PrefixPairCache`.
+@inline(never) @overflow(wrap)
+priv fn fast_agg_leaf_real_sum1(page: [u8], layout: PageLayout, start: u64, end: u64,
+                                slot: u8, need: u64, mut pc: PrefixPairCache,
+                                mut previous: Option<i64>, mut state: AggState) -> u64 {
+    let u = page.len()
+    if start >= end || u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || layout.first > u ||
+       layout.content > u || end > (u - layout.first) >> 1 || need == 0 || need > 7 || !state.real {
+        return start
+    }
+    let min_next = match previous {
+        .Some(id) => if id == std.i64.MAX { return start } else { id + 1 },
+        .None => std.i64.MIN,
+    }
+    let prev_id = 0i64
+    let pmask = std.u64.MAX >> ((7u64 - need) << 3)
+    let sum = state.sum
+    let corr = state.correction
+    let count = state.count
+    let orig_count = count
+    let ptr = layout.first + (start << 1)
+    let i = start
+    while i < end {
+        let off = std.bytes.load_u16_be(page, ptr).to_u64()
+        if off < layout.content { break }
+        let (total, raw_id, body) = (0u64, 0u64, 0u64)
+        if !fast_agg_cell(page, u, off, mut total, mut raw_id, mut body) { break }
+        let rowid = raw_id.to_i64()
+        if rowid < min_next { break }
+        let rem = u - body
+        if rem < 8 { break }
+        let raw = std.bytes.load_u64_le(page, body)
+        let pkey = raw & pmask
+        if pkey == 0u64 { break }
+        let ci = (pkey * SHORT_CACHE_MUL) >> 57
+        let m = pc.meta[ci]
+        if pc.keys[ci] != pkey {
+            if !pair_cache_miss_int_real(raw, pkey, total, need, RANGE_ROWID, slot, false, ci, mut pc, mut m) { break }
+        }
+        let boff = (m >> 32) & 0xffu64
+        let max_tot = (m >> 40) & 0xffu64
+        if total - boff > max_tot - boff { break }
+        if ((m >> 24) & 0xffu64) == 0u64 {
+            let at = body + ((m >> 16) & 0xffu64)
+            let x = std.f64.from_bits(std.bytes.load_u64_be(page, at))
+            if !std.f64.is_nan(x) {
+                let t = sum + x
+                corr += if std.f64.abs(sum) > std.f64.abs(x) { (sum - t) + x } else { (x - t) + sum }
+                sum = t
+                count += 1
+            }
+        }
+        prev_id = rowid
+        ptr += 2
+        i += 1
+        if rowid == std.i64.MAX { break }
+        min_next = rowid + 1
+    }
+    if i > start {
+        previous = .Some(prev_id)
+        state.sum = sum
+        state.correction = corr
+        if count > orig_count {
+            state.count = count
+            state.overflow = false
+        }
+    }
+    i
+}
+
+/// Dedicated leaf loop for unbounded, unfiltered single-term `GROUP BY <int>`
+/// integer aggregates (`COUNT(*)`/`COUNT(col)`/`SUM`/`TOTAL`/`AVG`) with small
+/// dense integer keys in `0..256` mapped directly via `direct_gi` and
+/// `PrefixPairCache`.
+@inline(never) @overflow(wrap)
+priv fn fast_agg_leaf_group_int1(page: [u8], layout: PageLayout, start: u64, end: u64,
+                                 ft: FastAggTerms, direct_gi: [u16; 256],
+                                 mut pc: PrefixPairCache, mut previous: Option<i64>,
+                                 mut flat: [FlatIntAcc; 256]) -> u64 {
+    let u = page.len()
+    let need = ft.need.to_u64()
+    if start >= end || u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || layout.first > u ||
+       layout.content > u || end > (u - layout.first) >> 1 || need == 0 || need > 7 {
+        return start
+    }
+    let min_next = match previous {
+        .Some(id) => if id == std.i64.MAX { return start } else { id + 1 },
+        .None => std.i64.MIN,
+    }
+    let prev_id = 0i64
+    let pmask = std.u64.MAX >> ((7u64 - need) << 3)
+    let gslot = ft.group_slot
+    let op = ft.op[0]
+    let vsl = if op == 0 { RANGE_ROWID } else { ft.slot[0] }
+    let ptr = layout.first + (start << 1)
+    let i = start
+    while i < end {
+        let off = std.bytes.load_u16_be(page, ptr).to_u64()
+        if off < layout.content { break }
+        let (total, raw_id, body) = (0u64, 0u64, 0u64)
+        if !fast_agg_cell(page, u, off, mut total, mut raw_id, mut body) { break }
+        let rowid = raw_id.to_i64()
+        if rowid < min_next { break }
+        let rem = u - body
+        if rem < 8 { break }
+        let raw = std.bytes.load_u64_le(page, body)
+        let pkey = raw & pmask
+        if pkey == 0u64 { break }
+        let ci = (pkey * SHORT_CACHE_MUL) >> 57
+        let m = pc.meta[ci]
+        if pc.keys[ci] != pkey {
+            if !pair_cache_miss_int2(raw, pkey, total, need, gslot, vsl, false, ci, mut pc, mut m) { break }
+        }
+        let boff = (m >> 32) & 0xffu64
+        let max_tot = (m >> 40) & 0xffu64
+        if total - boff > max_tot - boff { break }
+        let wide = rem >= (m >> 48)
+        let gat = body + (m & 0xffu64)
+        let gtag = (m >> 8) & 0xffu64
+        let gv = if wide { fast_int8_by_tag(page, gat, gtag) } else { fast_int_by_tag(page, u, gat, gtag) }
+        let gk = gv.to_u64()
+        if gk >= 256 { break }
+        let g1 = direct_gi[gk].to_u64()
+        if g1 == 0 { break }
+        let gi = (g1 - 1) & 255
+        if op == 0 {
+            flat[gi].cnt += 1
+        } else if vsl == RANGE_ROWID {
+            if op > 1 {
+                let cur = flat[gi].sum
+                let nxt = cur + rowid
+                if ((cur ^ nxt) & (rowid ^ nxt)) < 0i64 { break }
+                flat[gi].sum = nxt
+            }
+            flat[gi].cnt += 1
+        } else {
+            let vtag = (m >> 24) & 0xffu64
+            if vtag != PAIR_TAG_NULL {
+                if op > 1 {
+                    let vat = body + ((m >> 16) & 0xffu64)
+                    let v = if wide { fast_int8_by_tag(page, vat, vtag) } else { fast_int_by_tag(page, u, vat, vtag) }
+                    let cur = flat[gi].sum
+                    let nxt = cur + v
+                    if ((cur ^ nxt) & (v ^ nxt)) < 0i64 { break }
+                    flat[gi].sum = nxt
+                }
+                flat[gi].cnt += 1
+            }
+        }
+        prev_id = rowid
+        ptr += 2
+        i += 1
+        if rowid == std.i64.MAX { break }
+        min_next = rowid + 1
+    }
+    if i > start { previous = .Some(prev_id) }
+    i
+}
+
+/// Dedicated leaf loop for unbounded, unfiltered single-term `GROUP BY <int>`
+/// REAL aggregates (`SUM`/`TOTAL`/`AVG`) with small dense integer keys in
+/// `0..256` mapped directly via `direct_gi` and `PrefixPairCache`.
+@inline(never) @overflow(wrap)
+priv fn fast_agg_leaf_group_real1(page: [u8], layout: PageLayout, start: u64, end: u64,
+                                  ft: FastAggTerms, direct_gi: [u16; 256],
+                                  mut pc: PrefixPairCache, mut previous: Option<i64>,
+                                  mut flat: [FlatRealAcc; 256]) -> u64 {
+    let u = page.len()
+    let need = ft.need.to_u64()
+    let vsl = ft.slot[0]
+    if start >= end || u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || layout.first > u ||
+       layout.content > u || end > (u - layout.first) >> 1 || need == 0 || need > 7 ||
+       vsl == RANGE_ROWID {
+        return start
+    }
+    let min_next = match previous {
+        .Some(id) => if id == std.i64.MAX { return start } else { id + 1 },
+        .None => std.i64.MIN,
+    }
+    let prev_id = 0i64
+    let pmask = std.u64.MAX >> ((7u64 - need) << 3)
+    let gslot = ft.group_slot
+    let ptr = layout.first + (start << 1)
+    let i = start
+    while i < end {
+        let off = std.bytes.load_u16_be(page, ptr).to_u64()
+        if off < layout.content { break }
+        let (total, raw_id, body) = (0u64, 0u64, 0u64)
+        if !fast_agg_cell(page, u, off, mut total, mut raw_id, mut body) { break }
+        let rowid = raw_id.to_i64()
+        if rowid < min_next { break }
+        let rem = u - body
+        if rem < 8 { break }
+        let raw = std.bytes.load_u64_le(page, body)
+        let pkey = raw & pmask
+        if pkey == 0u64 { break }
+        let ci = (pkey * SHORT_CACHE_MUL) >> 57
+        let m = pc.meta[ci]
+        if pc.keys[ci] != pkey {
+            if !pair_cache_miss_int_real(raw, pkey, total, need, gslot, vsl, false, ci, mut pc, mut m) { break }
+        }
+        let boff = (m >> 32) & 0xffu64
+        let max_tot = (m >> 40) & 0xffu64
+        if total - boff > max_tot - boff { break }
+        let gat = body + (m & 0xffu64)
+        let gtag = (m >> 8) & 0xffu64
+        let gv = if rem >= (m >> 48) { fast_int8_by_tag(page, gat, gtag) } else { fast_int_by_tag(page, u, gat, gtag) }
+        let gk = gv.to_u64()
+        if gk >= 256 { break }
+        let g1 = direct_gi[gk].to_u64()
+        if g1 == 0 { break }
+        let gi = (g1 - 1) & 255
+        if ((m >> 24) & 0xffu64) == 0u64 {
+            let vat = body + ((m >> 16) & 0xffu64)
+            let x = std.f64.from_bits(std.bytes.load_u64_be(page, vat))
+            if !std.f64.is_nan(x) {
+                let s = flat[gi].sum
+                let t = s + x
+                flat[gi].corr += if std.f64.abs(s) > std.f64.abs(x) { (s - t) + x } else { (x - t) + s }
+                flat[gi].sum = t
+                flat[gi].cnt += 1
+            }
+        }
+        prev_id = rowid
+        ptr += 2
+        i += 1
+        if rowid == std.i64.MAX { break }
+        min_next = rowid + 1
+    }
+    if i > start { previous = .Some(prev_id) }
+    i
+}
+
+/// Linear-probe lookup in `short_hits` on the rare hash collision (~5% of keys).
+@cold @overflow(wrap)
+priv fn gs_short_text_probe(short_hits: [GsShortTextEntry], start: u64, word: u64, want_len: u16) -> u64 {
+    let mask = (1u64 << GS_CACHE_BITS) - 1
+    let pos = (start + 1) & mask
+    for _ in 0u64..7u64 {
+        let e = short_hits[pos]
+        if e.len > 8u16 { return std.u64.MAX }
+        if e.len == want_len && e.word == word { return e.gi.to_u64() }
+        pos = (pos + 1) & mask
+    }
+    std.u64.MAX
+}
+
+/// Dedicated leaf loop for single-term `GROUP BY <short text <= 8B>` integer
+/// aggregates (`COUNT(*)`/`COUNT(col)`/`SUM`/`TOTAL`/`AVG`), using 16-byte
+/// `GsShortTextEntry` lookups with linear probing, `PrefixPairCache`, and
+/// `[FlatIntAcc; 256]`.
+@inline(never) @overflow(wrap)
+priv fn fast_agg_leaf_text_int1(page: [u8], layout: PageLayout, start: u64, end: u64,
+                                ft: FastAggTerms, short_hits: [GsShortTextEntry], seed: u64,
+                                mut pc: PrefixPairCache, mut previous: Option<i64>,
+                                mut flat: [FlatIntAcc; 256]) -> u64 {
+    let u = page.len()
+    let need = ft.need.to_u64()
+    if start >= end || u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || layout.first > u ||
+       layout.content > u || end > (u - layout.first) >> 1 || need == 0 || need > 7 ||
+       short_hits.len != (1u64 << GS_CACHE_BITS) {
+        return start
+    }
+    let min_next = match previous {
+        .Some(id) => if id == std.i64.MAX { return start } else { id + 1 },
+        .None => std.i64.MIN,
+    }
+    let prev_id = 0i64
+    let pmask = std.u64.MAX >> ((7u64 - need) << 3)
+    let gslot = ft.group_slot
+    let op = ft.op[0]
+    let vsl = if op == 0 { RANGE_ROWID } else { ft.slot[0] }
+    let ptr = layout.first + (start << 1)
+    let i = start
+    while i < end {
+        let off = std.bytes.load_u16_be(page, ptr).to_u64()
+        if off < layout.content { break }
+        let (total, raw_id, body) = (0u64, 0u64, 0u64)
+        if !fast_agg_cell(page, u, off, mut total, mut raw_id, mut body) { break }
+        let rowid = raw_id.to_i64()
+        if rowid < min_next { break }
+        let rem = u - body
+        if rem < 8 { break }
+        let raw = std.bytes.load_u64_le(page, body)
+        let pkey = raw & pmask
+        if pkey == 0u64 { break }
+        let ci = (pkey * SHORT_CACHE_MUL) >> 57
+        let m = pc.meta[ci]
+        if pc.keys[ci] != pkey {
+            if !pair_cache_miss_text_int(raw, pkey, total, need, gslot, vsl, ci, mut pc, mut m) { break }
+        }
+        let boff = (m >> 32) & 0xffu64
+        let max_tot = (m >> 40) & 0xffu64
+        if total < boff || total > max_tot { break }
+        let wide = rem >= (m >> 48)
+        let klen = (m >> 8) & 0xffu64
+        let kat = body + (m & 0xffu64)
+        let word = if klen == 0 {
+            0u64
+        } else if wide {
+            std.bytes.load_u64_le(page, kat) & (std.u64.MAX >> ((8u64 - klen) << 3))
+        } else {
+            gs_short_text_word(page[kat..(kat + klen)])
+        }
+        let pos = gs_short_text_slot(word, klen, seed)
+        let ent = short_hits[pos]
+        let want_len = klen.to_u16()
+        let gi = if ent.len == want_len && ent.word == word {
+            ent.gi.to_u64()
+        } else if ent.len <= 8u16 {
+            gs_short_text_probe(short_hits, pos, word, want_len)
+        } else {
+            std.u64.MAX
+        }
+        if gi >= 256 { break }
+        if op == 0 {
+            flat[gi].cnt += 1
+        } else if vsl == RANGE_ROWID {
+            if op > 1 {
+                let cur = flat[gi].sum
+                let nxt = cur + rowid
+                if ((cur ^ nxt) & (rowid ^ nxt)) < 0i64 { break }
+                flat[gi].sum = nxt
+            }
+            flat[gi].cnt += 1
+        } else {
+            let vtag = (m >> 24) & 0xffu64
+            if vtag != PAIR_TAG_NULL {
+                if op > 1 {
+                    let vat = body + ((m >> 16) & 0xffu64)
+                    let v = if wide { fast_int8_by_tag(page, vat, vtag) } else { fast_int_by_tag(page, u, vat, vtag) }
+                    let cur = flat[gi].sum
+                    let nxt = cur + v
+                    if ((cur ^ nxt) & (v ^ nxt)) < 0i64 { break }
+                    flat[gi].sum = nxt
+                }
+                flat[gi].cnt += 1
+            }
+        }
+        prev_id = rowid
+        ptr += 2
+        i += 1
+        if rowid == std.i64.MAX { break }
+        min_next = rowid + 1
+    }
+    if i > start { previous = .Some(prev_id) }
+    i
+}
+
+/// Dedicated leaf loop for single-term `GROUP BY <short text <= 8B>` REAL
+/// aggregates (`SUM`/`TOTAL`/`AVG`).
+@inline(never) @overflow(wrap)
+priv fn fast_agg_leaf_text_real1(page: [u8], layout: PageLayout, start: u64, end: u64,
+                                 ft: FastAggTerms, short_hits: [GsShortTextEntry], seed: u64,
+                                 mut pc: PrefixHdrCache, mut previous: Option<i64>,
+                                 mut flat: [FlatRealAcc; 256]) -> u64 {
+    let u = page.len()
+    let need = ft.need.to_u64()
+    if start >= end || u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || layout.first > u ||
+       layout.content > u || end > (u - layout.first) >> 1 || need == 0 || need > 7 ||
+       short_hits.len != (1u64 << GS_CACHE_BITS) {
+        return start
+    }
+    let (seen_last, prev_id) = match previous { .Some(id) => (true, id), .None => (false, 0i64) }
+    let pmask = std.u64.MAX >> ((7u64 - need) << 3)
+    let gsh = (ft.group_slot.to_u64() & 7) << 3
+    let vsl = ft.slot[0]
+    let vsh = (vsl.to_u64() & 7) << 3
+    let ptr = layout.first + (start << 1)
+    let i = start
+    while i < end {
+        let off = std.bytes.load_u16_be(page, ptr).to_u64()
+        if off < layout.content { break }
+        let (total, raw_id, body) = (0u64, 0u64, 0u64)
+        if !fast_agg_cell(page, u, off, mut total, mut raw_id, mut body) { break }
+        let rowid = raw_id.to_i64()
+        if seen_last && rowid <= prev_id { break }
+        let .Some((types, offs)) = fast_leaf_header_prefix(page, u, body, total, need, pmask, mut pc) else { break }
+        let gst = (types >> gsh) & 0xff
+        if gst < 13 || gst > 29 || (gst & 1) == 0 { break }
+        let klen = (gst - 13) >> 1
+        let kat = body + ((offs >> gsh) & 0xff)
+        let word = if klen == 0 {
+            0u64
+        } else if kat + 8 <= u {
+            std.bytes.load_u64_le(page, kat) & (std.u64.MAX >> ((8u64 - klen) << 3))
+        } else {
+            gs_short_text_word(page[kat..(kat + klen)])
+        }
+        let pos = gs_short_text_slot(word, klen, seed)
+        let ent = short_hits[pos]
+        let want_len = klen.to_u16()
+        let gi = if ent.len == want_len && ent.word == word {
+            ent.gi.to_u64()
+        } else if ent.len <= 8u16 {
+            gs_short_text_probe(short_hits, pos, word, want_len)
+        } else {
+            std.u64.MAX
+        }
+        if gi >= 256 { break }
+        let has_val = false
+        let x = 0.0f64
+        if vsl == RANGE_ROWID {
+            x = rowid.to_f64()
+            has_val = true
+        } else {
+            let vst = ((types >> vsh) & 0xff).to_u8()
+            if vst == 7 {
+                let vat = body + ((offs >> vsh) & 0xff)
+                x = std.f64.from_bits(std.bytes.load_u64_be(page, vat))
+                if !std.f64.is_nan(x) { has_val = true }
+            } else if vst != 0 {
+                if vst > 9 { break }
+                let vat = body + ((offs >> vsh) & 0xff)
+                let v = if body + total <= u - 8 { fast_page_int8(page, vat, vst) } else { fast_page_int_short(page, u, vat, vst) }
+                x = v.to_f64()
+                has_val = true
+            }
+        }
+        if has_val {
+            let s = flat[gi].sum
+            let t = s + x
+            flat[gi].corr += if std.f64.abs(s) > std.f64.abs(x) { (s - t) + x } else { (x - t) + s }
+            flat[gi].sum = t
+            flat[gi].cnt += 1
+        }
+        seen_last = true
+        prev_id = rowid
+        ptr += 2
+        i += 1
+    }
+    if i > start { previous = .Some(prev_id) }
+    i
+}
+
 /// Shared by REAL ungrouped scans and cached integer or text groups. The
 /// first row always takes the ordinary path to charge and save its sample.
 @inline(never) @overflow(wrap)
@@ -789,7 +1558,7 @@ priv fn fast_agg_leaf_numbers(page: [u8], layout: PageLayout, start: u64, end: u
     while i < end {
         let off = std.bytes.load_u16_be(page, layout.first + (i << 1)).to_u64()
         let (total, raw_id, body) = (0u64, 0u64, 0u64)
-        if off < layout.content || !fast_short_leaf_cell(page, u, off, mut total, mut raw_id, mut body) { break }
+        if off < layout.content || !fast_agg_cell(page, u, off, mut total, mut raw_id, mut body) { break }
         let rowid = raw_id.to_i64()
         if seen_last && rowid <= prev_id { break }
         if rowid >= range.lo && rowid <= range.hi {
@@ -859,7 +1628,7 @@ priv fn fast_agg_leaf_sums(page: [u8], first: u64, content: u64, start: u64, end
         let total = 0u64
         let raw_id = 0u64
         let body = 0u64
-        if !fast_short_leaf_cell(page, u, off, mut total, mut raw_id, mut body) { break }
+        if !fast_agg_cell(page, u, off, mut total, mut raw_id, mut body) { break }
         let rowid = raw_id.to_i64()
         if seen_last && rowid <= prev_id { break }
         let .Some((types, offs)) = fast_leaf_header(page, body, total, need, mut hc, mut last) else { break }
@@ -942,7 +1711,7 @@ priv fn fast_agg_leaf_sums_filtered(page: [u8], first: u64, content: u64, start:
         let total = 0u64
         let raw_id = 0u64
         let body = 0u64
-        if !fast_short_leaf_cell(page, u, off, mut total, mut raw_id, mut body) { break }
+        if !fast_agg_cell(page, u, off, mut total, mut raw_id, mut body) { break }
         let rowid = raw_id.to_i64()
         if seen_last && rowid <= prev_id { break }
         let .Some((types, offs)) = fast_leaf_header(page, body, total, need, mut hc, mut last) else { break }
@@ -1004,6 +1773,198 @@ priv fn fast_agg_leaf_sums_filtered(page: [u8], first: u64, content: u64, start:
     i
 }
 
+/// Specialized 2-predicate filtered single-term `SUM`/`TOTAL`/`AVG` leaf loop
+/// (`WHERE col0 = rhs0 AND val <op1> rhs1` where pred 1 tests the aggregated
+/// column itself). Uses `PrefixPairCache` so rejected rows (typically >95%)
+/// execute a single cache lookup + integer decode + equality test.
+@inline(never) @overflow(wrap)
+priv fn fast_agg_leaf_sum1_eq_cmp(page: [u8], first: u64, content: u64, start: u64, end: u64,
+                                  fp: FastAggPreds, ft: FastAggTerms, mut pc: PrefixPairCache,
+                                  mut has_last: bool, mut last_id: i64, mut regs: [IntAcc; 8]) -> u64 {
+    let u = page.len()
+    let need = ft.need.to_u64()
+    if start >= end || u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || first > u || content > u ||
+       end > (u - first) >> 1 || need == 0 || need > 7 {
+        return start
+    }
+    let min_next = if has_last {
+        if last_id == std.i64.MAX { return start } else { last_id + 1 }
+    } else { std.i64.MIN }
+    let prev_id = last_id
+    let pmask = std.u64.MAX >> ((7u64 - need) << 3)
+    let p0_slot = fp.slot[0]
+    let p0_rhs = fp.rhs[0]
+    let p1_op = fp.op[1]
+    let p1_rhs = fp.rhs[1]
+    let vsl = ft.slot[0]
+    let sum = regs[0].isum
+    let count = regs[0].count
+    let ptr = first + (start << 1)
+    let i = start
+    while i < end {
+        let off = std.bytes.load_u16_be(page, ptr).to_u64()
+        if off < content { break }
+        let (total, raw_id, body) = (0u64, 0u64, 0u64)
+        if !fast_agg_cell(page, u, off, mut total, mut raw_id, mut body) { break }
+        let rowid = raw_id.to_i64()
+        if rowid < min_next { break }
+        let rem = u - body
+        if rem < 8 { break }
+        let raw = std.bytes.load_u64_le(page, body)
+        let pkey = raw & pmask
+        if pkey == 0u64 { break }
+        let ci = (pkey * SHORT_CACHE_MUL) >> 57
+        let m = pc.meta[ci]
+        if pc.keys[ci] != pkey {
+            if !pair_cache_miss_int2(raw, pkey, total, need, p0_slot, vsl, true, ci, mut pc, mut m) { break }
+        }
+        let boff = (m >> 32) & 0xffu64
+        let max_tot = (m >> 40) & 0xffu64
+        if total - boff > max_tot - boff { break }
+        let wide = rem >= (m >> 48)
+        let p0_tag = (m >> 8) & 0xffu64
+        if p0_tag != PAIR_TAG_NULL {
+            let p0_at = body + (m & 0xffu64)
+            let p0_v = if wide { fast_int8_by_tag(page, p0_at, p0_tag) } else { fast_int_by_tag(page, u, p0_at, p0_tag) }
+            if p0_v == p0_rhs {
+                let vtag = (m >> 24) & 0xffu64
+                if vtag != PAIR_TAG_NULL {
+                    let vat = body + ((m >> 16) & 0xffu64)
+                    let v = if wide { fast_int8_by_tag(page, vat, vtag) } else { fast_int_by_tag(page, u, vat, vtag) }
+                    if fast_int_cmp(p1_op, v, p1_rhs) {
+                        let nxt = sum + v
+                        if ((sum ^ nxt) & (v ^ nxt)) < 0i64 { break }
+                        sum = nxt
+                        count += 1
+                    }
+                }
+            }
+        }
+        prev_id = rowid
+        ptr += 2
+        i += 1
+        if rowid == std.i64.MAX { break }
+        min_next = rowid + 1
+    }
+    if i > start {
+        regs[0].isum = sum
+        regs[0].count = count
+        has_last = true
+        last_id = prev_id
+    }
+    i
+}
+
+/// Dedicated scalar-register leaf loop for filtered, unbounded single-term
+/// `SUM`/`TOTAL`/`AVG` (`op` in `2..=4`) over a stored integer column.
+/// Uses `PrefixHdrCache` and hoists predicate 0 (`==`) for rapid rejection.
+@inline(never) @overflow(wrap)
+priv fn fast_agg_leaf_sum1_filtered(page: [u8], first: u64, content: u64, start: u64, end: u64,
+                                    fp: FastAggPreds, ft: FastAggTerms, mut pc: PrefixHdrCache,
+                                    mut has_last: bool, mut last_id: i64, mut regs: [IntAcc; 8]) -> u64 {
+    let u = page.len()
+    let need = ft.need.to_u64()
+    let np = fp.len.to_u64()
+    if start >= end || u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || first > u || content > u ||
+       end > (u - first) >> 1 || need == 0 || need > 7 || np == 0 || np > fp.slot.len() {
+        return start
+    }
+    let pmask = std.u64.MAX >> ((7u64 - need) << 3)
+    let sum = regs[0].isum
+    let count = regs[0].count
+    let vsl = ft.slot[0]
+    let vsh = (vsl.to_u64() & 7) << 3
+    let fast_p0 = fp.slot[0] != RANGE_ROWID && fp.op[0] == 0u8
+    let p0_sh = (fp.slot[0].to_u64() & 7) << 3
+    let p0_rhs = fp.rhs[0]
+    let seen_last = has_last
+    let prev_id = last_id
+    let ptr = first + (start << 1)
+    let i = start
+    while i < end {
+        let off = std.bytes.load_u16_be(page, ptr).to_u64()
+        if off < content { break }
+        let (total, raw_id, body) = (0u64, 0u64, 0u64)
+        if !fast_agg_cell(page, u, off, mut total, mut raw_id, mut body) { break }
+        let rowid = raw_id.to_i64()
+        if seen_last && rowid <= prev_id { break }
+        let .Some((types, offs)) = fast_leaf_header_prefix(page, u, body, total, need, pmask, mut pc) else { break }
+        let wide = body + total <= u - 8
+        let matched = true
+        if fast_p0 {
+            let p0_st = ((types >> p0_sh) & 0xff).to_u8()
+            if p0_st == 0 {
+                matched = false
+            } else if p0_st == 7 || p0_st > 9 {
+                break
+            } else {
+                let p0_at = body + ((offs >> p0_sh) & 0xff)
+                let p0_v = if wide { fast_page_int8(page, p0_at, p0_st) } else { fast_page_int_short(page, u, p0_at, p0_st) }
+                if p0_v != p0_rhs { matched = false }
+            }
+            if matched && np > 1 {
+                let rem_ok = true
+                let rem_bail = false
+                for pi in 1u64..np {
+                    let sl = fp.slot[pi]
+                    let op = fp.op[pi]
+                    let v = rowid
+                    if sl != RANGE_ROWID {
+                        let sh = (sl.to_u64() & 7) << 3
+                        let st = ((types >> sh) & 0xff).to_u8()
+                        if st == 0 {
+                            if op != 6 { rem_ok = false; break }
+                            continue
+                        }
+                        if st == 7 { rem_bail = true; break }
+                        if op < 6 {
+                            if st > 9 { rem_bail = true; break }
+                            let at = body + ((offs >> sh) & 0xff)
+                            v = if wide { fast_page_int8(page, at, st) } else { fast_page_int_short(page, u, at, st) }
+                        }
+                    }
+                    if op == 6 || (op < 6 && !fast_int_cmp(op, v, fp.rhs[pi])) { rem_ok = false; break }
+                }
+                if rem_bail { break }
+                matched = rem_ok
+            }
+        } else {
+            let .Some(m) = fast_leaf_matches(page, body, wide, rowid, types, offs, fp) else { break }
+            matched = m
+        }
+        if matched {
+            let v = rowid
+            let is_null = false
+            if vsl != RANGE_ROWID {
+                let st = ((types >> vsh) & 0xff).to_u8()
+                if st == 0 {
+                    is_null = true
+                } else if st == 7 || st > 9 {
+                    break
+                } else {
+                    let at = body + ((offs >> vsh) & 0xff)
+                    v = if wide { fast_page_int8(page, at, st) } else { fast_page_int_short(page, u, at, st) }
+                }
+            }
+            if !is_null {
+                let nxt = sum + v
+                if ((sum ^ nxt) & (v ^ nxt)) < 0i64 { break }
+                sum = nxt
+                count += 1
+            }
+        }
+        seen_last = true
+        prev_id = rowid
+        ptr += 2
+        i += 1
+    }
+    regs[0].isum = sum
+    regs[0].count = count
+    has_last = seen_last
+    last_id = prev_id
+    i
+}
+
 /// Decode and fold cells `start..` of one table leaf directly, stopping at the
 /// first row the general loop must handle (keeping `has_last`/`last_id` and
 /// `regs` untouched for it) or at the end of the leaf. Caller keeps `ft.need`
@@ -1053,7 +2014,7 @@ priv fn fast_agg_leaf_general(page: [u8], first: u64, content: u64, start: u64, 
         let total = 0u64
         let raw_id = 0u64
         let body = 0u64
-        if !fast_short_leaf_cell(page, u, off, mut total, mut raw_id, mut body) { break }
+        if !fast_agg_cell(page, u, off, mut total, mut raw_id, mut body) { break }
         let rowid = raw_id.to_i64()
         if seen_last && rowid <= prev_id { break }
         if bounded && (rowid < lo || rowid > hi) {
@@ -1222,6 +2183,30 @@ priv fn fast_agg_collect_with_key(mut p: Pager, q: Query, t: TableRef, plan: Fas
     let numeric = packed && (grouped || f_terms.has_real)
     if numeric { held = false }
     let f_hc = FastAggHdrCache {}
+    let f_pc = PrefixHdrCache {}
+    let f_pair = PrefixPairCache {}
+    let real_ung1 = packed && !grouped && !bounded && f_preds.len == 0 && f_terms.len == 1 &&
+        f_terms.has_real && f_terms.op[0] >= 2 && f_terms.op[0] <= 4 &&
+        f_terms.slot[0] != RANGE_ROWID && f_terms.need > 0 && f_terms.need <= 7
+    let filt_sum1 = packed && !grouped && !bounded && f_preds.len > 0 && f_terms.len == 1 &&
+        !f_terms.has_real && f_terms.op[0] >= 2 && f_terms.op[0] <= 4 &&
+        f_terms.need > 0 && f_terms.need <= 7
+    let filt_eq_cmp = filt_sum1 && f_preds.len == 2 &&
+        f_preds.slot[0] != RANGE_ROWID && f_preds.op[0] == 0u8 &&
+        f_preds.slot[1] == f_terms.slot[0] && f_terms.slot[0] != RANGE_ROWID &&
+        f_preds.op[1] < 6u8
+    let flat_grp_mode: u8 = if packed && grouped && !bounded && f_preds.len == 0 &&
+        f_terms.len == 1 && f_terms.op[0] <= 4 && f_terms.need > 0 && f_terms.need <= 7 {
+        if f_terms.has_real {
+            if f_terms.op[0] >= 2 && f_terms.slot[0] != RANGE_ROWID { 2u8 } else { 0u8 }
+        } else { 1u8 }
+    } else { 0u8 }
+    let direct_gi = [0u16; 256]
+    let flat_int = [FlatIntAcc {}; 256]
+    let flat_real = [FlatRealAcc {}; 256]
+    let flat_ok = flat_grp_mode != 0u8
+    let flat_dirty = false
+    let flat_synced = false
     while next_leaf(mut c, mut p)? is .Some(leaf) {
         // A pooled leaf's proven layout has checked every cell's order and
         // extent, so a bounded walk reads only the cells inside its range.
@@ -1242,22 +2227,88 @@ priv fn fast_agg_collect_with_key(mut p: Pager, q: Query, t: TableRef, plan: Fas
         let i = start
         while i < end {
             if numeric && buckets.groups.len() > 0 {
-                i = if grouped {
-                    fast_agg_leaf_numbers(page, leaf.layout, i, end, range, f_preds, f_terms, .Integer(hits.view_of()),
-                        mut f_hc, mut c.last, mut buckets.aggs)
-                } else {
-                    fast_agg_leaf_numbers(page, leaf.layout, i, end, range, f_preds, f_terms, .Single,
-                        mut f_hc, mut c.last, mut buckets.groups[0].aggs)
+                if real_ung1 && buckets.groups[0].aggs[0].real {
+                    i = fast_agg_leaf_real_sum1(
+                        page, leaf.layout, i, end, f_terms.slot[0], f_terms.need.to_u64(),
+                        mut f_pair, mut c.last, mut buckets.groups[0].aggs[0],
+                    )
+                    if i >= end { break }
+                } else if flat_ok && buckets.groups.len() <= 256 {
+                    if !flat_synced {
+                        let ng_now = buckets.groups.len()
+                        let compat = for g in 0..ng_now {
+                            let st = buckets.aggs[g]
+                            if flat_grp_mode == 1u8 {
+                                if st.real { break false }
+                                flat_int[g] = FlatIntAcc { sum: st.isum, cnt: st.count }
+                            } else {
+                                if !st.real { break false }
+                                flat_real[g] = FlatRealAcc { sum: st.sum, corr: st.correction, cnt: st.count }
+                            }
+                        } else { true }
+                        if compat { flat_synced = true } else { flat_ok = false }
+                    }
+                    if flat_ok {
+                        let prev = i
+                        if flat_grp_mode == 1u8 {
+                            i = fast_agg_leaf_group_int1(
+                                page, leaf.layout, i, end, f_terms, direct_gi,
+                                mut f_pair, mut c.last, mut flat_int,
+                            )
+                        } else {
+                            i = fast_agg_leaf_group_real1(
+                                page, leaf.layout, i, end, f_terms, direct_gi,
+                                mut f_pair, mut c.last, mut flat_real,
+                            )
+                        }
+                        if i > prev { flat_dirty = true }
+                        if i >= end { break }
+                    }
                 }
-                if i >= end { break }
+                if !flat_ok && !(real_ung1 && buckets.groups[0].aggs[0].real) {
+                    i = if grouped {
+                        fast_agg_leaf_numbers(page, leaf.layout, i, end, range, f_preds, f_terms, .Integer(hits.view_of()),
+                            mut f_hc, mut c.last, mut buckets.aggs)
+                    } else {
+                        fast_agg_leaf_numbers(page, leaf.layout, i, end, range, f_preds, f_terms, .Single,
+                            mut f_hc, mut c.last, mut buckets.groups[0].aggs)
+                    }
+                    if i >= end { break }
+                }
             } else if packed && held {
                 let (hl, li) = match c.last { .Some(v) => (true, v), .None => (false, 0i64) }
-                let ni = fast_agg_leaf_int(page, leaf.layout.first, leaf.layout.content, i, end, bounded,
-                    c.range.lo, c.range.hi, ung_ready, f_preds, f_terms, mut f_hc, mut hl, mut li, mut regs)
+                let ni = if filt_eq_cmp && ung_ready {
+                    fast_agg_leaf_sum1_eq_cmp(page, leaf.layout.first, leaf.layout.content, i, end,
+                        f_preds, f_terms, mut f_pair, mut hl, mut li, mut regs)
+                } else if filt_sum1 && ung_ready {
+                    fast_agg_leaf_sum1_filtered(page, leaf.layout.first, leaf.layout.content, i, end,
+                        f_preds, f_terms, mut f_pc, mut hl, mut li, mut regs)
+                } else {
+                    fast_agg_leaf_int(page, leaf.layout.first, leaf.layout.content, i, end, bounded,
+                        c.range.lo, c.range.hi, ung_ready, f_preds, f_terms, mut f_hc, mut hl, mut li, mut regs)
+                }
                 if hl { c.last = .Some(li) }
                 i = ni
                 if i >= end { break }
             }
+            if flat_dirty {
+                let ng_now = buckets.groups.len()
+                if flat_grp_mode == 1u8 {
+                    for g in 0..ng_now {
+                        buckets.aggs[g].isum = flat_int[g].sum
+                        buckets.aggs[g].count = flat_int[g].cnt
+                    }
+                } else {
+                    for g in 0..ng_now {
+                        buckets.aggs[g].sum = flat_real[g].sum
+                        buckets.aggs[g].correction = flat_real[g].corr
+                        if flat_real[g].cnt > buckets.aggs[g].count { buckets.aggs[g].overflow = false }
+                        buckets.aggs[g].count = flat_real[g].cnt
+                    }
+                }
+                flat_dirty = false
+            }
+            flat_synced = false
             let row_idx = i
             i += 1
             let (rowid, payload) = match c.local_cell(page, leaf.layout, row_idx)? {
@@ -1329,8 +2380,39 @@ priv fn fast_agg_collect_with_key(mut p: Pager, q: Query, t: TableRef, plan: Fas
             } catch { e => { if e is .ResourceLimit { return .None }; fail e } }
             if step is .Bail { return .None }
             if held { ung_ready = true }
+            if flat_ok {
+                if buckets.groups.len() > 256 {
+                    flat_ok = false
+                } else if plan.mode is .Grouped(gcol) {
+                    if f.num(payload, rowid, gcol) is .Int(gv) {
+                        let gk = gv.to_u64()
+                        if gk < 256 && direct_gi[gk] == 0 {
+                            let key = Gk { tag: 1, bits: gk }
+                            if hits[gs_slot(key)] is .Hit(hk, gi) && hk == key && gi < 256 {
+                                direct_gi[gk] = (gi + 1).to_u16()
+                            }
+                        }
+                    }
+                }
+            }
         }
         if proven is .Some(s) && n > 0 { c.last = .Some(s.high) }
+    }
+    if flat_dirty {
+        let ng_now = buckets.groups.len()
+        if flat_grp_mode == 1u8 {
+            for g in 0..ng_now {
+                buckets.aggs[g].isum = flat_int[g].sum
+                buckets.aggs[g].count = flat_int[g].cnt
+            }
+        } else {
+            for g in 0..ng_now {
+                buckets.aggs[g].sum = flat_real[g].sum
+                buckets.aggs[g].correction = flat_real[g].corr
+                if flat_real[g].cnt > buckets.aggs[g].count { buckets.aggs[g].overflow = false }
+                buckets.aggs[g].count = flat_real[g].cnt
+            }
+        }
     }
     if held && buckets.groups.len() > 0 { release_terms(regs, plan.terms.len(), mut buckets.groups[0]) }
     .Some(buckets)
@@ -1339,6 +2421,62 @@ priv fn fast_agg_collect_with_key(mut p: Pager, q: Query, t: TableRef, plan: Fas
 /// Keyed entry is `fast_agg_with_key`; passes the all-zero `SipKey`.
 priv fn fast_agg(mut p: Pager, q: Query, t: TableRef, mode: Run, mut rel: Relation, mut out: Output) -> FastAggRun needs { std.sys.Fs } fails { Error } {
     fast_agg_with_key(mut p, q, t, mode, default_hash_key(), mut rel, mut out)?
+}
+
+/// Direct leaf loop for single-term ungrouped `SUM`/`TOTAL`/`AVG`/`COUNT` over
+/// `json_extract(col, '$.key')` where `col` holds compact RFC-8259 JSON objects
+/// in 1-byte-serial local records (`doc.len <= 57`, `need <= 7`). Falls back
+/// cleanly on any row that needs `LocalFields` or `j_fast_scan`.
+@inline(never) @overflow(wrap)
+priv fn fast_json_leaf_int1(page: [u8], layout: PageLayout, start: u64, end: u64,
+                            slot: u64, need: u64, op: FastAggOp, key: [u8],
+                            mut pc: PrefixHdrCache, mut previous: Option<i64>, mut reg: IntAcc) -> u64 {
+    let u = page.len()
+    if start >= end || u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || layout.first > u ||
+       layout.content > u || end > (u - layout.first) >> 1 || need == 0 || need > 7 {
+        return start
+    }
+    let (seen_last, prev_id) = match previous { .Some(id) => (true, id), .None => (false, 0i64) }
+    let pmask = std.u64.MAX >> ((7u64 - need) << 3)
+    let sh = (slot & 7) << 3
+    let is_count = op is .CountCol
+    let sum = reg.isum
+    let count = reg.count
+    let ptr = layout.first + (start << 1)
+    let i = start
+    while i < end {
+        let off = std.bytes.load_u16_be(page, ptr).to_u64()
+        if off < layout.content { break }
+        let (total, raw_id, body) = (0u64, 0u64, 0u64)
+        if !fast_agg_cell(page, u, off, mut total, mut raw_id, mut body) { break }
+        let rowid = raw_id.to_i64()
+        if seen_last && rowid <= prev_id { break }
+        let .Some((types, offs)) = fast_leaf_header_prefix(page, u, body, total, need, pmask, mut pc) else { break }
+        let st = (types >> sh) & 0xff
+        if st != 0 {
+            if st < 13 || (st & 1) == 0 { break }
+            let w = (st - 13) >> 1
+            if w == 0 { break }
+            let at = body + ((offs >> sh) & 0xff)
+            let .Some(iv) = j_flat_key_integer_plain(page[at..(at + w)], key) else { break }
+            if !is_count {
+                let nxt = sum + iv
+                if ((sum ^ nxt) & (iv ^ nxt)) < 0i64 { break }
+                sum = nxt
+            }
+            count += 1
+        }
+        seen_last = true
+        prev_id = rowid
+        ptr += 2
+        i += 1
+    }
+    if i > start {
+        previous = .Some(prev_id)
+        reg.isum = sum
+        reg.count = count
+    }
+    i
 }
 
 /// Ungrouped fast table-leaf aggregate over `COUNT(*)` and
@@ -1404,15 +2542,34 @@ priv fn try_fast_json_agg(
         }
     }
     if !has_json || need > LOCAL_FIELDS { return .Ineligible }
+    let leaf_json1 = n_terms == 1 && nsteps_arr[0] == 1 && need <= 7 &&
+        (ops[0] is .Sum | .Total | .Avg | .CountCol) &&
+        j_steps[0][0].kind == J_STEP_KEY
+    let leaf_key: [u8] = if leaf_json1 {
+        let poff = path_offs[0].to_u64()
+        let ps = lits[poff..(poff + path_lens[0].to_u64())]
+        let koff = j_steps[0][0].off.to_u64()
+        let k = ps[koff..(koff + j_steps[0][0].len.to_u64())]
+        if !j_key_is_plain(k) { leaf_json1 = false }
+        k
+    } else { b"" }
     let c = TableCursor.open(p, t.root, false)
     let regs = [IntAcc {}; 8]
     let f = LocalFields { count: 0, types: [0u64; 32], offs: [0u64; 32] }
     let matched = JFastMatch {}
+    let j_pc = PrefixHdrCache {}
     while next_leaf(mut c, mut p)? is .Some(leaf) {
         let page = leaf.view(p)?
         let n = leaf.layout.count
         let i = 0u64
         while i < n {
+            if leaf_json1 {
+                i = fast_json_leaf_int1(
+                    page, leaf.layout, i, n, slots[0], need, ops[0], leaf_key,
+                    mut j_pc, mut c.last, mut regs[0],
+                )
+                if i >= n { break }
+            }
             let (rowid, payload) = match c.local_cell(page, leaf.layout, i)? {
                 .Row(rowid, payload) => (rowid, payload),
                 .Skip => { i += 1; continue },

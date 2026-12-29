@@ -284,11 +284,65 @@ priv fn gs_text_hit(raw: [u8], cache: [GsTextEntry], pos: u64) -> Option<u64> {
     .None
 }
 
+/// Compact 16-byte direct-mapped cache entry for short (`<= 8` byte) text keys.
+/// Zero-padded little-endian `word` lets leaf loops hash and compare in one
+/// register without touching the 48-byte `GsTextEntry` table.
+@derive(Copy)
+priv struct GsShortTextEntry {
+    priv word: u64 = 0,
+    priv len: u16 = 9,
+    priv gi: u16 = 0,
+}
+
+@inline(always) @overflow(wrap)
+priv fn gs_short_text_word(raw: [u8]) -> u64 {
+    let n = raw.len
+    if n == 0 { return 0u64 }
+    let w = 0u64
+    for i in 0..n { w |= raw[i].to_u64() << (i << 3) }
+    w
+}
+
+@inline(always) @overflow(wrap)
+priv fn gs_short_text_slot(word: u64, n: u64, seed: u64) -> u64 {
+    ((word ^ seed ^ (n << 56)) * SHORT_CACHE_MUL) >> (64 - GS_CACHE_BITS)
+}
+
+/// Insert `(word, len, gi)` into `short_cache` using linear probing (up to 8
+/// probes, capped at 256 distinct entries) so collisions never evict warm keys.
+@inline @overflow(wrap)
+priv fn gs_short_text_insert(raw: [u8], gi: u64, seed: u64, mut short_cache: Vec<GsShortTextEntry>, mut short_count: u64) {
+    if raw.len > 8 || gi >= 65535 || short_cache.len() != (1u64 << GS_CACHE_BITS) || short_count >= 256 { return }
+    let word = gs_short_text_word(raw)
+    let want_len = raw.len.to_u16()
+    let mask = (1u64 << GS_CACHE_BITS) - 1
+    let pos = gs_short_text_slot(word, raw.len, seed)
+    for _ in 0u64..8u64 {
+        let e = short_cache[pos]
+        if e.len > 8u16 {
+            short_cache[pos] = GsShortTextEntry { word, len: want_len, gi: gi.to_u16() }
+            short_count += 1
+            return
+        }
+        if e.len == want_len && e.word == word {
+            short_cache[pos].gi = gi.to_u16()
+            return
+        }
+        pos = (pos + 1) & mask
+    }
+}
+
 @inline
 priv fn gs_text_group(q: Query, raw: [u8], coll: Collation, seed: u64,
-                      mut cache: Vec<GsTextEntry>, mut buckets: Buckets) -> u64 fails { Error } {
+                      mut cache: Vec<GsTextEntry>, mut short_cache: Vec<GsShortTextEntry>,
+                      mut short_count: u64, mut buckets: Buckets) -> u64 fails { Error } {
     let pos = gs_text_slot(raw, seed)
-    if gs_text_hit(raw, cache.view_of(), pos) is .Some(gi) { return gi }
+    if gs_text_hit(raw, cache.view_of(), pos) is .Some(gi) {
+        if !(coll is .NoCase && std.bytes.find_byte(raw, 0, raw.len, 0) < raw.len) {
+            gs_short_text_insert(raw, gi, seed, mut short_cache, mut short_count)
+        }
+        return gi
+    }
     buckets.key.clear()
     push_key_bytes(KEY_TEXT, raw, mut buckets.key)
     if coll is .NoCase { fold_key_case(raw.len, mut buckets.key) }
@@ -297,6 +351,7 @@ priv fn gs_text_group(q: Query, raw: [u8], coll: Collation, seed: u64,
     cache[pos].gi = gi
     cache[pos].len = raw.len
     copy_small_key(mut cache[pos].raw, 0, raw)
+    gs_short_text_insert(raw, gi, seed, mut short_cache, mut short_count)
     gi
 }
 
@@ -458,20 +513,89 @@ priv fn group_collect_with_key(mut p: Pager, q: Query, t: TableRef, plan: GsPlan
     let kbuf: [u8; 256] = [0; 256]
     let text_cache = ng == 1 && !use_hits && plan.arithmetic is .None && (groups[0].coll is .Binary | .NoCase)
     let text_hits: Vec<GsTextEntry> = if text_cache { Vec.filled(1u64 << GS_CACHE_BITS, GsTextEntry {}) } else { [] }
+    let short_text_hits: Vec<GsShortTextEntry> = if text_cache { Vec.filled(1u64 << GS_CACHE_BITS, GsShortTextEntry {}) } else { [] }
+    let short_count = 0u64
     let seed = if text_cache { hash_key.hash13(b"group text cache") } else { 0u64 }
     let ts = groups[0].slot.to_u64()
     let packed: Option<FastAggTerms> = if text_cache { gs_text_terms(plan) } else { .None }
     let hc = FastAggHdrCache {}
+    let pc = PrefixHdrCache {}
+    let pair_pc = PrefixPairCache {}
+    let flat_text_mode: u8 = match packed {
+        .Some(ft) if ft.len == 1 && ft.op[0] <= 4 && ft.need > 0 && ft.need <= 7 => {
+            if ft.real[0] { if ft.op[0] >= 2 { 2u8 } else { 0u8 } } else { 1u8 }
+        }
+        _ => 0u8,
+    }
+    let flat_int = [FlatIntAcc {}; 256]
+    let flat_real = [FlatRealAcc {}; 256]
+    let flat_ok = flat_text_mode != 0u8
+    let flat_dirty = false
+    let flat_synced = false
     while next_leaf(mut c, mut p)? is .Some(leaf) {
         let view: [u8] = leaf.view(p)?
         let count: u64 = leaf.layout.count
         let i = 0u64
         while i < count {
             if packed is .Some(ft) {
-                i = fast_agg_leaf_numbers(view, leaf.layout, i, count, c.range, FastAggPreds {}, ft,
-                    .Text(text_hits.view_of(), seed), mut hc, mut c.last, mut buckets.aggs)
-                if i == count { break }
+                if flat_ok && buckets.groups.len() > 0 && buckets.groups.len() <= 256 {
+                    if !flat_synced {
+                        let ng_now = buckets.groups.len()
+                        let compat = for g in 0..ng_now {
+                            let st = buckets.aggs[g]
+                            if flat_text_mode == 1u8 {
+                                if st.real { break false }
+                                flat_int[g] = FlatIntAcc { sum: st.isum, cnt: st.count }
+                            } else {
+                                if !st.real { break false }
+                                flat_real[g] = FlatRealAcc { sum: st.sum, corr: st.correction, cnt: st.count }
+                            }
+                        } else { true }
+                        if compat { flat_synced = true } else { flat_ok = false }
+                    }
+                    if flat_ok {
+                        let prev = i
+                        if flat_text_mode == 1u8 {
+                            i = fast_agg_leaf_text_int1(
+                                view, leaf.layout, i, count, ft,
+                                short_text_hits.view_of(), seed, mut pair_pc,
+                                mut c.last, mut flat_int,
+                            )
+                        } else {
+                            i = fast_agg_leaf_text_real1(
+                                view, leaf.layout, i, count, ft,
+                                short_text_hits.view_of(), seed, mut pc,
+                                mut c.last, mut flat_real,
+                            )
+                        }
+                        if i > prev { flat_dirty = true }
+                        if i == count { break }
+                    }
+                }
+                if !flat_ok {
+                    i = fast_agg_leaf_numbers(view, leaf.layout, i, count, c.range, FastAggPreds {}, ft,
+                        .Text(text_hits.view_of(), seed), mut hc, mut c.last, mut buckets.aggs)
+                    if i == count { break }
+                }
             }
+            if flat_dirty {
+                let ng_now = buckets.groups.len()
+                if flat_text_mode == 1u8 {
+                    for g in 0..ng_now {
+                        buckets.aggs[g].isum = flat_int[g].sum
+                        buckets.aggs[g].count = flat_int[g].cnt
+                    }
+                } else {
+                    for g in 0..ng_now {
+                        buckets.aggs[g].sum = flat_real[g].sum
+                        buckets.aggs[g].correction = flat_real[g].corr
+                        if flat_real[g].cnt > buckets.aggs[g].count { buckets.aggs[g].overflow = false }
+                        buckets.aggs[g].count = flat_real[g].cnt
+                    }
+                }
+                flat_dirty = false
+            }
+            flat_synced = false
             let cell: TableCell = c.cell(view, leaf.layout, i)?
             i += 1
             // The generic loader reads an overflow chain before the filter runs; this
@@ -510,7 +634,7 @@ priv fn group_collect_with_key(mut p: Pager, q: Query, t: TableRef, plan: GsPlan
             } else if text_cache && ts < f.count && f.types[ts] >= 13 && f.types[ts] <= 77 && (f.types[ts] & 1) == 1 {
                 let n = (f.types[ts] - 13) >> 1
                 let off = f.offs[ts]
-                gi = gs_text_group(q, head[off..(off + n)], groups[0].coll, seed, mut text_hits, mut buckets)?
+                gi = gs_text_group(q, head[off..(off + n)], groups[0].coll, seed, mut text_hits, mut short_text_hits, mut short_count, mut buckets)?
                 single_exact = is_single_key
                 all_exact = true
             } else {
@@ -602,6 +726,23 @@ priv fn group_collect_with_key(mut p: Pager, q: Query, t: TableRef, plan: GsPlan
                         buckets.groups[gi].sampled = true
                     }
                 }
+            }
+            if flat_ok && buckets.groups.len() > 256 { flat_ok = false }
+        }
+    }
+    if flat_dirty {
+        let ng_now = buckets.groups.len()
+        if flat_text_mode == 1u8 {
+            for g in 0..ng_now {
+                buckets.aggs[g].isum = flat_int[g].sum
+                buckets.aggs[g].count = flat_int[g].cnt
+            }
+        } else {
+            for g in 0..ng_now {
+                buckets.aggs[g].sum = flat_real[g].sum
+                buckets.aggs[g].correction = flat_real[g].corr
+                if flat_real[g].cnt > buckets.aggs[g].count { buckets.aggs[g].overflow = false }
+                buckets.aggs[g].count = flat_real[g].cnt
             }
         }
     }

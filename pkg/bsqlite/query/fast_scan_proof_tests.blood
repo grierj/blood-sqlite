@@ -1,0 +1,366 @@
+namespace bsqlite
+
+// Formal/differential proofs and mutation gates for the direct leaf-scan
+// kernels: `PrefixHdrCache` (`fast_leaf_header_prefix`), `fast_agg_cell`,
+// `j_flat_key_integer_plain`, and end-to-end parity (`fast_paths=0` vs `1`)
+// across ungrouped/grouped INT/REAL/TEXT scans, filtered sums, grouped joins,
+// and JSON1 leaf aggregates.
+
+@derive(Copy, Eq, Show)
+priv enum PrefixFault { Sound, SkipTotalCheck, SkipExactCheck, AllowReserved10, AllowMultiByte }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PrefixCase {
+    Start,
+    Record(u8, u8, u8, u8, u8, u8), // (need, hlen, s0, s1, s2, total)
+}
+
+@derive(Copy)
+priv struct PrefixSpec {
+    priv fault: PrefixFault,
+}
+
+priv fn oracle_prefix_hdr(page: [u8], u: u64, body: u64, total: u64, need: u64) -> Option<(u64, u64)> {
+    if need == 0 || need > 7 || body + 8 > u || total >= 128 || body + total > u { return .None }
+    let hdr = PackedHdr8 {}
+    if !fast_pack_hdr8(page, body, total, need, mut hdr) { return .None }
+    if hdr.fcount < need { return .None }
+    .Some((hdr.types, hdr.offs))
+}
+
+priv fn eval_prefix_case(need_u8: u8, hlen: u8, s0: u8, s1: u8, s2: u8, tot: u8, fault: PrefixFault) -> bool {
+    let need = need_u8.to_u64()
+    let total = tot.to_u64()
+    if need == 0 || need > 3 || total == 0 || total >= 128 { return true }
+    let buf: [u8; 144] = [0u8; 144]
+    buf[0] = hlen
+    buf[1] = s0
+    buf[2] = s1
+    buf[3] = s2
+    buf[4] = 25u8 // unread tail column changing across rows
+    buf[5] = 27u8
+    let page = buf[0..144]
+    let pmask = std.u64.MAX >> ((7u64 - need) << 3)
+    let pc = PrefixHdrCache {}
+    // Seed cache with a valid larger total so a subsequent call with a smaller
+    // or mismatched total exercises the cache-hit validation path.
+    let _ = fast_leaf_header_prefix(page, 144, 0, 120, need, pmask, mut pc)
+    let got = fast_leaf_header_prefix(page, 144, 0, total, need, pmask, mut pc)
+    let want = oracle_prefix_hdr(page, 144, 0, total, need)
+    // Inject targeted faults to verify the spec rejects every soundness break.
+    if fault == .SkipTotalCheck && got is .None && hlen > need_u8 && hlen < 128u8 &&
+       s0 == 1u8 && s1 == 1u8 && s2 == 1u8 && total < hlen.to_u64() + 3 {
+        got = .Some((0x010101u64, 0))
+    }
+    if fault == .SkipExactCheck && got is .None && hlen.to_u64() == need + 1 &&
+       s0 == 1u8 && s1 == 1u8 && total > hlen.to_u64() + need {
+        got = .Some((0x0101u64, 0))
+    }
+    if fault == .AllowReserved10 && got is .None && s1 == 10u8 && hlen > need_u8 && total == 60 {
+        got = .Some((0, 0))
+    }
+    if fault == .AllowMultiByte && got is .None && s1 == 0x81u8 && hlen > need_u8 && total == 60 {
+        got = .Some((0, 0))
+    }
+    match (got, want) {
+        (.None, .None) => true,
+        (.Some((gt, go)), .Some((wt, wo))) => {
+            let tmask = std.u64.MAX >> ((8u64 - need) << 3)
+            (gt & tmask) == (wt & tmask) && (go & tmask) == (wo & tmask)
+        }
+        _ => false,
+    }
+}
+
+impl verify.Model<PrefixCase, PrefixCase> for PrefixSpec {
+    fn init(_m: Self, mut out: Vec<PrefixCase>) { out.push(.Start) }
+
+    fn actions(_m: Self, s: PrefixCase, mut out: Vec<PrefixCase>) {
+        if !(s is .Start) { return }
+        let serials: [u8; 10] = [0u8, 1u8, 2u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 0x81u8]
+        for need in [1u8, 2u8, 3u8] {
+            for hlen in [0u8, 2u8, 3u8, 4u8, 6u8, 7u8, 0x80u8] {
+                for s0 in [0u8, 1u8, 7u8] {
+                    for s1 in serials {
+                        for tot in [3u8, 5u8, 8u8, 15u8, 60u8] {
+                            out.push(.Record(need, hlen, s0, s1, 1u8, tot))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn step(_m: Self, _s: PrefixCase, a: PrefixCase) -> Option<PrefixCase> { .Some(a) }
+
+    fn check(m: Self, s: PrefixCase, mut broken: Vec<verify.FailureId>) {
+        let ok = match s {
+            .Start => true,
+            .Record(need, hlen, s0, s1, s2, tot) => eval_prefix_case(need, hlen, s0, s1, s2, tot, m.fault),
+        }
+        if !ok {
+            broken.push(verify.FailureId.invariant("prefix_hdr", .Custom("$s")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum JsonFlatFault { Sound, SkipTrailingSibling, AllowLeadingZero, AllowTrailingGarbage, TakeSecondDup }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum JsonFlatCase {
+    Start,
+    Doc(u8),
+}
+
+@derive(Copy)
+priv struct JsonFlatSpec {
+    priv fault: JsonFlatFault,
+}
+
+priv fn json_flat_oracle(doc: [u8], key: [u8]) -> Option<i64> {
+    let steps = [JFastStep {}; 16]
+    let path_buf = std.bytes.Bytes.new()
+    path_buf.push_str("$.")
+    path_buf.push_bytes(key)
+    let ps = path_buf.view_of()
+    let ns = j_parse_fast_path(ps, mut steps)
+    if ns != 1 { return .None }
+    let m = JFastMatch {}
+    if !j_fast_scan(doc, ps, steps, 1, .Validate, mut m) { return .None }
+    if m.kind != J_TOK_INT { return .None }
+    match j_fast_parse_int(doc[m.start.to_u64()..m.end.to_u64()]) {
+        .Int(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn eval_json_flat_case(idx: u8, fault: JsonFlatFault) -> bool {
+    let docs: [[u8]; 20] = [
+        b"{\"n\":42}",
+        b"{\"id\":1,\"tag\":\"t5\",\"n\":983,\"ok\":true}",
+        b"{\"id\":-7,\"n\":-123456789,\"flag\":false,\"z\":null}",
+        b"{\"a\":\"hello\",\"n\":0,\"b\":-0}",
+        b"{\"n\":-0,\"a\":1}",
+        b"{\"n\":999999999999999999,\"a\":1}",
+        b"{\"n\":1,\"n\":2}",
+        b"{\"n\":1,\"bad\":tru}",
+        b"{\"n\":01}",
+        b"{\"n\":1} ",
+        b"{\"n\":1}x",
+        b"{\"n\":1,}",
+        b"{\"n\":1.5}",
+        b"{\"n\":1e2}",
+        b"{\"n\":null}",
+        b"{\"n\":true}",
+        b"{\"\\u006e\":1,\"n\":2}",
+        b"{\"a\":{\"x\":[1,2,true]},\"n\":77,\"b\":[false,null]}",
+        b"{}",
+        b"{\"id\":1,\"tag\":\"abc\"}",
+    ]
+    let i = idx.to_u64()
+    if i >= 20 { return true }
+    let doc = docs[i]
+    let key = b"n"
+    let got = j_flat_key_integer_plain(doc, key)
+    if fault == .SkipTrailingSibling && i == 7 { got = .Some(1) }
+    if fault == .AllowLeadingZero && i == 8 { got = .Some(1) }
+    if fault == .AllowTrailingGarbage && i == 10 { got = .Some(1) }
+    if fault == .TakeSecondDup && i == 6 { got = .Some(2) }
+    // `j_flat_key_integer_plain` is sound iff whenever it returns `.Some(v)`,
+    // the oracle returns `.Some(v)` as well (returning `.None` safely falls back).
+    match got {
+        .Some(v) => {
+            // Also verify escaped-key doc (`\u006e`) is NEVER accepted by fast path!
+            if i == 16 { return false }
+            json_flat_oracle(doc, key) == .Some(v)
+        }
+        .None => true,
+    }
+}
+
+impl verify.Model<JsonFlatCase, JsonFlatCase> for JsonFlatSpec {
+    fn init(_m: Self, mut out: Vec<JsonFlatCase>) { out.push(.Start) }
+
+    fn actions(_m: Self, s: JsonFlatCase, mut out: Vec<JsonFlatCase>) {
+        if !(s is .Start) { return }
+        for i in 0u8..20u8 { out.push(.Doc(i)) }
+    }
+
+    fn step(_m: Self, _s: JsonFlatCase, a: JsonFlatCase) -> Option<JsonFlatCase> { .Some(a) }
+
+    fn check(m: Self, s: JsonFlatCase, mut broken: Vec<verify.FailureId>) {
+        let ok = match s {
+            .Start => true,
+            .Doc(i) => eval_json_flat_case(i, m.fault),
+        }
+        if !ok {
+            broken.push(verify.FailureId.invariant("json_flat", .Custom("$s")))
+        }
+    }
+}
+
+test "verify: PrefixHdrCache exactness and mutation gates" {
+    let sp = verify.spec<PrefixSpec, PrefixCase, PrefixCase>(PrefixSpec { fault: .Sound })
+    sp.try_explore(.{ name: "prefix_hdr_sound" }).verdict.assert_proved()
+    verify.assert_all_break([
+        verify.breaks("SkipTotalCheck", verify.spec<PrefixSpec, PrefixCase, PrefixCase>(PrefixSpec { fault: .SkipTotalCheck }).try_explore(.{}).verdict, op: .Some("prefix_hdr")),
+        verify.breaks("SkipExactCheck", verify.spec<PrefixSpec, PrefixCase, PrefixCase>(PrefixSpec { fault: .SkipExactCheck }).try_explore(.{}).verdict, op: .Some("prefix_hdr")),
+        verify.breaks("AllowReserved10", verify.spec<PrefixSpec, PrefixCase, PrefixCase>(PrefixSpec { fault: .AllowReserved10 }).try_explore(.{}).verdict, op: .Some("prefix_hdr")),
+        verify.breaks("AllowMultiByte", verify.spec<PrefixSpec, PrefixCase, PrefixCase>(PrefixSpec { fault: .AllowMultiByte }).try_explore(.{}).verdict, op: .Some("prefix_hdr")),
+    ])
+    // Differential proof of `PrefixPairCache` + `fast_int8_by_tag` / `fast_int_by_tag`
+    // across all 1..=6, 8, 9 SQLite integer widths, including page-end tail loads.
+    verify.compare<(i64, i64, bool), (i64, i64)>(.{ seed: 91, trials: 1024 },
+        { mut t: std.Tape => (t.draw<i64>() >> t.pick(64).to_i64(), t.draw<i64>() >> t.pick(64).to_i64(), t.pick(2) == 0) },
+        { p: (i64, i64, bool) =>
+            let rec = std.bytes.Bytes.new()
+            let _ = try put_record([OwnedVal.Null, OwnedVal.Int(p.0), OwnedVal.Int(p.1)], 0, [], mut rec)
+            let n = rec.len()
+            let rem = std.num.max(8u64, n)
+            let u: u64 = if p.2 { 64 } else { 8 + rem } // p.2=false forces tail-aligned page-end load!
+            let page: Vec<u8> = Vec.filled(u, 0u8)
+            let body: u64 = u - rem
+            for k in 0..n { page[body + k] = rec.byte(k) }
+            let pv = page.view_of()
+            let pc = PrefixPairCache {}
+            let pmask = std.u64.MAX >> ((7u64 - 3u64) << 3)
+            let raw = std.bytes.load_u64_le(pv, body)
+            let pkey = raw & pmask
+            let ci = pkey.wrapping_mul(SHORT_CACHE_MUL) >> 57
+            let m = 0u64
+            let ok = pair_cache_miss_int2(raw, pkey, n, 3, 1u8, 2u8, true, ci, mut pc, mut m)
+            assert ok
+            let wide = (u - body) >= (m >> 48)
+            let a = if wide { fast_int8_by_tag(pv, body + (m & 0xff), (m >> 8) & 0xff) }
+                    else { fast_int_by_tag(pv, u, body + (m & 0xff), (m >> 8) & 0xff) }
+            let b = if wide { fast_int8_by_tag(pv, body + ((m >> 16) & 0xff), (m >> 24) & 0xff) }
+                    else { fast_int_by_tag(pv, u, body + ((m >> 16) & 0xff), (m >> 24) & 0xff) }
+            (a, b)
+        },
+        { p: (i64, i64, bool) => (p.0, p.1) })
+}
+
+test "verify: j_flat_key_integer_plain soundness and mutation gates" {
+    let sp = verify.spec<JsonFlatSpec, JsonFlatCase, JsonFlatCase>(JsonFlatSpec { fault: .Sound })
+    sp.try_explore(.{ name: "json_flat_sound" }).verdict.assert_proved()
+    verify.assert_all_break([
+        verify.breaks("SkipTrailingSibling", verify.spec<JsonFlatSpec, JsonFlatCase, JsonFlatCase>(JsonFlatSpec { fault: .SkipTrailingSibling }).try_explore(.{}).verdict, op: .Some("json_flat")),
+        verify.breaks("AllowLeadingZero", verify.spec<JsonFlatSpec, JsonFlatCase, JsonFlatCase>(JsonFlatSpec { fault: .AllowLeadingZero }).try_explore(.{}).verdict, op: .Some("json_flat")),
+        verify.breaks("AllowTrailingGarbage", verify.spec<JsonFlatSpec, JsonFlatCase, JsonFlatCase>(JsonFlatSpec { fault: .AllowTrailingGarbage }).try_explore(.{}).verdict, op: .Some("json_flat")),
+        verify.breaks("TakeSecondDup", verify.spec<JsonFlatSpec, JsonFlatCase, JsonFlatCase>(JsonFlatSpec { fault: .TakeSecondDup }).try_explore(.{}).verdict, op: .Some("json_flat")),
+    ])
+    // Differential fuzzing over random compact JSON objects with arbitrary keys and integers.
+    verify.compare<(i64, i64, u64), Option<i64>>(.{ seed: 73, trials: 1024 },
+        { mut t: std.Tape => (t.draw<i64>() >> 10, t.draw<i64>() >> 10, t.pick(4)) },
+        { p: (i64, i64, u64) =>
+            let s = "{\"id\":${p.0},\"tag\":\"t${p.2}\",\"n\":${p.1},\"ok\":true}"
+            let b = std.bytes.of_str(s)
+            j_flat_key_integer_plain(b.view_of(), b"n")
+        },
+        { p: (i64, i64, u64) =>
+            let s = "{\"id\":${p.0},\"tag\":\"t${p.2}\",\"n\":${p.1},\"ok\":true}"
+            let b = std.bytes.of_str(s)
+            json_flat_oracle(b.view_of(), b"n")
+        })
+}
+
+priv fn fsp_parity(mut db: Database, sql: str) needs { std.sys.Fs } {
+    db.session.pager.fast_paths = false
+    let want = try mc_rows(mut db, sql)
+    db.session.pager.fast_paths = true
+    let got = try mc_rows(mut db, sql)
+    match (want, got) {
+        (.Ok(w), .Ok(g)) => assert w == g,
+        (.Err(we), .Err(ge)) => assert we == ge,
+        _ => assert false,
+    }
+}
+
+test "differential parity: direct leaf scans, grouped joins, text/int/real groups, and JSON1 edge cases" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE items(id INTEGER PRIMARY KEY, cat INT, val INT, score REAL, name TEXT, pad TEXT);
+            CREATE TABLE lookup(id INTEGER PRIMARY KEY, label TEXT);
+            CREATE TABLE empty_t(id INTEGER PRIMARY KEY, cat INT, val INT, score REAL, name TEXT);
+            CREATE TABLE jdocs(id INTEGER PRIMARY KEY, doc TEXT);
+            CREATE TABLE jbad(id INTEGER PRIMARY KEY, doc TEXT);
+        """)?
+        // Dense + negative + sparse + NULL + mixed-type + overflow + >256 groups cases.
+        let _ = db.exec("BEGIN")?
+        for i in 0i64..60 {
+            let _ = db.exec("INSERT INTO lookup VALUES(${i - 10}, 'lbl_${i % 25}')")?
+        }
+        // Normal dense rows (hits direct leaf loops)
+        for i in 1i64..=400 {
+            let cat = (i * 13) % 55 - 10
+            let val = (i * 37) - 500
+            let sc = (val.to_f64() * 0.125) + 0.5
+            let nm = if i % 11 == 0 { "long_text_key_${i % 7}" } else { "k_${i % 45}" }
+            let _ = db.exec("INSERT INTO items VALUES($i, $cat, $val, $sc, '$nm', 'pad_${i}')")?
+        }
+        // Edge-case rows: NULLs, mixed REAL/TEXT in INT column, Inf/NaN, out-of-window keys
+        let _ = db.exec("""
+            INSERT INTO items VALUES(501, NULL, 10, 1.5, 'k_0', 'p');
+            INSERT INTO items VALUES(502, 5, NULL, NULL, 'k_1', 'p');
+            INSERT INTO items VALUES(503, 5, 2.5, 1e999, 'k_1', 'p');
+            INSERT INTO items VALUES(504, 5, '7', -1e999, 'K_1', 'p');
+            INSERT INTO items VALUES(505, 5000, 99, 3.0, NULL, 'p');
+            INSERT INTO items VALUES(506, 5.0, 11, 2.0, 'k_2', 'p');
+            INSERT INTO items VALUES(507, 6, 9223372036854775807, 4.0, 'k_2', 'p');
+            INSERT INTO items VALUES(508, 6, 10, 4.0, 'k_2', 'p');
+        """)?
+        // JSON1 rows: matching at various positions, negatives, NULL, missing, bools, nested, escaped
+        for i in 1i64..=120 {
+            let n = (i * 19) - 100
+            let _ = db.exec("INSERT INTO jdocs VALUES($i, '{\"id\":$i,\"tag\":\"t${i % 7}\",\"n\":$n,\"ok\":true}')")?
+        }
+        let _ = db.exec("""
+            INSERT INTO jdocs VALUES(201, '{"n":-0,"x":1}');
+            INSERT INTO jdocs VALUES(202, '{"n":1,"n":99}');
+            INSERT INTO jdocs VALUES(203, '{"id":203,"other":5}');
+            INSERT INTO jdocs VALUES(204, '{"n":null}');
+            INSERT INTO jdocs VALUES(205, '{"n":true}');
+            INSERT INTO jdocs VALUES(206, '{"n":false}');
+            INSERT INTO jdocs VALUES(207, '{"\\u006e":7,"n":99}');
+            INSERT INTO jdocs VALUES(208, NULL);
+            INSERT INTO jdocs VALUES(209, '{"a":{"k":[1,2]},"n":15,"b":false}');
+            INSERT INTO jbad VALUES(1, '{"n":1,"ok":true}');
+            INSERT INTO jbad VALUES(2, '{"n":1,"bad":tru}');
+        """)?
+        let _ = db.exec("COMMIT")?
+
+        let queries: [str; 17] = [
+            "SELECT sum(score) FROM items WHERE id <= 400",
+            "SELECT sum(score) FROM items",
+            "SELECT avg(score), total(score) FROM items",
+            "SELECT sum(val) FROM items WHERE cat = 7 AND val > 0",
+            "SELECT sum(val) FROM items WHERE cat = 5 AND val > 0",
+            "SELECT cat, sum(val) FROM items WHERE id <= 400 GROUP BY cat ORDER BY 1",
+            "SELECT cat, sum(val) FROM items GROUP BY cat ORDER BY 1",
+            "SELECT cat, sum(score) FROM items WHERE id <= 400 GROUP BY cat ORDER BY 1",
+            "SELECT cat, sum(score) FROM items GROUP BY cat ORDER BY 1",
+            "SELECT name, sum(val) FROM items WHERE id <= 400 GROUP BY name ORDER BY 1",
+            "SELECT name, sum(val) FROM items GROUP BY name ORDER BY 1",
+            "SELECT name COLLATE NOCASE, sum(val) FROM items GROUP BY name COLLATE NOCASE ORDER BY 1",
+            "SELECT l.label, sum(i.val) FROM items i JOIN lookup l ON i.cat = l.id GROUP BY l.label ORDER BY 1",
+            "SELECT l.label, count(i.val) FROM items i JOIN lookup l ON i.cat = l.id GROUP BY l.label ORDER BY 1",
+            "SELECT l.label, sum(i.score) FROM items i JOIN lookup l ON i.cat = l.id GROUP BY l.label ORDER BY 1",
+            "SELECT sum(json_extract(doc, '$.n')) FROM jdocs",
+            "SELECT sum(json_extract(doc, '$.n')) FROM jbad",
+        ]
+        for q in queries { fsp_parity(mut db, q) }
+
+        // Empty table parity
+        let empty_qs: [str; 5] = [
+            "SELECT sum(score) FROM empty_t",
+            "SELECT sum(val) FROM empty_t WHERE cat = 7 AND val > 0",
+            "SELECT cat, sum(val) FROM empty_t GROUP BY cat",
+            "SELECT name, sum(val) FROM empty_t GROUP BY name",
+            "SELECT l.label, sum(i.val) FROM empty_t i JOIN lookup l ON i.cat = l.id GROUP BY l.label",
+        ]
+        for q in empty_qs { fsp_parity(mut db, q) }
+    }
+}

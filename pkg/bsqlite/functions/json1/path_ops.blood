@@ -266,10 +266,167 @@ priv fn j_fast_skip_members(b: [u8], mut at: u64, depth: u64, mut compact: bool)
     }
 }
 
-/// For compact objects with the requested keys first, descend iteratively
-/// and accumulate a short integer while checking its syntax. Every sibling
-/// and closing delimiter must still validate. A miss retries the full walker.
+/// True when a path key contains no JSON string metacharacters (`"`, `\`, or
+/// control bytes `< 0x20`), so raw byte comparison against an unescaped JSON
+/// object key is exact.
+@inline
+priv fn j_key_is_plain(key: [u8]) -> bool {
+    for k in 0..key.len {
+        let c = key[k]
+        if c < 0x20u8 || c == '"' || c == '\\' { return false }
+    }
+    true
+}
+
+/// Iterative, zero-recursion RFC-8259 scanner for a single top-level object
+/// key whose value is a <= 18-digit integer, in compact JSON (`{"k":v,...}`).
+/// Strictly validates every key, sibling value, delimiter, and exact end of
+/// document; returns `.None` on whitespace, escapes, missing keys, non-integer
+/// targets, >18-digit integers, or malformed input so the caller falls back to
+/// `j_fast_scan` / `j_parse`. Caller guarantees `j_key_is_plain(key)`.
+@inline(always) @overflow(wrap)
+priv fn j_flat_key_integer_plain(b: [u8], key: [u8]) -> Option<i64> {
+    let n = b.len
+    if n < 2 || b[0] != '{' { return .None }
+    let at = 1u64
+    if b[at] == '}' { return .None }
+    let key_len = key.len
+    let key0 = if key_len > 0 { key[0] } else { 0u8 }
+    let key1_u32: u32 = if key_len == 1 {
+        0x3a22_0022u32 | (key0.to_u32() << 8)
+    } else { 0u32 }
+    let found = false
+    let result = 0i64
+    loop {
+        if at >= n { return .None }
+        let is_match = false
+        if !found && key1_u32 != 0u32 && at + 4 <= n && std.bytes.load_u32_le(b, at) == key1_u32 {
+            is_match = true
+            at += 4
+        } else {
+            if b[at] != '"' { return .None }
+            let kstart = at + 1
+            let ki = kstart
+            while ki < n {
+                let c = b[ki]
+                if c == '"' { break }
+                if c == '\\' || c < 0x20u8 { return .None }
+                ki += 1
+            }
+            if ki + 2 >= n || b[ki + 1] != ':' { return .None }
+            if !found && (ki - kstart) == key_len {
+                if key_len == 1 {
+                    is_match = b[kstart] == key0
+                } else if key_len == 0 {
+                    is_match = true
+                } else {
+                    is_match = group_key_eq(b[kstart..ki], key)
+                }
+            }
+            at = ki + 2
+        }
+        if is_match {
+            if at >= n { return .None }
+            let neg = b[at] == '-'
+            if neg {
+                at += 1
+                if at >= n { return .None }
+            }
+            let dstart = at
+            let acc = 0i64
+            while at < n {
+                let d = b[at] - '0'
+                if d > 9u8 { break }
+                if at - dstart == 18 { return .None }
+                acc = acc * 10 + d.to_i64()
+                at += 1
+            }
+            if at == dstart || (at > dstart + 1 && b[dstart] == '0') { return .None }
+            if at >= n { return .None }
+            let sep0 = b[at]
+            found = true
+            result = if neg { -acc } else { acc }
+            if sep0 == ',' { at += 1; continue }
+            if sep0 == '}' { return if at + 1 == n { .Some(result) } else { .None } }
+            return .None
+        } else {
+            let vc = b[at]
+            if vc == '"' {
+                at += 1
+                while at < n {
+                    let c = b[at]
+                    if c == '"' { at += 1; break }
+                    if c == '\\' || c < 0x20u8 { return .None }
+                    at += 1
+                }
+            } else if (vc - '0') <= 9u8 || vc == '-' {
+                if vc == '-' {
+                    at += 1
+                    if at >= n { return .None }
+                }
+                let d0 = b[at]
+                if (d0 - '0') > 9u8 { return .None }
+                at += 1
+                if d0 == '0' {
+                    if at < n && (b[at] - '0') <= 9u8 { return .None }
+                } else {
+                    while at < n && (b[at] - '0') <= 9u8 { at += 1 }
+                }
+                if at >= n { return .None }
+                let sep0 = b[at]
+                if sep0 == ',' { at += 1; continue }
+                if sep0 == '}' { return if at + 1 == n && found { .Some(result) } else { .None } }
+                if sep0 == '.' {
+                    at += 1
+                    let fs = at
+                    while at < n && (b[at] - '0') <= 9u8 { at += 1 }
+                    if at == fs { return .None }
+                }
+                if at < n && (b[at] == 'e' || b[at] == 'E') {
+                    at += 1
+                    if at < n && (b[at] == '+' || b[at] == '-') { at += 1 }
+                    let es = at
+                    while at < n && (b[at] - '0') <= 9u8 { at += 1 }
+                    if at == es { return .None }
+                }
+            } else if vc == 't' {
+                if at + 4 > n || std.bytes.load_u32_le(b, at) != 0x6575_7274u32 { return .None }
+                at += 4
+            } else if vc == 'f' {
+                if at + 5 > n || std.bytes.load_u32_le(b, at) != 0x736c_6166u32 || b[at + 4] != 'e' { return .None }
+                at += 5
+            } else if vc == 'n' {
+                if at + 4 > n || std.bytes.load_u32_le(b, at) != 0x6c6c_756eu32 { return .None }
+                at += 4
+            } else if vc == '{' || vc == '[' {
+                let compact = true
+                if !j_fast_skip_val(b, mut at, 1, mut compact) { return .None }
+            } else {
+                return .None
+            }
+        }
+        if at >= n { return .None }
+        let sep = b[at]
+        at += 1
+        if sep == ',' { continue }
+        if sep == '}' {
+            return if at == n && found { .Some(result) } else { .None }
+        }
+        return .None
+    }
+}
+
+/// For compact objects with the requested keys first (or any top-level key
+/// when `nsteps == 1`), descend iteratively and accumulate a short integer
+/// while checking its syntax. Every sibling and closing delimiter must still
+/// validate. A miss retries the full walker.
 priv fn j_first_integer(b: [u8], path: [u8], steps: [JFastStep; 16], nsteps: u64) -> Option<i64> {
+    if nsteps == 1 && steps[0].kind == J_STEP_KEY {
+        let off = steps[0].off.to_u64()
+        let key = path[off..(off + steps[0].len.to_u64())]
+        if !j_key_is_plain(key) { return .None }
+        return j_flat_key_integer_plain(b, key)
+    }
     let at = 0u64
     for i in 0..nsteps {
         let step = steps[i]
