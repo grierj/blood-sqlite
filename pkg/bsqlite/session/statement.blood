@@ -429,6 +429,11 @@ priv fn bind_sec_point_syntax(pages: u64, cat: Catalog, table: Table, ti: u64, k
         }
     }
     let key_slot = kcol.slot.to_u64()
+    // Preserve `IndexInt2` batched streaming (including C-ABI `drain_child`) for
+    // ascending non-unique 2-column non-covering integer index scans.
+    if key_kind is .Int && !ix.unique && !desc && ncols == 2 && !covering {
+        return .None
+    }
     let need = std.num.max(proj_need, key_slot + 1)
     let point = Box.new(FastSecPoint {
         slot, table_root: table.root, idx_root: ix.root, table: ti, index: ix_i,

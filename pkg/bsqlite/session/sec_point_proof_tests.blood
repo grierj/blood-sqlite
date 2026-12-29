@@ -671,7 +671,7 @@ test "sec_point regressions: try_resume_range dups, rightmost NOCASE covering, u
             let db = Database.open_memory_rw()?
             defer Database.close(move db)
             let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v INT); CREATE INDEX ix ON t(k); INSERT INTO t VALUES(1, 7, 10),(2, 7, 20),(3, 7, 30);")?
-            let st = db.prepare("SELECT id, v FROM t WHERE k = ?1")?
+            let st = db.prepare("SELECT id, k, v FROM t WHERE k = ?1")?
             defer test_close_statement(move st, mut db)
             assert st.plan.body is .SecPoint
             st.bind_int(1, 7)?
