@@ -663,3 +663,125 @@ test "pk_point in-memory direct path and leaf hint handle dense, sparse, misses,
         }
     }
 }
+
+test "sec_point regressions: try_resume_range dups, rightmost NOCASE covering, untrusted open_memory, overflow, and >128 mid-scan write" {
+    provide { std.sys.MemFs } {
+        // 1. try_resume_range must not flush .SecPoint duplicate buffers.
+        {
+            let db = Database.open_memory_rw()?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v INT); CREATE INDEX ix ON t(k); INSERT INTO t VALUES(1, 7, 10),(2, 7, 20),(3, 7, 30);")?
+            let st = db.prepare("SELECT id, v FROM t WHERE k = ?1")?
+            defer test_close_statement(move st, mut db)
+            assert st.plan.body is .SecPoint
+            st.bind_int(1, 7)?
+            assert st.step(mut db)? is .Row
+            assert st.column(0)? is .Int(1)
+            assert !try_resume_range(mut db, mut st)
+            assert st.step(mut db)? is .Row
+            assert st.column(0)? is .Int(2)
+            assert !try_resume_range(mut db, mut st)
+            assert st.step(mut db)? is .Row
+            assert st.column(0)? is .Int(3)
+            assert st.step(mut db)? is .Done
+        }
+
+        // 2. Trusted NOCASE covering lookup on the unique greatest key (final cell
+        //    of rightmost leaf in a multi-leaf index) must preserve exact casing.
+        {
+            let w = Database.open_writer("/sp_nc_max.db", "")?
+            defer Database.close(move w)
+            let ddl = "PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, kn TEXT COLLATE NOCASE); CREATE INDEX ix_kn ON t(kn); BEGIN;"
+            for i in 1i64..=180 {
+                ddl.push("INSERT INTO t VALUES($i, 'Key_${1000 + i}');")
+            }
+            ddl.push("INSERT INTO t VALUES(999, 'ZzzMaxKey'); COMMIT;")
+            let _ = w.exec(ddl)?
+        }
+        {
+            let td = Database.open_writer_trusted("/sp_nc_max.db", "")?
+            defer Database.close(move td)
+            let st = td.prepare("SELECT kn FROM t WHERE kn = ?1")?
+            defer test_close_statement(move st, mut td)
+            assert st.plan.body is .SecPoint
+            let rows = sec_collect_stmt(mut td, mut st, .Text(own_bytes(b"zzzmaxkey")))?
+            assert rows.len() == 1 && rows[0][0] is .Text(s) && s.view_of().eq(b"ZzzMaxKey")
+        }
+
+        // 3. Untrusted Database.open_memory(crafted_image) must NOT bypass
+        //    structural leaf verification (reject duplicate rowids [1, 2, 2, 4]).
+        {
+            let w = Database.open_writer("/sp_craft.db", "")?
+            defer Database.close(move w)
+            let _ = w.exec("PRAGMA page_size=512; CREATE TABLE c(id INTEGER PRIMARY KEY, v INT); INSERT INTO c VALUES(1,10),(2,20),(3,30),(4,40);")?
+        }
+        let c_root = jp_table_root("/sp_craft.db", "c")?
+        let img = std.sys.Fs.read("/sp_craft.db")?
+        let poff = (c_root.to_u64() - 1) * 512
+        // Duplicate the 2nd cell pointer (rowid=2) over the 3rd cell pointer (rowid=3) => [1, 2, 2, 4].
+        let ptr1_hi = img[poff + 10]
+        let ptr1_lo = img[poff + 11]
+        img[poff + 12] = ptr1_hi
+        img[poff + 13] = ptr1_lo
+        {
+            let ro = Database.open_memory(img.view_of(), .Reader)?
+            defer Database.close(move ro)
+            assert ro.session.pager.external_memory_image
+            let st = ro.prepare("SELECT id, v FROM c WHERE id = ?1")?
+            defer test_close_statement(move st, mut ro)
+            assert st.plan.body is .Point
+            st.bind_int(1, 2)?
+            assert (try st.step(mut ro)) is .Err(.Corrupt)
+            let _ = try st.reset(mut ro)
+        }
+
+        // 4. Secondary lookup over overflow rows promotes cleanly without materializing
+        //    excess trailing bytes.
+        {
+            let db = Database.open_writer("/sp_ovf.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size=512; CREATE TABLE o(id INTEGER PRIMARY KEY, k INT, big BLOB); CREATE INDEX ix_o ON o(k);")?
+            let ins = db.prepare("INSERT INTO o VALUES(?1, ?2, ?3)")?
+            defer test_close_statement(move ins, mut db)
+            let big = Vec.filled(4096u64, 0x41u8)
+            for rid in [1i64, 2i64] {
+                ins.bind_int(1, rid)?; ins.bind_int(2, 42)?; ins.bind_blob(3, big.view_of())?
+                let _ = ins.step(mut db)?; ins.reset(mut db)?
+            }
+            let st = db.prepare("SELECT id FROM o WHERE k = ?1")?
+            defer test_close_statement(move st, mut db)
+            let rows = sec_collect_stmt(mut db, mut st, .Int(42))?
+            assert rows.len() == 2 && rows[0][0] is .Int(1) && rows[1][0] is .Int(2)
+        }
+
+        // 5. Mid-scan write crossing the 128-match buffer cutoff must promote cleanly
+        //    and deliver all remaining rows without returning Error.Busy.
+        {
+            let db = Database.open_memory_rw()?
+            defer Database.close(move db)
+            let ddl = "CREATE TABLE m(id INTEGER PRIMARY KEY, k INT); CREATE INDEX ix_m ON m(k); BEGIN;"
+            for i in 1i64..=128 {
+                ddl.push("INSERT INTO m VALUES($i, 5);")
+            }
+            ddl.push("COMMIT;")
+            let _ = db.exec(ddl)?
+            let st = db.prepare("SELECT id FROM m WHERE k = ?1")?
+            defer test_close_statement(move st, mut db)
+            assert st.plan.body is .SecPoint
+            st.bind_int(1, 5)?
+            assert st.step(mut db)? is .Row
+            assert st.column(0)? is .Int(1)
+            // Insert 129th matching row mid-scan (crosses SEC_POINT_MAX_MATCHES = 128).
+            let _ = db.exec("INSERT INTO m VALUES(129, 5)")?
+            let seen = 1i64
+            let last = 1i64
+            while st.step(mut db)? is .Row {
+                let .Int(rid) = st.column(0)? else { assert false; break }
+                assert rid > last
+                last = rid
+                seen += 1
+            }
+            assert seen == 129 && last == 129
+        }
+    }
+}

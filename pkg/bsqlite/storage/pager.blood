@@ -262,6 +262,9 @@ pub struct Pager {
     // Only a denied private allocation sets this. Physical ENOSPC must
     // retain the usual close-only behavior after an uncertain write.
     priv page_limit_hit: bool = false,
+    // True when `memory.bytes` was seeded from a caller-supplied image
+    // (`open_memory(non_empty, ...)`), so unchecked direct memory seeks stay off.
+    priv external_memory_image: bool = false,
     priv observed: ProofWork = ProofWork {},
     // PRAGMA cache_size as last set: pages when positive, KiB when negative.
     priv cache_size: Option<i64> = .None,

@@ -30,6 +30,7 @@ priv fn acquire_memory(image: [u8], access: Access) -> Pager fails { Error } {
         p.snap.base = .Main
         p.snap.main_bytes = image.len
         p.memory.bytes.push_bytes(image)
+        p.external_memory_image = true
     }
     set_phase(mut p, .Snapshot)?
     p

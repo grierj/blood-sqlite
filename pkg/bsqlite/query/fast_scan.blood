@@ -958,26 +958,19 @@ priv fn sec_param_text(val: OwnedVal) -> [u8] from { val } {
     }
 }
 
-/// Decode and optionally verify one table rowid on the disk-capable path,
-/// assembling overflow payloads cleanly when needed.
+/// Decode and optionally verify one table rowid on the disk-capable path.
+/// Returns `.Fallback` on overflow rows so callers promote to the demand-driven
+/// `RowView` reader instead of materializing huge trailing payloads.
 priv fn sec_fetch_table_fs(mut p: Pager, plan: FastSecPoint, rowid: i64, verify_key: bool,
-                           target: [u8], eq_int: i64, mut cells: Vec<OwnedVal>) -> bool needs { std.sys.Fs } fails { Error } {
+                           target: [u8], eq_int: i64, mut cells: Vec<OwnedVal>) -> SecRowCheck needs { std.sys.Fs } fails { Error } {
     match seek_local_rowid(mut p, plan.table_root, rowid)? {
         .Missing => fail Error.Corrupt,
         .Local(payload) => match sec_decode_table_fast(plan, payload, rowid, verify_key, target, eq_int, mut cells) {
-            .Matched => true,
-            .Stale => false,
-            .Fallback => sec_decode_table_slow(plan, payload, rowid, verify_key, target, eq_int, mut cells)?,
+            .Matched => .Matched,
+            .Stale => .Stale,
+            .Fallback => if sec_decode_table_slow(plan, payload, rowid, verify_key, target, eq_int, mut cells)? { .Matched } else { .Stale },
         },
-        .Overflow(hit) => {
-            let u = usable(p)
-            let page_copy = std.bytes.Bytes.new()
-            page_copy.push_bytes(page_view(p, hit.ticket)?)
-            let assembled = std.bytes.Bytes.new()
-            let cell = hit.cell
-            assemble_upto(mut p, page_copy.view_range(0, u), cell.payload_off, cell.total, cell.local, cell.total, mut assembled)?
-            sec_decode_table_slow(plan, assembled.view_of(), rowid, verify_key, target, eq_int, mut cells)?
-        }
+        .Overflow(_) => .Fallback,
     }
 }
 
@@ -1051,19 +1044,28 @@ priv fn start_sec_point(mut s: Session, plan: FastSecPoint, mut st: Statement) -
                 }
             }
             let target = sec_param_text(st.values[plan.slot])
-            if sec_fetch_table_fs(mut s.pager, plan, rowid, verify_key, target, eq_int, mut st.cells)? {
-                st.rb_pos = 0
-                st.rb_len = 0
-                st.rb_start_last = .Some(rowid)
-                st.rb_start_at = s.pager.mutation.raw
-                st.eager_done = true
-                .Some(.Row)
-            } else {
-                st.rb_pos = 0
-                st.rb_len = 0
-                st.rb_start_last = .None
-                st.eager_done = true
-                .Some(.Done)
+            match sec_fetch_table_fs(mut s.pager, plan, rowid, verify_key, target, eq_int, mut st.cells)? {
+                .Matched => {
+                    st.rb_pos = 0
+                    st.rb_len = 0
+                    st.rb_start_last = .Some(rowid)
+                    st.rb_start_at = s.pager.mutation.raw
+                    st.eager_done = true
+                    .Some(.Row)
+                }
+                .Stale => {
+                    st.rb_pos = 0
+                    st.rb_len = 0
+                    st.rb_start_last = .None
+                    st.eager_done = true
+                    .Some(.Done)
+                }
+                .Fallback => {
+                    st.rb_pos = 0
+                    st.rb_len = 0
+                    seek_undo(mut s.pager, mark)
+                    .None
+                }
             }
         }
         .Many { count } => {
@@ -1072,27 +1074,35 @@ priv fn start_sec_point(mut s: Session, plan: FastSecPoint, mut st: Statement) -
             let target = sec_param_text(st.values[plan.slot])
             while pos < cnt {
                 let rid = st.rb_rowids[pos]
-                let matched = if !verify_key && plan.covering && !(plan.key_kind is .TextNoCase) {
+                let decoded = if !verify_key && plan.covering && !(plan.key_kind is .TextNoCase) {
                     sec_emit_covering(plan, rid, target, eq_int, mut st.cells)
-                    true
+                    SecRowCheck.Matched
                 } else {
                     sec_fetch_table_fs(mut s.pager, plan, rid, verify_key, target, eq_int, mut st.cells)?
                 }
-                if matched {
-                    st.rb_start_last = .Some(rid)
-                    st.rb_start_at = s.pager.mutation.raw
-                    if pos + 1 < cnt {
-                        st.rb_pos = (pos + 1).to_u32()
-                        st.rb_len = count
-                        st.eager_done = false
-                    } else {
+                match decoded {
+                    .Matched => {
+                        st.rb_start_last = .Some(rid)
+                        st.rb_start_at = s.pager.mutation.raw
+                        if pos + 1 < cnt {
+                            st.rb_pos = (pos + 1).to_u32()
+                            st.rb_len = count
+                            st.eager_done = false
+                        } else {
+                            st.rb_pos = 0
+                            st.rb_len = 0
+                            st.eager_done = true
+                        }
+                        return .Some(.Row)
+                    }
+                    .Stale => pos += 1,
+                    .Fallback => {
                         st.rb_pos = 0
                         st.rb_len = 0
-                        st.eager_done = true
+                        seek_undo(mut s.pager, mark)
+                        return .None
                     }
-                    return .Some(.Row)
                 }
-                pos += 1
             }
             st.rb_pos = 0
             st.rb_len = 0
@@ -1104,13 +1114,15 @@ priv fn start_sec_point(mut s: Session, plan: FastSecPoint, mut st: Statement) -
 }
 
 /// Resume subsequent duplicate rows of a multi-match secondary-index point lookup.
-/// Handles same-connection mid-scan mutations by re-seeking past `rb_start_last`.
-priv fn resume_sec_point(mut s: Session, plan: FastSecPoint, mut st: Statement) -> StepResult needs { std.sys.Fs } fails { Error } {
+/// Handles same-connection mid-scan mutations by re-seeking past `rb_start_last`,
+/// and returns `.None` to promote to a framed `Select` cursor when a mid-scan write
+/// exceeds the duplicate buffer or a subsequent row overflows.
+priv fn resume_sec_point(mut s: Session, plan: FastSecPoint, mut st: Statement) -> Option<StepResult> needs { std.sys.Fs } fails { Error } {
     if st.rb_len == 0 && (st.eager_done && s.pager.mutation.raw == st.rb_start_at) {
         st.rb_pos = 0
         st.rb_len = 0
         st.eager_done = true
-        return .Done
+        return .Some(.Done)
     }
     let .Some(cat) = s.catalog else { fail Error.Corrupt }
     if plan.slot.to_u64() >= st.values.len() ||
@@ -1122,16 +1134,16 @@ priv fn resume_sec_point(mut s: Session, plan: FastSecPoint, mut st: Statement) 
     let kind = sec_bind_target(plan.key_kind, st.values[plan.slot], mut eq_int)
     if kind != 1u8 { fail Error.Corrupt }
     if s.pager.mutation.raw != st.rb_start_at {
-        let .Some(last_rid) = st.rb_start_last else { s.pager.err_primary = ABI_BUSY; fail Error.Busy }
+        let .Some(last_rid) = st.rb_start_last else { return .None }
         let re = {
             let target = sec_param_text(st.values[plan.slot])
             seek_local_sec_point(mut s.pager, plan.idx_root, plan.key_kind, target, eq_int, plan.desc, mut st.rb_rowids)?
         }
         match re {
-            .Missing => { st.rb_pos = 0; st.rb_len = 0; st.rb_start_at = s.pager.mutation.raw; st.eager_done = true; return .Done }
-            .Fallback => { s.pager.err_primary = ABI_BUSY; fail Error.Busy }
+            .Missing => { st.rb_pos = 0; st.rb_len = 0; st.rb_start_at = s.pager.mutation.raw; st.eager_done = true; return .Some(.Done) }
+            .Fallback => return .None,
             .One { rowid, .. } => {
-                if rowid <= last_rid { st.rb_pos = 0; st.rb_len = 0; st.rb_start_at = s.pager.mutation.raw; st.eager_done = true; return .Done }
+                if rowid <= last_rid { st.rb_pos = 0; st.rb_len = 0; st.rb_start_at = s.pager.mutation.raw; st.eager_done = true; return .Some(.Done) }
                 if st.rb_rowids.len() == 0 { st.rb_rowids = Vec.filled(SEC_POINT_MAX_MATCHES, 0i64) }
                 st.rb_rowids[0] = rowid
                 st.rb_pos = 0
@@ -1141,7 +1153,7 @@ priv fn resume_sec_point(mut s: Session, plan: FastSecPoint, mut st: Statement) 
                 let p0 = 0u64
                 let cnt = count.to_u64()
                 while p0 < cnt && st.rb_rowids[p0] <= last_rid { p0 += 1 }
-                if p0 >= cnt { st.rb_pos = 0; st.rb_len = 0; st.rb_start_at = s.pager.mutation.raw; st.eager_done = true; return .Done }
+                if p0 >= cnt { st.rb_pos = 0; st.rb_len = 0; st.rb_start_at = s.pager.mutation.raw; st.eager_done = true; return .Some(.Done) }
                 st.rb_pos = p0.to_u32()
                 st.rb_len = count
             }
@@ -1154,32 +1166,35 @@ priv fn resume_sec_point(mut s: Session, plan: FastSecPoint, mut st: Statement) 
     let target = sec_param_text(st.values[plan.slot])
     while pos < cnt {
         let rid = st.rb_rowids[pos]
-        let matched = if !verify_key && plan.covering && !(plan.key_kind is .TextNoCase) {
+        let decoded = if !verify_key && plan.covering && !(plan.key_kind is .TextNoCase) {
             sec_emit_covering(plan, rid, target, eq_int, mut st.cells)
-            true
+            SecRowCheck.Matched
         } else {
             sec_fetch_table_fs(mut s.pager, plan, rid, verify_key, target, eq_int, mut st.cells)?
         }
-        if matched {
-            st.rb_start_last = .Some(rid)
-            st.rb_start_at = s.pager.mutation.raw
-            if pos + 1 < cnt {
-                st.rb_pos = (pos + 1).to_u32()
-                st.eager_done = false
-            } else {
-                st.rb_pos = 0
-                st.rb_len = 0
-                st.eager_done = true
+        match decoded {
+            .Matched => {
+                st.rb_start_last = .Some(rid)
+                st.rb_start_at = s.pager.mutation.raw
+                if pos + 1 < cnt {
+                    st.rb_pos = (pos + 1).to_u32()
+                    st.eager_done = false
+                } else {
+                    st.rb_pos = 0
+                    st.rb_len = 0
+                    st.eager_done = true
+                }
+                return .Some(.Row)
             }
-            return .Row
+            .Stale => pos += 1,
+            .Fallback => return .None,
         }
-        pos += 1
     }
     st.rb_pos = 0
     st.rb_len = 0
     st.rb_start_last = .None
     st.eager_done = true
-    .Done
+    .Some(.Done)
 }
 
 /// Resident-only secondary-index point lookup (zero `Fs`, zero error frame).
@@ -1353,10 +1368,12 @@ priv fn resident_sec_point_resume(mut s: Session, plan: FastSecPoint, mut st: St
 
 
 /// Whether every committed page of `p` lives directly and cleanly in
-/// `p.memory.bytes` with zero pending pool flushes or uncommitted edits.
+/// `p.memory.bytes` (created locally by this engine, never an unverified
+/// caller-supplied image) with zero pending pool flushes or uncommitted edits.
 @inline
 priv fn pager_memory_direct_ok(p: Pager) -> bool {
-    p.lease.scope is .PrivateVolume && p.files.main is .None &&
+    !p.external_memory_image &&
+        p.lease.scope is .PrivateVolume && p.files.main is .None &&
         p.phase is .Snapshot && p.snap.base is .Main &&
         p.edits.heads.count == 0 && p.edits.live is .None &&
         p.pool.memory_dirty_count == 0 &&

@@ -42,9 +42,13 @@ priv fn eval_prefix_case(need_u8: u8, hlen: u8, s0: u8, s1: u8, s2: u8, tot: u8,
     let page = buf[0..144]
     let pmask = std.u64.MAX >> ((7u64 - need) << 3)
     let pc = PrefixHdrCache {}
-    // Seed cache with a valid larger total so a subsequent call with a smaller
-    // or mismatched total exercises the cache-hit validation path.
-    let _ = fast_leaf_header_prefix(page, 144, 0, 120, need, pmask, mut pc)
+    // Seed cache with a valid total (exact total when hlen == need + 1, larger
+    // total otherwise) so the subsequent call exercises the cache-hit validation path.
+    let exact_len = hlen.to_u64() + fast_serial_len(s0) +
+        (if need >= 2 { fast_serial_len(s1) } else { 0 }) +
+        (if need >= 3 { fast_serial_len(s2) } else { 0 })
+    let seed_total = if hlen.to_u64() == need + 1 && exact_len < 128 { exact_len } else { 120u64 }
+    let _ = fast_leaf_header_prefix(page, 144, 0, seed_total, need, pmask, mut pc)
     let got = fast_leaf_header_prefix(page, 144, 0, total, need, pmask, mut pc)
     let want = oracle_prefix_hdr(page, 144, 0, total, need)
     // Inject targeted faults to verify the spec rejects every soundness break.
@@ -231,6 +235,11 @@ test "verify: PrefixHdrCache exactness and mutation gates" {
             let m = 0u64
             let ok = pair_cache_miss_int2(raw, pkey, n, 3, 1u8, 2u8, true, ci, mut pc, mut m)
             assert ok
+            // Verify warm cache-hit lookup matches the populated metadata and bounds.
+            assert pc.keys[ci] == pkey && pc.meta[ci] == m
+            let boff = (m >> 32) & 0xffu64
+            let max_tot = (m >> 40) & 0xffu64
+            assert n - boff <= max_tot - boff
             let wide = (u - body) >= (m >> 48)
             let a = if wide { fast_int8_by_tag(pv, body + (m & 0xff), (m >> 8) & 0xff) }
                     else { fast_int_by_tag(pv, u, body + (m & 0xff), (m >> 8) & 0xff) }

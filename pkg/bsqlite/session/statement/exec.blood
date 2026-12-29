@@ -618,10 +618,11 @@ priv fn resume_order_int2(mut st: Statement) -> bool {
 /// `st.rb_vals`. Returns `false` untouched (after flushing any previously
 /// consumed buffered rows) if any precondition misses.
 priv fn try_resume_range(mut db: Database, mut st: Statement) -> bool {
+    if st.plan.body is .Point | .SecPoint { return false }
     flush_range_buf(mut db.session, mut st)
     if !(st.state is .Pull) || st.active_kind != .Reader { return false }
     let .Select(plan_box) = st.plan.body else {
-        if st.plan.body is .Point | .SecPoint || st.eager_done || st.plan.columns.len() != 2 || st.cells.len() != 2 ||
+        if st.eager_done || st.plan.columns.len() != 2 || st.cells.len() != 2 ||
             st.reading.len() != 1 || db.session.draining.len() != 0 {
             return false
         }
@@ -684,6 +685,32 @@ priv fn promote_read(mut s: Session, mut st: Statement) -> StepResult needs { st
     rebind(mut s, mut st, .Framed)?
     let _ = start_stmt_plan(mut s, mut st)?
     resume_stmt_plan(mut s, mut st)?
+}
+
+/// Promote a mid-scan `.SecPoint` (e.g. after a same-connection write crosses
+/// the duplicate-buffer cutoff or an overflow row is encountered) to a framed
+/// `Select` cursor positioned strictly after the last delivered rowid.
+priv fn promote_sec_point_after(mut s: Session, mut st: Statement) -> StepResult needs { std.sys.Fs } fails { Error } {
+    let last_rid = st.rb_start_last
+    st.rb_pos = 0
+    st.rb_len = 0
+    st.eager_done = false
+    if last_rid is .Some(last) && last == std.i64.MAX {
+        st.cells.clear()
+        return .Done
+    }
+    if st.cells.len() != 0 { st.cells.clear() }
+    rebind(mut s, mut st, .Framed)?
+    let _ = start_stmt_plan(mut s, mut st)?
+    if last_rid is .Some(last) {
+        let next_lo = last + 1
+        if s.frame_owner == st.serial && s.frame.len() == 1 {
+            if s.frame[0].walk.range.lo < next_lo { s.frame[0].walk.range.lo = next_lo }
+        } else if st.frame.len() == 1 {
+            if st.frame[0].walk.range.lo < next_lo { st.frame[0].walk.range.lo = next_lo }
+        }
+    }
+    resume_stmt_plan_checked(mut s, mut st)?
 }
 
 /// Keep `.Command`/`.Data`/`.Schema` setup (and its large `Output` stack slot)
@@ -751,7 +778,8 @@ priv fn start_on_owner(mut s: Session, mut st: Statement, kind: ActiveKind, maps
 @inline
 priv fn resume_on_owner(mut s: Session, mut st: Statement, was_pull_read: bool) -> StepResult needs { std.sys.Fs } fails { Error } {
     if was_pull_read && st.plan.body is .SecPoint(sp) {
-        return resume_sec_point(mut s, sp.view(), mut st)?
+        if resume_sec_point(mut s, sp.view(), mut st)? is .Some(res) { return res }
+        return promote_sec_point_after(mut s, mut st)?
     }
     st.cells.clear()
     if !was_pull_read { return drain_row(mut s, mut st.cells, st.plan.columns.len())? }

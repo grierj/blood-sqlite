@@ -1735,7 +1735,7 @@ priv fn sec_walk_more_resident(mut p: Pager, gen: u64, limit: u64, u: u64, max_p
     let visited = depth + 1
     let prev_rid = first_rid
     let touched_extra_page = false
-    let first_slot = leaf_slot
+    let first_slot = if count_in == 0 { leaf_slot } else { std.u32.MAX }
     let first_koff = 0u32
     let first_klen = 0u32
     loop {
@@ -2090,7 +2090,7 @@ priv fn sec_walk_more_fs(mut p: Pager, gen: u64, u: u64, max_pg: u64, max_local:
     let visited = depth + 1
     let prev_rid = first_rid
     let touched_extra_page = false
-    let first_slot = leaf_slot
+    let first_slot = if count_in == 0 { leaf_slot } else { std.u32.MAX }
     let first_koff = 0u32
     let first_klen = 0u32
     loop {
