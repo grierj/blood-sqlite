@@ -1773,6 +1773,72 @@ priv fn fast_agg_leaf_sums_filtered(page: [u8], first: u64, content: u64, start:
     i
 }
 
+/// Dedicated scalar-register leaf loop for ungrouped, unfiltered, unbounded
+/// single-term integer `SUM`/`TOTAL`/`AVG` (`op` in `2..=4`) over a stored
+/// column. Uses `PrefixPairCache` + `fast_agg_cell` and hoists `sum`/`count`
+/// into registers.
+@inline(never) @overflow(wrap)
+priv fn fast_agg_leaf_sum1(page: [u8], first: u64, content: u64, start: u64, end: u64,
+                           vsl: u8, need: u64, mut pc: PrefixPairCache,
+                           mut has_last: bool, mut last_id: i64, mut regs: [IntAcc; 8]) -> u64 {
+    let u = page.len()
+    if start >= end || u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || first > u || content > u ||
+       end > (u - first) >> 1 || need == 0 || need > 7 {
+        return start
+    }
+    let min_next = if has_last {
+        if last_id == std.i64.MAX { return start } else { last_id + 1 }
+    } else { std.i64.MIN }
+    let prev_id = last_id
+    let pmask = std.u64.MAX >> ((7u64 - need) << 3)
+    let sum = regs[0].isum
+    let count = regs[0].count
+    let ptr = first + (start << 1)
+    let i = start
+    while i < end {
+        let off = std.bytes.load_u16_be(page, ptr).to_u64()
+        if off < content { break }
+        let (total, raw_id, body) = (0u64, 0u64, 0u64)
+        if !fast_agg_cell(page, u, off, mut total, mut raw_id, mut body) { break }
+        let rowid = raw_id.to_i64()
+        if rowid < min_next { break }
+        let rem = u - body
+        if rem < 8 { break }
+        let raw = std.bytes.load_u64_le(page, body)
+        let pkey = raw & pmask
+        if pkey == 0u64 { break }
+        let ci = (pkey * SHORT_CACHE_MUL) >> 57
+        let m = pc.meta[ci]
+        if pc.keys[ci] != pkey {
+            if !pair_cache_miss_int2(raw, pkey, total, need, vsl, RANGE_ROWID, true, ci, mut pc, mut m) { break }
+        }
+        let boff = (m >> 32) & 0xffu64
+        let max_tot = (m >> 40) & 0xffu64
+        if total - boff > max_tot - boff { break }
+        let vtag = (m >> 8) & 0xffu64
+        if vtag != PAIR_TAG_NULL {
+            let vat = body + (m & 0xffu64)
+            let v = if rem >= (m >> 48) { fast_int8_by_tag(page, vat, vtag) } else { fast_int_by_tag(page, u, vat, vtag) }
+            let nxt = sum + v
+            if ((sum ^ nxt) & (v ^ nxt)) < 0i64 { break }
+            sum = nxt
+            count += 1
+        }
+        prev_id = rowid
+        ptr += 2
+        i += 1
+        if rowid == std.i64.MAX { break }
+        min_next = rowid + 1
+    }
+    if i > start {
+        regs[0].isum = sum
+        regs[0].count = count
+        has_last = true
+        last_id = prev_id
+    }
+    i
+}
+
 /// Specialized 2-predicate filtered single-term `SUM`/`TOTAL`/`AVG` leaf loop
 /// (`WHERE col0 = rhs0 AND val <op1> rhs1` where pred 1 tests the aggregated
 /// column itself). Uses `PrefixPairCache` so rejected rows (typically >95%)
@@ -2188,6 +2254,9 @@ priv fn fast_agg_collect_with_key(mut p: Pager, q: Query, t: TableRef, plan: Fas
     let real_ung1 = packed && !grouped && !bounded && f_preds.len == 0 && f_terms.len == 1 &&
         f_terms.has_real && f_terms.op[0] >= 2 && f_terms.op[0] <= 4 &&
         f_terms.slot[0] != RANGE_ROWID && f_terms.need > 0 && f_terms.need <= 7
+    let ung_sum1 = packed && !grouped && !bounded && f_preds.len == 0 && f_terms.len == 1 &&
+        !f_terms.has_real && f_terms.op[0] >= 2 && f_terms.op[0] <= 4 &&
+        f_terms.slot[0] != RANGE_ROWID && f_terms.need > 0 && f_terms.need <= 7
     let filt_sum1 = packed && !grouped && !bounded && f_preds.len > 0 && f_terms.len == 1 &&
         !f_terms.has_real && f_terms.op[0] >= 2 && f_terms.op[0] <= 4 &&
         f_terms.need > 0 && f_terms.need <= 7
@@ -2277,7 +2346,10 @@ priv fn fast_agg_collect_with_key(mut p: Pager, q: Query, t: TableRef, plan: Fas
                 }
             } else if packed && held {
                 let (hl, li) = match c.last { .Some(v) => (true, v), .None => (false, 0i64) }
-                let ni = if filt_eq_cmp && ung_ready {
+                let ni = if ung_sum1 && ung_ready {
+                    fast_agg_leaf_sum1(page, leaf.layout.first, leaf.layout.content, i, end,
+                        f_terms.slot[0], f_terms.need.to_u64(), mut f_pair, mut hl, mut li, mut regs)
+                } else if filt_eq_cmp && ung_ready {
                     fast_agg_leaf_sum1_eq_cmp(page, leaf.layout.first, leaf.layout.content, i, end,
                         f_preds, f_terms, mut f_pair, mut hl, mut li, mut regs)
                 } else if filt_sum1 && ung_ready {

@@ -955,7 +955,7 @@ priv fn try_step_point_fast(mut db: Database, mut st: Statement) -> ResidentStep
     if !point_fast_lease_ok(db) { return .NeedFs }
     if st.plan.stamp != schema_stamp(db.session) || !catalog_current(db.session) { return .NeedFs }
     let mem_direct = pager_memory_direct_ok(db.session.pager)
-    if !mem_direct && db.session.pager.pool.memory_dirty_count > 256u64 &&
+    if !mem_direct && db.session.pager.pool.memory_dirty_count >= 16u64 &&
        db.session.pager.lease.scope is .PrivateVolume && db.session.pager.files.main is .None &&
        db.session.pager.phase is .Snapshot && db.session.pager.snap.base is .Main &&
        db.session.pager.edits.heads.count == 0 && db.session.pager.edits.live is .None {

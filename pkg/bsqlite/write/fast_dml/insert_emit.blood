@@ -1085,16 +1085,11 @@ priv fn fast_indexed_compact(mut s: Session, cat: Catalog, fast: FastInsert, t: 
         tr_right_lazy(mut s.pager, primary, mut s.insert.image, mut s.tree)?
     }
     let rev_p = s.pager.mutation
-    match tr_append_now(mut s.pager, current, id, rec[0..pos], mut s.insert.image, mut s.tree)? {
-        .Some(next_edge) => {
-            fast_lc_sync_leaf(mut s, next_edge.page, next_edge.ticket, rev_p, was_virtual)
-            s.insert.mark = .Some(fast_mark(s, table, cat.epoch, next_edge))
-        }
-        .None => {
-            if tr_append_split(mut s.pager, primary, id, rec[0..pos], mut s.insert.image, mut s.tree)? is .Some(next_edge) {
-                s.insert.mark = .Some(fast_mark(s, table, cat.epoch, next_edge))
-            }
-        }
+    if tr_append_now_in_place(mut s.pager, mut current, id, rec[0..pos], mut s.insert.image, mut s.tree)? {
+        fast_lc_sync_leaf(mut s, current.page, current.ticket, rev_p, was_virtual)
+        s.insert.mark = .Some(fast_mark(s, table, cat.epoch, current))
+    } else if tr_append_split(mut s.pager, primary, id, rec[0..pos], mut s.insert.image, mut s.tree)? is .Some(next_edge) {
+        s.insert.mark = .Some(fast_mark(s, table, cat.epoch, next_edge))
     }
     mu_account_ints(mut s.facts, table, vals, ncols, byte_mask)
     fast_publish_counters(mut s, cat.epoch, before, id)

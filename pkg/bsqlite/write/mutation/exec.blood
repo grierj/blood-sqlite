@@ -885,16 +885,12 @@ priv fn fast_append_identity(mut s: Session, table: TableId, epoch: Epoch, t: Ta
     errdefer { if s.pager.mutation != before { s.pager.phase = .Poisoned } }
     let was_virtual = fast_is_virtual(s.pager)
     s.insert.mark = .None
-    match tr_append_now(mut s.pager, edge, id, rec[0..pos], mut s.insert.image, mut s.tree)? {
-        .Some(next) => {
-            fast_lc_sync_leaf(mut s, next.page, next.ticket, before, was_virtual)
-            s.insert.mark = .Some(fast_mark(s, table, epoch, next))
-        }
-        .None => {
-            if tr_append_split(mut s.pager, primary, id, rec[0..pos], mut s.insert.image, mut s.tree)? is .Some(next) {
-                s.insert.mark = .Some(fast_mark(s, table, epoch, next))
-            }
-        }
+    let next = edge
+    if tr_append_now_in_place(mut s.pager, mut next, id, rec[0..pos], mut s.insert.image, mut s.tree)? {
+        fast_lc_sync_leaf(mut s, next.page, next.ticket, before, was_virtual)
+        s.insert.mark = .Some(fast_mark(s, table, epoch, next))
+    } else if tr_append_split(mut s.pager, primary, id, rec[0..pos], mut s.insert.image, mut s.tree)? is .Some(split_next) {
+        s.insert.mark = .Some(fast_mark(s, table, epoch, split_next))
     }
     mu_account_ints(mut s.facts, table, vals, ncols, byte_mask)
     fast_publish_counters(mut s, epoch, before, id)
@@ -1034,22 +1030,20 @@ priv fn fast_append_compact(mut s: Session, table: TableId, epoch: Epoch, t: Tab
     errdefer { if s.pager.mutation != before { s.pager.phase = .Poisoned } }
     let was_virtual = fast_is_virtual(s.pager)
     s.insert.mark = .None
-    match tr_append_now(mut s.pager, edge, id, rec[0..pos], mut s.insert.image, mut s.tree)? {
-        .Some(next) => {
-            fast_lc_sync_leaf(mut s, next.page, next.ticket, before, was_virtual)
-            s.insert.mark = .Some(fast_mark(s, table, epoch, next))
-            mu_account_ints(mut s.facts, table, vals, ncols, byte_mask)
-            fast_publish_counters(mut s, epoch, before, id)
-            .Done
+    let next = edge
+    if tr_append_now_in_place(mut s.pager, mut next, id, rec[0..pos], mut s.insert.image, mut s.tree)? {
+        fast_lc_sync_leaf(mut s, next.page, next.ticket, before, was_virtual)
+        s.insert.mark = .Some(fast_mark(s, table, epoch, next))
+        mu_account_ints(mut s.facts, table, vals, ncols, byte_mask)
+        fast_publish_counters(mut s, epoch, before, id)
+        .Done
+    } else {
+        if tr_append_split(mut s.pager, primary, id, rec[0..pos], mut s.insert.image, mut s.tree)? is .Some(split_next) {
+            s.insert.mark = .Some(fast_mark(s, table, epoch, split_next))
         }
-        .None => {
-            if tr_append_split(mut s.pager, primary, id, rec[0..pos], mut s.insert.image, mut s.tree)? is .Some(next) {
-                s.insert.mark = .Some(fast_mark(s, table, epoch, next))
-            }
-            mu_account_ints(mut s.facts, table, vals, ncols, byte_mask)
-            fast_publish_counters(mut s, epoch, before, id)
-            .Done
-        }
+        mu_account_ints(mut s.facts, table, vals, ncols, byte_mask)
+        fast_publish_counters(mut s, epoch, before, id)
+        .Done
     }
 }
 

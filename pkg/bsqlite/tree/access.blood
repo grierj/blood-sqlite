@@ -231,13 +231,20 @@ priv fn tr_slot_ge(bytes: [u8], first: u64, content: u64, count: u32, target: i6
         let low = tr_slot_key(bytes, first, content, 0, kind, mut ok)
         if !ok { return NO_FRAME }
         if target <= low { return 0 }
+        // In a proven leaf the rowids strictly increase. A dense run
+        // lands directly from its first key, without probing the far end.
+        let delta = target.to_u64().wrapping_sub(low.to_u64())
+        if kind is .Leaf && delta < count.to_u64() {
+            let guess = tr_leaf_key(bytes, first, content, delta.to_u32(), mut ok)
+            if !ok { return NO_FRAME }
+            if guess == target { return delta.to_u32() }
+        }
         let high = tr_slot_key(bytes, first, content, count - 1, kind, mut ok)
         if !ok { return NO_FRAME }
         if target > high { return count }
         lo = 1; hi = count - 1
         let width = high.to_u64().wrapping_sub(low.to_u64())
         if high > low && width <= 0xffff_ffff {
-            let delta = target.to_u64().wrapping_sub(low.to_u64())
             let i = if (kind is .Leaf) && width == count.to_u64() - 1 {
                 delta.to_u32()
             } else {
