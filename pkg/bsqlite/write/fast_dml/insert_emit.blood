@@ -126,13 +126,232 @@ priv fn fd_int_slot(bytes: [u8], id: PageId, lock_pg: u32, node: Node, key: FdIn
 @derive(Copy)
 priv enum FdTail { None, Rowid(i64), Composite(FdIntKey) }
 
-/// Cached descent for short index keys. Restore seek accounting on fallback.
-@inline(always)
-priv fn fd_find_index_leaf(mut p: Pager, spec: TreeSpec, is_text: bool, key: i64, rk: [u8], flags: u8, tail: FdTail, mut tmp: TreeWork) -> Option<(bool, Node, Ticket)> needs { std.sys.Fs } fails { Error } {
+/// Decode the leading integer key of a 2-term `(INT, ROWID)` leaf cell at `slot`.
+/// Sets `ok = false` on any non-matching/wide/malformed cell.
+@inline(always) @overflow(wrap)
+priv fn fd_int_rowid_k0(bytes: [u8], first: u64, content: u64, u: u64, max_local: u64, slot: u32, mut ok: bool) -> i64 {
+    let off = std.bytes.load_u16_be(bytes, first + (slot.to_u64() << 1u64)).to_u64()
+    if off < content || off + 4u64 > u { ok = false; return 0i64 }
+    let w = std.bytes.load_u32_le(bytes, off)
+    if (w & 0x0000_ff80u32) != 0x0000_0300u32 { ok = false; return 0i64 }
+    let total = (w & 0xffu32).to_u64()
+    let s0 = (w >> 16u32) & 0xffu32
+    let s1 = w >> 24u32
+    let (w0, w1) = if ((s0 - 1u32) | (s1 - 1u32)) < 4u32 {
+        (s0.to_u64(), s1.to_u64())
+    } else {
+        if s0 > 9u32 || s1 > 9u32 || ((0x37eu32 >> s0) & 1u32) == 0u32 || ((0x37eu32 >> s1) & 1u32) == 0u32 {
+            ok = false; return 0i64
+        }
+        (serial_width_1b(s0.to_u8()), serial_width_1b(s1.to_u8()))
+    }
+    if 3u64 + w0 + w1 != total || total > max_local || off + 1u64 + total > u { ok = false; return 0i64 }
+    page_int_inline(bytes, off + 4u64, s0.to_u8(), w0)
+}
+
+/// Specialized inline leaf binary search for 2-term `(INT, ROWID)` index leaves
+/// (`hlen == 3`, 1-byte payload length, 1-byte INT serials, `rowid` ASC).
+/// Uses a 1-step interpolation hint on ASC leaves with `>= 16` cells and falls
+/// back cleanly (leaving `lo, hi, eq` narrowed) on any non-integer/wide/malformed cell.
+@inline @overflow(wrap)
+priv fn fd_slot_int_rowid_leaf(bytes: [u8], first: u64, content: u64, count: u32, max_local: u64,
+                               key: i64, rid: i64, desc0: bool,
+                               mut lo: u32, mut hi: u32, mut eq: u32) -> bool {
+    let u = bytes.len()
+    if u > MAX_PAGE_SIZE || count > 32768u32 || content > u || first > content ||
+       (count.to_u64() << 1u64) > content - first || hi > count || lo > hi {
+        return false
+    }
+    let (l, h, e) = (lo, hi, eq)
+    if !desc0 && l == 0u32 && h == count && count >= 16u32 {
+        let ok = true
+        let low_k = fd_int_rowid_k0(bytes, first, content, u, max_local, 0u32, mut ok)
+        if ok {
+            if key < low_k { lo = 0u32; hi = 0u32; eq = e; return true }
+            let high_k = fd_int_rowid_k0(bytes, first, content, u, max_local, count - 1u32, mut ok)
+            if ok {
+                if key > high_k { lo = count; hi = count; eq = e; return true }
+                if key > low_k && key < high_k {
+                    let width = high_k.to_u64().wrapping_sub(low_k.to_u64())
+                    if width <= 0xffff_ffffu64 {
+                        let est = (1u64 + key.to_u64().wrapping_sub(low_k.to_u64()) * (count.to_u64() - 2u64) / width).to_u32()
+                        if est >= 1u32 && est < count - 1u32 {
+                            let ek = fd_int_rowid_k0(bytes, first, content, u, max_local, est, mut ok)
+                            if ok {
+                                if ek < key {
+                                    l = est + 1u32
+                                    if l < h {
+                                        let nk = fd_int_rowid_k0(bytes, first, content, u, max_local, l, mut ok)
+                                        if ok {
+                                            if nk > key { lo = l; hi = l; eq = e; return true }
+                                            if nk < key { l += 1u32 }
+                                        }
+                                    }
+                                } else if ek > key {
+                                    h = est
+                                    let pk = fd_int_rowid_k0(bytes, first, content, u, max_local, est - 1u32, mut ok)
+                                    if ok {
+                                        if pk < key { lo = est; hi = est; eq = e; return true }
+                                        if pk > key { h = est - 1u32 }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    while l < h {
+        let mid = l + ((h - l) >> 1u32)
+        let off = std.bytes.load_u16_be(bytes, first + (mid.to_u64() << 1u64)).to_u64()
+        if off < content || off + 4u64 > u { break }
+        let w = std.bytes.load_u32_le(bytes, off)
+        if (w & 0x0000_ff80u32) != 0x0000_0300u32 { break }
+        let total = (w & 0xffu32).to_u64()
+        let s0 = (w >> 16u32) & 0xffu32
+        let s1 = w >> 24u32
+        let (w0, w1) = if ((s0 - 1u32) | (s1 - 1u32)) < 4u32 {
+            (s0.to_u64(), s1.to_u64())
+        } else {
+            if s0 > 9u32 || s1 > 9u32 || ((0x37eu32 >> s0) & 1u32) == 0u32 || ((0x37eu32 >> s1) & 1u32) == 0u32 { break }
+            (serial_width_1b(s0.to_u8()), serial_width_1b(s1.to_u8()))
+        }
+        if 3u64 + w0 + w1 != total || total > max_local || off + 1u64 + total > u { break }
+        let li0 = page_int_inline(bytes, off + 4u64, s0.to_u8(), w0)
+        if li0 != key {
+            if (li0 < key) != desc0 { l = mid + 1u32 } else { h = mid }
+        } else {
+            let li1 = page_int_inline(bytes, off + 4u64 + w0, s1.to_u8(), w1)
+            if li1 < rid {
+                l = mid + 1u32
+            } else {
+                if li1 == rid { e = mid }
+                h = mid
+            }
+        }
+    }
+    lo = l; hi = h; eq = e
+    l == h
+}
+
+/// Specialized inline leaf binary search for 2-term `(TEXT BINARY, ROWID)` index leaves
+/// (`hlen == 3`, 1-byte payload length, 1-byte TEXT serial, 1-byte INT serial, `rowid` ASC).
+/// Uses 64-bit big-endian prefix comparison (exact with length tiebreak for `<= 8`-byte strings,
+/// including embedded NULs) and decodes `rowid` only on text equality.
+@inline @overflow(wrap)
+priv fn fd_slot_text_rowid_leaf(bytes: [u8], first: u64, content: u64, count: u32, max_local: u64,
+                                rk: [u8], rid: i64, desc0: bool,
+                                mut lo: u32, mut hi: u32, mut eq: u32) -> bool {
+    let u = bytes.len()
+    if u > MAX_PAGE_SIZE || count > 32768u32 || content > u || first > content ||
+       (count.to_u64() << 1u64) > content - first || hi > count || lo > hi {
+        return false
+    }
+    let rlen = rk.len()
+    let rp8 = tr_ir_prefix8(rk)
+    let (l, h, e) = (lo, hi, eq)
+    if !desc0 && rlen <= 8u64 && max_local >= 127u64 {
+        while l < h {
+            let mid = l + ((h - l) >> 1u32)
+            let off = std.bytes.load_u16_be(bytes, first + (mid.to_u64() << 1u64)).to_u64()
+            if off < content || off + 12u64 > u { break }
+            let w = std.bytes.load_u32_le(bytes, off)
+            if (w & 0x0081_ff80u32) != 0x0001_0300u32 { break }
+            let total = (w & 0xffu32).to_u64()
+            let s0 = (w >> 16u32) & 0xffu32
+            let s1 = w >> 24u32
+            if s0 - 15u32 > 14u32 { break }
+            let w0 = ((s0 - 13u32) >> 1u32).to_u64()
+            let w1 = if s1 - 1u32 < 4u32 {
+                s1.to_u64()
+            } else {
+                if s1 > 9u32 || ((0x37eu32 >> s1) & 1u32) == 0u32 { break }
+                serial_width_1b(s1.to_u8())
+            }
+            if 3u64 + w0 + w1 != total || off + 1u64 + total > u { break }
+            let voff = off + 4u64
+            let lp8 = std.bytes.load_u64_be(bytes, voff) & (std.u64.MAX << ((8u64 - w0) << 3u64))
+            if lp8 != rp8 {
+                if lp8 < rp8 { l = mid + 1u32 } else { h = mid }
+            } else if w0 != rlen {
+                if w0 < rlen { l = mid + 1u32 } else { h = mid }
+            } else {
+                let li1 = page_int_inline(bytes, voff + w0, s1.to_u8(), w1)
+                if li1 < rid {
+                    l = mid + 1u32
+                } else {
+                    if li1 == rid { e = mid }
+                    h = mid
+                }
+            }
+        }
+    }
+    while l < h {
+        let mid = l + ((h - l) >> 1u32)
+        let off = std.bytes.load_u16_be(bytes, first + (mid.to_u64() << 1u64)).to_u64()
+        if off < content || off + 4u64 > u { break }
+        let w = std.bytes.load_u32_le(bytes, off)
+        if (w & 0x0081_ff80u32) != 0x0001_0300u32 { break }
+        let total = (w & 0xffu32).to_u64()
+        let s0 = (w >> 16u32) & 0xffu32
+        let s1 = w >> 24u32
+        if s0 < 13u32 || s1 > 9u32 || ((0x37eu32 >> s1) & 1u32) == 0u32 { break }
+        let w0 = ((s0 - 13u32) >> 1u32).to_u64()
+        let w1 = serial_width_1b(s1.to_u8())
+        if 3u64 + w0 + w1 != total || total > max_local || off + 1u64 + total > u { break }
+        let voff = off + 4u64
+        let lp8 = if w0 == 0u64 {
+            0u64
+        } else if w0 <= 8u64 && voff + 8u64 <= u {
+            std.bytes.load_u64_be(bytes, voff) & (std.u64.MAX << ((8u64 - w0) << 3u64))
+        } else if w0 >= 8u64 {
+            std.bytes.load_u64_be(bytes, voff)
+        } else {
+            tr_ir_prefix8(bytes[voff..(voff + w0)])
+        }
+        if lp8 != rp8 {
+            if (lp8 < rp8) != desc0 { l = mid + 1u32 } else { h = mid }
+        } else if w0 <= 8u64 && rlen <= 8u64 {
+            if w0 != rlen {
+                if (w0 < rlen) != desc0 { l = mid + 1u32 } else { h = mid }
+            } else {
+                let li1 = page_int_inline(bytes, voff + w0, s1.to_u8(), w1)
+                if li1 < rid {
+                    l = mid + 1u32
+                } else {
+                    if li1 == rid { e = mid }
+                    h = mid
+                }
+            }
+        } else {
+            match std.slice.cmp<u8>(bytes[voff..(voff + w0)], rk) {
+                .Less => if !desc0 { l = mid + 1u32 } else { h = mid },
+                .Greater => if desc0 { l = mid + 1u32 } else { h = mid },
+                .Equal => {
+                    let li1 = page_int_inline(bytes, voff + w0, s1.to_u8(), w1)
+                    if li1 < rid {
+                        l = mid + 1u32
+                    } else {
+                        if li1 == rid { e = mid }
+                        h = mid
+                    }
+                }
+            }
+        }
+    }
+    lo = l; hi = h; eq = e
+    l == h
+}
+
+/// Cached descent for short index keys, also returning the landing leaf's cached
+/// free-byte count (`LC_NO_FREE` when unknown). Restores seek accounting on fallback.
+priv fn fd_find_index_leaf_free(mut p: Pager, spec: TreeSpec, is_text: bool, key: i64, rk: [u8], flags: u8, tail: FdTail, mut tmp: TreeWork, mut out_free: u32) -> Option<(bool, Node, Ticket)> needs { std.sys.Fs } fails { Error } {
+    out_free = LC_NO_FREE
     let g = p.pool.geometry
     if !p.fast_paths || p.phase is .Poisoned || spec.kind is .Rowids || !valid_geometry(g) { return .None }
     let u = g.usable
-    let max_local = (u - 12) * 64 / 255 - 23
+    let max_local = tr_index_max_local(g)
     let lock_pg = lock_page(g).to_u32()
     let want_kind: u8 = if is_text { 2u8 } else { 1u8 }
     let mark = seek_mark(p)
@@ -140,14 +359,112 @@ priv fn fd_find_index_leaf(mut p: Pager, spec: TreeSpec, is_text: bool, key: i64
     tr_lc_sync(p, mut tmp)
     tmp.path.clear()
     let id = spec.root
-    if tmp.ir_gen != 0u32 && tmp.ir_gen == tmp.lc_gen && tmp.ir_root == id.raw &&
-       tmp.ir_kind == want_kind && tmp.ir_flags == flags {
+    if tail is .Rowid(rid) {
+        if tmp.ir_bank.len() != 0 && tmp.ir_bank[0].ir2.len() != 0 {
+            let (hit_ir2, pos_u, kid_raw, rs_slot) = {
+                let slots = tmp.ir_bank[0].ir2.view_of()
+                let found_idx = slots.len()
+                for i in 0..slots.len() {
+                    let e = slots[i]
+                    if e.gen == tmp.lc_gen && e.root == id.raw && e.kind == want_kind && e.flags == flags {
+                        found_idx = i
+                        break
+                    }
+                }
+                if found_idx < slots.len() {
+                    let e = slots[found_idx]
+                    let rs = e.slot
+                    if rs.to_u64() < p.pool.frames.len() {
+                        if p.pool.frames[rs] is .Some(rf) {
+                            if rf.incarnation.raw == e.inc && rf.content.raw == e.content && rf.tag.page.raw == id.raw {
+                                let ks = e.keys.view_of()
+                                let rids = e.rowids.view_of()
+                                let kn = ks.len()
+                                let desc = flags == 2u8
+                                let (l, h) = (0u64, kn)
+                                let eq = false
+                                if !is_text {
+                                    if !desc {
+                                        let pos = tr_rt_search(ks, key).to_u64()
+                                        while pos < kn && ks[pos] == key {
+                                            let rm = rids[pos]
+                                            if rm == rid { eq = true; break }
+                                            if rm > rid { break }
+                                            pos += 1u64
+                                        }
+                                        l = pos
+                                    } else {
+                                        while l < h {
+                                            let m = l + ((h - l) >> 1)
+                                            let km = ks[m]
+                                            let is_lt = if km != key {
+                                                km > key
+                                            } else {
+                                                let rm = rids[m]
+                                                if rm == rid { eq = true; break }
+                                                rm < rid
+                                            }
+                                            if is_lt { l = m + 1 } else { h = m }
+                                        }
+                                    }
+                                } else {
+                                    let offs = e.offs.view_of()
+                                    let buf = e.bytes.view_of()
+                                    let t0 = tr_ir_prefix8(rk)
+                                    let rlen = rk.len()
+                                    while l < h {
+                                        let m = l + ((h - l) >> 1)
+                                        let k0 = ks[m].to_u64()
+                                        let is_lt = if k0 != t0 {
+                                            (k0 < t0) != desc
+                                        } else {
+                                            let s_start = offs[m].to_u64()
+                                            let s_end = offs[m + 1].to_u64()
+                                            let slen = s_end - s_start
+                                            let cmp_ord: Ordering = if slen <= 8u64 && rlen <= 8u64 {
+                                                if slen < rlen { .Less } else if slen > rlen { .Greater } else { .Equal }
+                                            } else {
+                                                std.slice.cmp<u8>(buf[s_start..s_end], rk)
+                                            }
+                                            match cmp_ord {
+                                                .Less => !desc,
+                                                .Greater => desc,
+                                                .Equal => {
+                                                    let rm = rids[m]
+                                                    if rm == rid { eq = true; break }
+                                                    rm < rid
+                                                }
+                                            }
+                                        }
+                                        if is_lt { l = m + 1 } else { h = m }
+                                    }
+                                }
+                                if !eq {
+                                    (true, l.to_u32(), if l < kn { e.kids[l] } else { e.right }, rs)
+                                } else {
+                                    (false, 0u32, 0u32, 0u32)
+                                }
+                            } else { (false, 0u32, 0u32, 0u32) }
+                        } else { (false, 0u32, 0u32, 0u32) }
+                    } else { (false, 0u32, 0u32, 0u32) }
+                } else { (false, 0u32, 0u32, 0u32) }
+            }
+            if hit_ir2 {
+                let need_touch = if p.pool.frames[rs_slot] is .Some(rf) { frame_needs_touch(rf.heat, .Branch) } else { false }
+                count_request(mut p)?
+                if need_touch { touch_frame_slow(mut p.pool, FrameId { raw: rs_slot }, .Branch) }
+                tmp.path.push(Step { page: id, child: pos_u })
+                id = PageId { raw: kid_raw }
+            }
+        }
+    } else if tmp.ir_gen != 0u32 && tmp.ir_gen == tmp.lc_gen && tmp.ir_root == id.raw &&
+       tmp.ir_kind == want_kind && tmp.ir_flags == flags && tmp.ir_bank.len() != 0 {
         let rs = tmp.ir_slot
         if rs.to_u64() < p.pool.frames.len() {
             if p.pool.frames[rs] is .Some(rf) {
                 if rf.incarnation.raw == tmp.ir_inc && rf.content.raw == tmp.ir_content && rf.tag.page.raw == id.raw {
                     let (hit_ir, pos_u, kid_raw) = {
-                        let ks = tmp.ir_keys.view_of()
+                        let ks = tmp.ir_bank[0].ir1_keys.view_of()
                         let kn = ks.len()
                         if !is_text {
                             let pos = if flags == 0u8 {
@@ -161,13 +478,13 @@ priv fn fd_find_index_leaf(mut p: Pager, spec: TreeSpec, is_text: bool, key: i64
                                 l
                             }
                             if pos == kn || ks[pos] != key {
-                                (true, pos.to_u32(), if pos < kn { tmp.ir_kids[pos] } else { tmp.ir_right })
+                                (true, pos.to_u32(), if pos < kn { tmp.ir_bank[0].ir1_kids[pos] } else { tmp.ir_right })
                             } else {
                                 (false, 0u32, 0u32)
                             }
                         } else {
-                            let offs = tmp.ir_offs.view_of()
-                            let buf = tmp.ir_bytes.view_of()
+                            let offs = tmp.ir_bank[0].ir1_offs.view_of()
+                            let buf = tmp.ir_bank[0].ir1_bytes.view_of()
                             let t0 = tr_ir_prefix8(rk)
                             let desc = flags == 2u8
                             let (l, h) = (0u64, kn)
@@ -187,7 +504,7 @@ priv fn fd_find_index_leaf(mut p: Pager, spec: TreeSpec, is_text: bool, key: i64
                                 if is_lt == desc { l = m + 1 } else { h = m }
                             }
                             if !eq {
-                                (true, l.to_u32(), if l < kn { tmp.ir_kids[l] } else { tmp.ir_right })
+                                (true, l.to_u32(), if l < kn { tmp.ir_bank[0].ir1_kids[l] } else { tmp.ir_right })
                             } else {
                                 (false, 0u32, 0u32)
                             }
@@ -226,11 +543,28 @@ priv fn fd_find_index_leaf(mut p: Pager, spec: TreeSpec, is_text: bool, key: i64
                 let nd = tr_index_head(page, id, g, spec)?
                 hi = nd.count
                 let bytes = page[0..u]
-                let sk: SlotKind = if nd.kind is .IndexBranch { .Branch } else { .Leaf }
+                let is_branch = nd.kind is .IndexBranch
+                let sk: SlotKind = if is_branch { .Branch } else { .Leaf }
                 done = if tail is .Composite(k) {
                     fd_int_slot(bytes, id, lock_pg, nd, k, mut lo, mut eq_slot)
                 } else if tail is .Rowid(rid) {
-                    if is_text {
+                    if !is_branch && (flags == 0u8 || flags == 2u8) {
+                        let desc0 = flags == 2u8
+                        let fast_done = if is_text {
+                            fd_slot_text_rowid_leaf(bytes, nd.first.to_u64(), nd.content.to_u64(),
+                                                    nd.count, max_local, rk, rid, desc0, mut lo, mut hi, mut eq_slot)
+                        } else {
+                            fd_slot_int_rowid_leaf(bytes, nd.first.to_u64(), nd.content.to_u64(),
+                                                   nd.count, max_local, key, rid, desc0, mut lo, mut hi, mut eq_slot)
+                        }
+                        if fast_done { true } else if is_text {
+                            kp_slot_text_int2(bytes, id.raw, lock_pg, nd.first.to_u64(), nd.content.to_u64(),
+                                              nd.count, sk, max_local, rk, rid, flags, mut lo, mut hi, mut eq_slot)
+                        } else {
+                            kp_slot_int_int2(bytes, id.raw, lock_pg, nd.first.to_u64(), nd.content.to_u64(),
+                                             nd.count, sk, max_local, key, rid, flags, mut lo, mut hi, mut eq_slot)
+                        }
+                    } else if is_text {
                         kp_slot_text_int2(bytes, id.raw, lock_pg, nd.first.to_u64(), nd.content.to_u64(),
                                           nd.count, sk, max_local, rk, rid, flags, mut lo, mut hi, mut eq_slot)
                     } else {
@@ -244,7 +578,7 @@ priv fn fd_find_index_leaf(mut p: Pager, spec: TreeSpec, is_text: bool, key: i64
                     kp_slot_int1(bytes, id.raw, lock_pg, nd.first.to_u64(), nd.content.to_u64(),
                                  nd.count, sk, max_local, key, flags, mut lo, mut hi, mut eq_slot)
                 }
-                if done && (nd.kind is .IndexBranch) && eq_slot != lo {
+                if done && is_branch && eq_slot != lo {
                     next_id = tr_index_child_fast(bytes, id, g, nd, lo, max_local, lock_pg)?
                 }
                 nd
@@ -255,21 +589,32 @@ priv fn fd_find_index_leaf(mut p: Pager, spec: TreeSpec, is_text: bool, key: i64
             return .None
         }
         let hit = eq_slot == lo
-        if (tail is .None | .Composite) && tmp.path.len() == 0 && (n.kind is .IndexBranch) && n.count <= RT_MAX_KEYS && tr_cache_writes(p) &&
-           (tmp.ir_gen != tmp.lc_gen || tmp.ir_root != id.raw || tmp.ir_kind != want_kind || tmp.ir_flags != flags) {
-            if is_text {
-                tr_ir_fill_text1(p, id, sl, g, n, max_local, lock_pg, flags, tmp.lc_gen, mut tmp)
-            } else {
-                tr_ir_fill_int1(p, id, sl, g, n, max_local, lock_pg, flags, tmp.lc_gen, mut tmp)
+        if tmp.path.len() == 0 && (n.kind is .IndexBranch) && n.count <= RT_MAX_KEYS && tr_cache_writes(p) {
+            if tail is .Rowid(_) {
+                tr_ir2_fill(p, id, sl, g, n, max_local, lock_pg, flags, tmp.lc_gen, is_text, mut tmp)
+            } else if tmp.ir_gen != tmp.lc_gen || tmp.ir_root != id.raw || tmp.ir_kind != want_kind || tmp.ir_flags != flags {
+                if is_text {
+                    tr_ir_fill_text1(p, id, sl, g, n, max_local, lock_pg, flags, tmp.lc_gen, mut tmp)
+                } else {
+                    tr_ir_fill_int1(p, id, sl, g, n, max_local, lock_pg, flags, tmp.lc_gen, mut tmp)
+                }
             }
         }
         tmp.path.push(Step { page: id, child: lo })
         if tr_leaf(n.kind) || hit {
+            out_free = fb
             let t = tr_slot_ticket(p.pool, sl)?
             return .Some((hit, n, t))
         }
         id = next_id
     }
+}
+
+/// Cached descent for short index keys. Restore seek accounting on fallback.
+@inline
+priv fn fd_find_index_leaf(mut p: Pager, spec: TreeSpec, is_text: bool, key: i64, rk: [u8], flags: u8, tail: FdTail, mut tmp: TreeWork) -> Option<(bool, Node, Ticket)> needs { std.sys.Fs } fails { Error } {
+    let unused_free = LC_NO_FREE
+    fd_find_index_leaf_free(mut p, spec, is_text, key, rk, flags, tail, mut tmp, mut unused_free)?
 }
 
 priv fn fd_find_index_int1(mut p: Pager, spec: TreeSpec, key: i64, flags: u8, mut tmp: TreeWork) -> Option<(bool, Node, Ticket)> needs { std.sys.Fs } fails { Error } {
@@ -379,8 +724,12 @@ priv fn fd_add_secondaries_with(mut s: Session, cat: Catalog, secondaries: [Tree
     let saved_len = 0u64
     let probed = 0u64
     let seen: std.BTreeSet<u32> = std.BTreeSet.new()
+    let has_unique = for i in 0..n {
+        if cat.trees[secondaries[i].raw].unique is .Terms { break true }
+    } else { false }
     // Check unique conflicts first, in the same order as ordinary DML.
     for unique_pass in [true, false] {
+        if unique_pass && !has_unique { continue }
         for i in 0..n {
             let ix = cat.trees[secondaries[i].raw]
             let terms = ix.order.len().to_u32()
@@ -508,6 +857,248 @@ priv fn fd_indexed_rowid(mut s: Session, cat: Catalog, table: TableId, defaults:
     }
     fd_finish_rowid_insert(mut s, table, cat.epoch, before, ncols, id, args, defaults, values, fields)
     true
+}
+
+/// Encode a 2-field `(INT or short BINARY TEXT, ROWID)` secondary index record
+/// directly into a 64-byte stack buffer, returning its byte length (0 on overflow).
+@inline(always) @overflow(wrap)
+priv fn fd_pack_sec2(is_text: bool, iv: i64, raw: [u8], rid: i64, rid_sc: u8, rid_w: u64,
+                     max_local: u64, mut buf: [u8; 64]) -> u64 {
+    buf[0] = 3u8
+    buf[2] = rid_sc
+    let pos = 3u64
+    if is_text {
+        let rlen = raw.len()
+        if rlen > 57u64 || 3u64 + rlen + rid_w > 64u64 || 3u64 + rlen + rid_w > max_local { return 0u64 }
+        buf[1] = (13u64 + (rlen << 1u64)).to_u8()
+        if rlen != 0u64 { copy_bytes_exact(mut buf[3u64..(3u64 + rlen)], raw) }
+        pos = 3u64 + rlen
+    } else {
+        let sc = serial_int(iv).to_u8()
+        let w = serial_width_1b(sc)
+        if 3u64 + w + rid_w > max_local { return 0u64 }
+        buf[1] = sc
+        if w != 0u64 { pos = fd_put_int_slice(mut buf, 3u64, iv, w) }
+    }
+    if rid_w != 0u64 { pos = fd_put_int_slice(mut buf, pos, rid, rid_w) }
+    pos
+}
+
+/// Compact fast path for right-edge rowid INSERTs into a table with 1 or 2
+/// non-unique, non-partial single-column `(INT or BINARY TEXT, ROWID)`
+/// secondary indexes (<= 8 columns, no CHECKs, no STRICT). Encodes primary and
+/// secondary records directly on the stack and probes each index via
+/// `fd_find_index_leaf` without intermediate heap buffers or header re-decoding.
+@overflow(wrap)
+priv fn fast_indexed_compact(mut s: Session, cat: Catalog, fast: FastInsert, t: Table,
+                             primary: TreeSpec, secondaries: [TreeId], plan: InsertProgram,
+                             values: [OwnedVal], ncols: u64) -> FastCompactResult needs { std.sys.Fs } fails { Error } {
+    let table = fast.table
+    let nsec = secondaries.len()
+    if !fast.sec_compact_ok || nsec != fast.sec_count.to_u64() || ncols == 0u64 || ncols > 8u64 ||
+       t.cols.len() != ncols || plan.targets.len() != ncols || plan.policy == .Some(.Replace) || plan.upsert is .Some {
+        return .Fallback
+    }
+    let usable = s.pager.pool.geometry.usable
+    let sec_max = tr_index_max_local(s.pager.pool.geometry)
+    if usable < 131u64 || sec_max < 16u64 { return .Fallback }
+    let fields = plan.tuples.fields.view_of()
+    if fields.len() != ncols { return .Fallback }
+    let slots = primary.slots.view_of()
+    let no_slots = slots.len() == 0u64
+    if !no_slots && slots.len() != ncols { return .Fallback }
+    let sec_cols = fast.sec_cols
+    let sec_flags = fast.sec_flags
+    let sec_bin = fast.sec_bin
+    let vals = [0i64; 8]
+    let byte_slots = [0u32; 8]
+    let h = ncols + 1u64
+    let rec = [0u8; 96]
+    rec[0] = h.to_u8()
+    let byte_mask = 0u8
+    let text_mask = 0u8
+    let has_hidden = false
+    let hidden_id = 0i64
+    let seen_mask = 0u8
+    let alias_col = match t.rowid_alias { .Some(ci) => ci.to_u64(), .None => 9u64 }
+    for j in 0..ncols {
+        let .Slot(sid) = fields[j] else { return .Fallback }
+        let sidx = sid.raw.to_u64()
+        if sidx >= values.len() { return .Fallback }
+        match plan.targets[j] {
+            .Column(col) => {
+                let ci = col.raw.to_u64()
+                if ci >= ncols { return .Fallback }
+                let aff = t.cols[ci].affinity
+                seen_mask |= (1u8 << ci.to_u8())
+                match values[sidx] {
+                    .Int(iv) => {
+                        if aff is .Text | .Real { return .Fallback }
+                        vals[ci] = iv
+                    }
+                    .Text(b) | .Blob(b) => {
+                        let text = values[sidx] is .Text
+                        if b.len() > 57u64 || (text && numeric_affinity(aff)) { return .Fallback }
+                        rec[1u64 + ci] = (12u64 + (b.len() << 1u64) + (if text { 1u64 } else { 0u64 })).to_u8()
+                        byte_slots[ci] = sid.raw
+                        byte_mask |= 1u8 << ci.to_u8()
+                        if text { text_mask |= 1u8 << ci.to_u8() }
+                    }
+                    _ => return .Fallback,
+                }
+            }
+            .Rowid => {
+                if alias_col >= ncols { return .Fallback }
+                let .Int(iv) = values[sidx] else { return .Fallback }
+                has_hidden = true
+                hidden_id = iv
+                seen_mask |= (1u8 << alias_col.to_u8())
+            }
+        }
+    }
+    let full_mask = ((1u64 << ncols) - 1u64).to_u8()
+    if seen_mask != full_mask || (alias_col < ncols && !has_hidden) { return .Fallback }
+    let .Some(edge) = fast_edge(s, table, cat.epoch) else { return .Fallback }
+    let id = if has_hidden {
+        hidden_id
+    } else {
+        match edge.last {
+            .Some(last) => if last == std.i64.MAX { return .Fallback } else { last + 1i64 },
+            .None => 1i64,
+        }
+    }
+    if edge.last is .Some(last) && id <= last { return .Fallback }
+    if alias_col < ncols { vals[alias_col] = id }
+    // Verify secondary column types (no BLOBs in fast path; TEXT requires BINARY collation).
+    for si in 0..nsec {
+        let ci = sec_cols[si].to_u64()
+        let bit = 1u8 << ci.to_u8()
+        if (byte_mask & bit) != 0u8 {
+            if (text_mask & bit) == 0u8 || !sec_bin[si] { return .Fallback }
+        }
+    }
+    let pos = h
+    for i in 0..ncols {
+        let iv = vals[i]
+        if !no_slots {
+            match slots[i] {
+                .Column(col) => if col.raw.to_u64() != i { return .Fallback },
+                .NullAlias => { rec[1u64 + i] = 0u8; continue }
+                .Rowid => { iv = id; rec[1u64 + i] = 0u8 }
+            }
+        }
+        if rec[1u64 + i] >= 12u8 {
+            let raw = match values[byte_slots[i]] {
+                .Text(b) | .Blob(b) => b.view_of(),
+                _ => return .Fallback,
+            }
+            if raw.len > 96u64 - pos { return .Fallback }
+            copy_bytes_exact(mut rec[pos..(pos + raw.len)], raw)
+            pos += raw.len
+        } else {
+            let sc = serial_int(iv).to_u8()
+            rec[1u64 + i] = sc
+            let w = serial_width_1b(sc)
+            if w > 96u64 - pos { return .Fallback }
+            if w != 0u64 { pos = fa_put_int_buf(mut rec, pos, iv, w) }
+        }
+    }
+    let rid_sc = serial_int(id).to_u8()
+    let rid_w = serial_width_1b(rid_sc)
+    let kbuf0 = [0u8; 64]
+    let kbuf1 = [0u8; 64]
+    let klen0 = 0u64
+    let klen1 = 0u64
+    let ci0 = sec_cols[0].to_u64()
+    let is_txt0 = (text_mask & (1u8 << ci0.to_u8())) != 0u8
+    let raw0: [u8] = if is_txt0 {
+        match values[byte_slots[ci0]] { .Text(b) => b.view_of(), _ => return .Fallback }
+    } else { b"" }
+    klen0 = fd_pack_sec2(is_txt0, vals[ci0], raw0, id, rid_sc, rid_w, sec_max, mut kbuf0)
+    if klen0 == 0u64 { return .Fallback }
+    let ci1 = 0u64
+    let is_txt1 = false
+    let raw1: [u8] = b""
+    if nsec == 2u64 {
+        ci1 = sec_cols[1].to_u64()
+        is_txt1 = (text_mask & (1u8 << ci1.to_u8())) != 0u8
+        raw1 = if is_txt1 {
+            match values[byte_slots[ci1]] { .Text(b) => b.view_of(), _ => return .Fallback }
+        } else { b"" }
+        klen1 = fd_pack_sec2(is_txt1, vals[ci1], raw1, id, rid_sc, rid_w, sec_max, mut kbuf1)
+        if klen1 == 0u64 { return .Fallback }
+    }
+    let before = s.pager.mutation
+    errdefer { if s.pager.mutation != before { s.pager.phase = .Poisoned } }
+    // Probe secondary 0 first; fall back if any page needs the general comparator.
+    let ix0 = cat.trees[secondaries[0].raw]
+    let .Some((hit0, node0, ticket0)) = fd_find_index_leaf(mut s.pager, ix0, is_txt0, vals[ci0], raw0, sec_flags[0], .Rowid(id), mut s.tree)? else {
+        return .Fallback
+    }
+    if hit0 || !(node0.kind is .IndexLeaf) || s.tree.path.is_empty() { fail Error.Corrupt }
+    let top0 = s.tree.path[s.tree.path.len() - 1]
+    if top0.page == edge.page { fail Error.Corrupt }
+    let was_virtual = fast_is_virtual(s.pager)
+    let all_local = !was_virtual
+    let next_t: Option<Ticket> = .None
+    if nsec == 1u64 {
+        s.insert.mark = .None
+        let rev0 = s.pager.mutation
+        let local0 = fd_insert_index_landed_next(mut s.pager, ix0, node0, ticket0, kbuf0[0..klen0], mut s.tree, mut next_t)?
+        all_local = all_local && local0
+        if all_local { fast_lc_sync_leaf(mut s, top0.page, next_t, rev0, false) }
+    } else {
+        let ix1 = cat.trees[secondaries[1].raw]
+        let .Some((hit1, node1, ticket1)) = fd_find_index_leaf(mut s.pager, ix1, is_txt1, vals[ci1], raw1, sec_flags[1], .Rowid(id), mut s.tree)? else {
+            return .Fallback
+        }
+        if hit1 || !(node1.kind is .IndexLeaf) || s.tree.path.is_empty() { fail Error.Corrupt }
+        let top1 = s.tree.path[s.tree.path.len() - 1]
+        if top1.page == edge.page || top1.page == top0.page { fail Error.Corrupt }
+        s.insert.mark = .None
+        let rev1 = s.pager.mutation
+        let local1 = fd_insert_index_landed_next(mut s.pager, ix1, node1, ticket1, kbuf1[0..klen1], mut s.tree, mut next_t)?
+        all_local = all_local && local1
+        if all_local { fast_lc_sync_leaf(mut s, top1.page, next_t, rev1, false) }
+        let rev0 = s.pager.mutation
+        let done0 = if all_local {
+            let live0 = if tr_ticket_live(s.pager, ticket0, top0.page) { ticket0 } else { fetch(mut s.pager, top0.page, .Current, .Seek)? }
+            if tr_local_index_add_next(mut s.pager, ix0, top0.page, live0, node0, top0.child, kbuf0[0..klen0], mut s.tree, mut next_t)? {
+                fast_lc_sync_leaf(mut s, top0.page, next_t, rev0, false)
+                true
+            } else { false }
+        } else { false }
+        if !done0 {
+            all_local = false
+            let (rhit, rnode, rticket) = match fd_find_index_leaf(mut s.pager, ix0, is_txt0, vals[ci0], raw0, sec_flags[0], .Rowid(id), mut s.tree)? {
+                .Some(found) => found,
+                .None => tr_find_record(mut s.pager, ix0, kbuf0[0..klen0], 2u32, mut s.tree)?,
+            }
+            if rhit { fail Error.Corrupt }
+            let _ = fd_insert_index_landed(mut s.pager, ix0, rnode, rticket, kbuf0[0..klen0], mut s.tree)?
+        }
+    }
+    let current = if all_local && edge.initial == edge.count {
+        let live_et: Option<Ticket> = if edge.ticket is .Some(et) && tr_ticket_live(s.pager, et, edge.page) { edge.ticket } else { .None }
+        RightEdge { page: edge.page, initial: edge.count, count: edge.count, last: edge.last, revision: s.pager.mutation, ticket: live_et }
+    } else {
+        tr_right_lazy(mut s.pager, primary, mut s.insert.image, mut s.tree)?
+    }
+    let rev_p = s.pager.mutation
+    match tr_append_now(mut s.pager, current, id, rec[0..pos], mut s.insert.image, mut s.tree)? {
+        .Some(next_edge) => {
+            fast_lc_sync_leaf(mut s, next_edge.page, next_edge.ticket, rev_p, was_virtual)
+            s.insert.mark = .Some(fast_mark(s, table, cat.epoch, next_edge))
+        }
+        .None => {
+            if tr_append_split(mut s.pager, primary, id, rec[0..pos], mut s.insert.image, mut s.tree)? is .Some(next_edge) {
+                s.insert.mark = .Some(fast_mark(s, table, cat.epoch, next_edge))
+            }
+        }
+    }
+    mu_account_ints(mut s.facts, table, vals, ncols, byte_mask)
+    fast_publish_counters(mut s, cat.epoch, before, id)
+    .Done
 }
 
 /// Verify every secondary index entry fits locally and every UNIQUE secondary

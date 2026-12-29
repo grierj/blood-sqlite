@@ -466,7 +466,17 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
 /// changes. Accept simple secondary trees and a tuple of slots and literals.
 /// Generated columns, AUTOINCREMENT and clock defaults
 /// require ordinary DML.
-priv struct FastInsert { priv table: TableId, priv defaults: Vec<OwnedVal> }
+priv struct FastInsert {
+    priv table: TableId,
+    priv defaults: Vec<OwnedVal>,
+    priv prim_compact_ok: bool = false,
+    priv alias_col: u8 = 9u8,
+    priv sec_compact_ok: bool = false,
+    priv sec_count: u8 = 0u8,
+    priv sec_cols: [u32; 2] = [0u32; 2],
+    priv sec_flags: [u8; 2] = [0u8; 2],
+    priv sec_bin: [bool; 2] = [false; 2],
+}
 
 /// The right edge the last fast row installed. Every write, fold, rollback
 /// and commit ticks the pager's mutation and a refresh mints a new snapshot,
@@ -515,9 +525,59 @@ priv fn fast_insert_plan(cat: Catalog, prog: Program) -> Option<FastInsert> {
         if dflt_is_dynamic(c.dflt) { return .None }
     }
     let .Ok(defaults) = try ss_defaults_at(t, 0) else { return .None }
-    .Some(FastInsert { table, defaults })
+    let ncols = t.cols.len()
+    let alias_col: u8 = match t.rowid_alias { .Some(ci) => ci.to_u8(), .None => 9u8 }
+    let prim_compact_ok = false
+    if ncols >= 1u64 && ncols <= 8u64 && ins.targets.len() == ncols && rules.checks.len() == 0u64 &&
+       rules.strict.len() == 0u64 && ins.policy != .Some(.Replace) {
+        let primary = cat.trees[rules.primary.raw]
+        let pslots = primary.slots.view_of()
+        let slots_ok = if pslots.len() == 0u64 {
+            alias_col == 9u8
+        } else if pslots.len() == ncols {
+            for i in 0..ncols {
+                match pslots[i] {
+                    .Column(c) => if c.raw.to_u64() != i || alias_col.to_u64() == i { break false },
+                    .NullAlias => if alias_col.to_u64() != i { break false },
+                    .Rowid => break false,
+                }
+            } else { true }
+        } else { false }
+        if slots_ok {
+            let tgts_ok = for i in 0..ncols {
+                if !(ins.tuples.fields[i] is .Slot) { break false }
+                match ins.targets[i] {
+                    .Rowid => if alias_col.to_u64() != i { break false },
+                    .Column(c) => if c.raw.to_u64() != i || alias_col.to_u64() == i { break false },
+                }
+            } else { true }
+            if tgts_ok { prim_compact_ok = true }
+        }
+    }
+    let (sec_compact_ok, sec_count, sec_cols, sec_flags, sec_bin) = (false, 0u8, [0u32; 2], [0u8; 2], [false; 2])
+    let nsec = rules.secondaries.len()
+    if nsec >= 1u64 && nsec <= 2u64 && rules.checks.len() == 0u64 && rules.strict.len() == 0u64 {
+        let ok = for si in 0..nsec {
+            let ix = cat.trees[rules.secondaries[si].raw]
+            if !(ix.unique is .None) || ix.partial is .Some || ix.slots.len() != 2u64 ||
+               ix.order.len() != 2u64 || !tr_order_is_prefix(ix, 2u32) || !(ix.order[1].direction is .Asc) {
+                break false
+            }
+            let .Column(scol) = ix.slots[0] else { break false }
+            if !(ix.slots[1] is .Rowid) || scol.raw.to_u64() >= t.cols.len() { break false }
+            sec_cols[si] = scol.raw
+            sec_flags[si] = if ix.order[0].direction is .Desc { 2u8 } else { 0u8 }
+            sec_bin[si] = ix.order[0].coll is .Binary
+        } else { true }
+        if ok {
+            sec_compact_ok = true
+            sec_count = nsec.to_u8()
+        }
+    }
+    .Some(FastInsert { table, defaults, prim_compact_ok, alias_col, sec_compact_ok, sec_count, sec_cols, sec_flags, sec_bin })
 }
 
+@inline(always)
 priv fn fast_edge(s: Session, table: TableId, epoch: Epoch) -> Option<RightEdge> {
     let .Some(m) = s.insert.mark else { return .None }
     if m.table.raw != table.raw || m.epoch.raw != epoch.raw || m.snapshot.raw != s.pager.snap.id.raw ||
@@ -525,6 +585,7 @@ priv fn fast_edge(s: Session, table: TableId, epoch: Epoch) -> Option<RightEdge>
     .Some(m.edge)
 }
 
+@inline(always)
 priv fn fast_mark(s: Session, table: TableId, epoch: Epoch, edge: RightEdge) -> EdgeMark {
     EdgeMark { table, epoch, snapshot: s.pager.snap.id, levels: s.pager.edits.levels.len(), edge }
 }
@@ -639,7 +700,7 @@ priv fn fa_put_int_buf(mut buf: [u8; 96], at: u64, v: i64, w: u64) -> u64 {
 
 /// Account for a compact row without rebuilding a `Vec<OwnedVal>`.
 /// A byte string retires only its own integer histogram, as in mu_adjust.
-@inline @overflow(wrap)
+@inline(always) @overflow(wrap)
 priv fn mu_account_ints(mut facts: Evidence, table: TableId, vals: [i64; 8], ncols: u64, byte_mask: u8 = 0) {
     if ncols > 8u64 { return }
     if facts.current is .Unavailable { facts.current = .Active([]); return }
@@ -719,7 +780,7 @@ priv enum FastCompactResult { Done, Fallback, Conflict }
 priv enum FastPlaceResult { Placed, Ignored, Conflict }
 
 /// Publish the single-row change counters and advance evidence for a fast insert.
-@inline
+@inline(always)
 priv fn fast_publish_counters(mut s: Session, epoch: Epoch, before: Epoch, id: i64) {
     mu_advance(mut s.facts, epoch, before, s.pager.mutation)
     let base_total = s.pager.sql.total_changes
@@ -730,13 +791,13 @@ priv fn fast_publish_counters(mut s: Session, epoch: Epoch, before: Epoch, id: i
     s.pager.sql.last_insert_rowid = id
 }
 
-@inline
+@inline(always)
 priv fn fast_is_virtual(p: Pager) -> bool {
     p.edits.live is .Some(lv) && lv.extent is .Virtual
 }
 
 /// Update or drop `leaf`'s cache entry after a fast insert that kept it local.
-@inline
+@inline(always)
 priv fn fast_lc_sync_leaf(mut s: Session, leaf: PageId, next_t: Option<Ticket>, before: Epoch, was_virtual: bool) {
     // Only advance lc_mutation when the cache was already synced to `before`
     // at the current savepoint depth, so stale or outer-level entries are
@@ -745,6 +806,99 @@ priv fn fast_lc_sync_leaf(mut s: Session, leaf: PageId, next_t: Option<Ticket>, 
        s.tree.lc_mutation == before && s.tree.lc_levels == s.pager.edits.levels.len() {
         fd_lc_finish(mut s.tree, leaf, next_t, was_virtual, .None, s.pager.mutation)
     }
+}
+
+/// Single-pass compact right-edge append when prepare-time `prim_compact_ok`
+/// proved identity column order, slot-only bindings, zero CHECKs, zero STRICT,
+/// and no secondaries. Fuses coercion and record encoding into one loop.
+@overflow(wrap)
+priv fn fast_append_identity(mut s: Session, table: TableId, epoch: Epoch, t: Table, primary: TreeSpec,
+                             plan: InsertProgram, values: [OwnedVal], ncols: u64, alias_col: u64) -> FastCompactResult needs { std.sys.Fs } fails { Error } {
+    if s.pager.pool.geometry.usable < 131u64 { return .Fallback }
+    let .Some(edge) = fast_edge(s, table, epoch) else { return .Fallback }
+    let fields = plan.tuples.fields.view_of()
+    let rec = [0u8; 96]
+    let vals = [0i64; 8]
+    let byte_mask = 0u8
+    let h = ncols + 1u64
+    rec[0] = h.to_u8()
+    let pos = h
+    let id = 0i64
+    let has_id = false
+    for i in 0..ncols {
+        let .Slot(sid) = fields[i] else { return .Fallback }
+        let sidx = sid.raw.to_u64()
+        if sidx >= values.len() { return .Fallback }
+        if i == alias_col {
+            let .Int(iv) = values[sidx] else { return .Fallback }
+            id = iv
+            vals[i] = iv
+            has_id = true
+            rec[1u64 + i] = 0u8
+            continue
+        }
+        let aff = t.cols[i].affinity
+        match values[sidx] {
+            .Int(iv) => {
+                if aff is .Text | .Real { return .Fallback }
+                vals[i] = iv
+                let sc = serial_int(iv).to_u8()
+                rec[1u64 + i] = sc
+                let w = serial_width_1b(sc)
+                if w > 96u64 - pos { return .Fallback }
+                if w != 0u64 { pos = fa_put_int_buf(mut rec, pos, iv, w) }
+            }
+            .Text(b) | .Blob(b) => {
+                let text = values[sidx] is .Text
+                let raw = b.view_of()
+                if raw.len > 57u64 || raw.len > 96u64 - pos || (text && numeric_affinity(aff)) { return .Fallback }
+                rec[1u64 + i] = (12u64 + (raw.len << 1u64) + (if text { 1u64 } else { 0u64 })).to_u8()
+                if raw.len != 0u64 { copy_bytes_exact(mut rec[pos..(pos + raw.len)], raw) }
+                pos += raw.len
+                byte_mask |= 1u8 << i.to_u8()
+            }
+            _ => return .Fallback,
+        }
+    }
+    if !has_id {
+        id = match edge.last {
+            .Some(last) => if last == std.i64.MAX { return .Fallback } else { last + 1i64 },
+            .None => 1i64,
+        }
+    }
+    let before = s.pager.mutation
+    if edge.last is .Some(last) && id <= last {
+        match fast_place_inside(mut s, table, epoch, primary, edge, id, rec[0..pos], plan.policy == .Some(.Ignore))? {
+            .Placed => {
+                mu_account_ints(mut s.facts, table, vals, ncols, byte_mask)
+                fast_publish_counters(mut s, epoch, before, id)
+                return .Done
+            }
+            .Ignored => {
+                s.pager.err_ext = 0
+                fd_finish(mut s, epoch, before, 0)
+                return .Done
+            }
+            .Conflict => return .Conflict,
+        }
+    }
+    errdefer { if s.pager.mutation != before { s.pager.phase = .Poisoned } }
+    let was_virtual = fast_is_virtual(s.pager)
+    s.insert.mark = .None
+    match tr_append_now(mut s.pager, edge, id, rec[0..pos], mut s.insert.image, mut s.tree)? {
+        .Some(next) => {
+            fast_lc_sync_leaf(mut s, next.page, next.ticket, before, was_virtual)
+            s.insert.mark = .Some(fast_mark(s, table, epoch, next))
+        }
+        .None => {
+            if tr_append_split(mut s.pager, primary, id, rec[0..pos], mut s.insert.image, mut s.tree)? is .Some(next) {
+                s.insert.mark = .Some(fast_mark(s, table, epoch, next))
+            }
+        }
+    }
+    mu_account_ints(mut s.facts, table, vals, ncols, byte_mask)
+    fast_publish_counters(mut s, epoch, before, id)
+    .Done
 }
 
 /// Encode up to eight bound integers and short byte strings directly into
@@ -850,7 +1004,7 @@ priv fn fast_append_compact(mut s: Session, table: TableId, epoch: Epoch, t: Tab
             if w != 0 { pos = fa_put_int_buf(mut rec, pos, iv, w) }
         }
     }
-    if !fd_checks_pass_record(t, checks, rec[0..pos], id, live_sql(s.pager),
+    if checks.len() != 0 && !fd_checks_pass_record(t, checks, rec[0..pos], id, live_sql(s.pager),
                               mut s.exec.decode.right, mut s.exec.decode.bytes) { return .Conflict }
     let before = s.pager.mutation
     if plan.policy == .Some(.Replace) && has_hidden {
@@ -888,7 +1042,14 @@ priv fn fast_append_compact(mut s: Session, table: TableId, epoch: Epoch, t: Tab
             fast_publish_counters(mut s, epoch, before, id)
             .Done
         }
-        .None => .Fallback,
+        .None => {
+            if tr_append_split(mut s.pager, primary, id, rec[0..pos], mut s.insert.image, mut s.tree)? is .Some(next) {
+                s.insert.mark = .Some(fast_mark(s, table, epoch, next))
+            }
+            mu_account_ints(mut s.facts, table, vals, ncols, byte_mask)
+            fast_publish_counters(mut s, epoch, before, id)
+            .Done
+        }
     }
 }
 
@@ -904,10 +1065,11 @@ priv fn fast_append(mut s: Session, fast: FastInsert, plan: InsertProgram, value
     s.rules.schema_used = true
     let .Some(cat) = s.catalog else { return false }
     let ncols = fast.defaults.len()
-    if !fast_table(cat, fast.table, ncols) { return false }
-    if plan.policy == .Some(.Replace) && !cat.tables[fast.table.raw].secondaries.is_empty() { return false }
     let t = cat.schema.tables[fast.table.raw]
+    if t.autoincrement is .Some || t.cols.len() != ncols { return false }
     let rules = cat.tables[fast.table.raw]
+    let nsec = rules.secondaries.len()
+    if plan.policy == .Some(.Replace) && nsec != 0 { return false }
     let primary = cat.trees[rules.primary.raw]
     let slots = primary.slots.view_of()
     let nfields = if slots.len == 0 { ncols } else { slots.len }
@@ -915,12 +1077,27 @@ priv fn fast_append(mut s: Session, fast: FastInsert, plan: InsertProgram, value
     let usable = s.pager.pool.geometry.usable
     if usable < 35u64 { return false }
     let max_local = usable - 35u64
-    if rules.secondaries.len() == 0 && ncols <= 8u64 && plan.targets.len() == ncols && rules.strict.len() == 0u64 &&
+    if ncols <= 8u64 && plan.targets.len() == ncols && rules.strict.len() == 0u64 &&
        (slots.len() == 0u64 || slots.len() == ncols) && max_local >= 96u64 {
-        match fast_append_compact(mut s, fast.table, cat.epoch, t, primary, plan, values, ncols, rules.checks.view_of())? {
-            .Done => return true,
-            .Conflict => return false,
-            .Fallback => (),
+        if nsec == 0u64 {
+            if fast.prim_compact_ok {
+                match fast_append_identity(mut s, fast.table, cat.epoch, t, primary, plan, values, ncols, fast.alias_col.to_u64())? {
+                    .Done => return true,
+                    .Conflict => return false,
+                    .Fallback => (),
+                }
+            }
+            match fast_append_compact(mut s, fast.table, cat.epoch, t, primary, plan, values, ncols, rules.checks.view_of())? {
+                .Done => return true,
+                .Conflict => return false,
+                .Fallback => (),
+            }
+        } else if fast.sec_compact_ok && rules.checks.len() == 0u64 {
+            match fast_indexed_compact(mut s, cat, fast, t, primary, rules.secondaries.view_of(), plan, values, ncols)? {
+                .Done => return true,
+                .Conflict => return false,
+                .Fallback => (),
+            }
         }
     }
     if ncols <= 16 && nfields <= 16 {
@@ -1078,11 +1255,8 @@ priv fn fast_append_fields(mut s: Session, cat: Catalog, fast: FastInsert, plan:
             s.insert.mark = .Some(fast_mark(s, fast.table, cat.epoch, next))
         }
         .None => {
-            // A full leaf grows a fresh right sibling, as a multi-row VALUES
-            // does. The split needs the path of a fresh descent.
-            let fresh = tr_right(mut s.pager, primary, mut s.insert.image, mut s.tree)?
-            if tr_append(mut s.pager, primary, fresh, id, payload, mut s.insert.image, mut s.tree)? is .Some(open) {
-                tr_flush_right(mut s.pager, open, s.insert.image)?
+            if tr_append_split(mut s.pager, primary, id, payload, mut s.insert.image, mut s.tree)? is .Some(next) {
+                s.insert.mark = .Some(fast_mark(s, fast.table, cat.epoch, next))
             }
         }
     }

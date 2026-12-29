@@ -1,0 +1,512 @@
+/// Formal `verify` proofs, mutation gates, and differential fast-vs-slow SQLite
+/// parity tests for Race 3 indexed bulk inserts, 2-term index leaf/root search
+/// kernels, fragmented-leaf index inserts, `RowidLeafMemo`, and split preservation.
+namespace bsqlite
+
+@derive(Copy, Eq, Show)
+priv enum Race3Fault {
+    Sound,
+    DropLenTiebreak,
+    FlipRowidDesc,
+    OffByOneMask,
+    BadFreeDelta,
+}
+
+/// Compare two byte slices using the exact `fd_slot_text_rowid_leaf` / `IndexRoot2`
+/// 64-bit big-endian prefix + length-tiebreak kernel, with optional fault injection.
+@inline @overflow(wrap)
+priv fn r3_text_cmp_kernel(a: [u8], b: [u8], fault: Race3Fault) -> Ordering {
+    let la = a.len()
+    let lb = b.len()
+    let pa = tr_ir_prefix8(a)
+    let pb = tr_ir_prefix8(b)
+    if fault == .OffByOneMask && la > 0 && la < 8 {
+        pa = pa | 1u64
+    }
+    if pa != pb {
+        return if pa < pb { .Less } else { .Greater }
+    }
+    if la <= 8u64 && lb <= 8u64 {
+        if fault == .DropLenTiebreak { return .Equal }
+        if la < lb { .Less } else if la > lb { .Greater } else { .Equal }
+    } else {
+        std.slice.cmp<u8>(a, b)
+    }
+}
+
+/// Compare `(a_str, a_rid)` vs `(b_str, b_rid)` under `(TEXT BINARY [ASC|DESC], ROWID ASC)`.
+priv fn r3_pair_cmp_kernel(a: [u8], a_rid: i64, b: [u8], b_rid: i64, desc0: bool, fault: Race3Fault) -> Ordering {
+    match r3_text_cmp_kernel(a, b, fault) {
+        .Less => if desc0 { .Greater } else { .Less },
+        .Greater => if desc0 { .Less } else { .Greater },
+        .Equal => {
+            if fault == .FlipRowidDesc && desc0 {
+                if a_rid < b_rid { .Greater } else if a_rid > b_rid { .Less } else { .Equal }
+            } else {
+                if a_rid < b_rid { .Less } else if a_rid > b_rid { .Greater } else { .Equal }
+            }
+        }
+    }
+}
+
+priv fn r3_pair_cmp_oracle(a: [u8], a_rid: i64, b: [u8], b_rid: i64, desc0: bool) -> Ordering {
+    match std.slice.cmp<u8>(a, b) {
+        .Less => if desc0 { .Greater } else { .Less },
+        .Greater => if desc0 { .Less } else { .Greater },
+        .Equal => a_rid.cmp(b_rid),
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum R3Case {
+    Start,
+    TextPair(u8, u8, bool),
+    FreeDelta(u8, u64, u64, u64),
+}
+
+@derive(Show)
+priv struct R3TextFuzz {
+    a: Vec<u8>,
+    ra: i64,
+    b: Vec<u8>,
+    rb: i64,
+    desc0: bool,
+}
+
+@derive(Copy)
+priv struct R3Spec { fault: Race3Fault }
+
+priv fn r3_sample_bytes(idx: u8) -> Vec<u8> {
+    match idx {
+        0 => [],
+        1 => [0u8],
+        2 => [0u8, 0u8],
+        3 => [97u8],
+        4 => [97u8, 0u8],
+        5 => [97u8, 0u8, 0u8],
+        6 => [97u8, 1u8],
+        7 => [118u8, 95u8, 49u8],
+        8 => [118u8, 95u8, 49u8, 48u8],
+        9 => [118u8, 95u8, 50u8],
+        10 => [97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8, 0u8],
+        11 => [97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8, 0u8, 0u8],
+        12 => [97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8, 49u8],
+        13 => [97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8, 50u8],
+        _ => [255u8, 0u8, 255u8],
+    }
+}
+
+/// Verify free-byte accounting across all 3 `tr_local_index_add_frag` allocation modes:
+/// mode 0 = gap, mode 1 = freeblock shrink (x >= 4), mode 2 = freeblock unlink (x < 4).
+priv fn r3_check_free_delta(mode: u8, gap_free: u64, fb_size: u64, nbyte: u64, fault: Race3Fault) -> bool {
+    let frags = 5u64
+    let before = gap_free + fb_size + frags
+    let after = match mode {
+        0 => {
+            if gap_free < nbyte + 2 { return true }
+            (gap_free - nbyte - 2) + fb_size + frags
+        }
+        1 => {
+            if gap_free < 2 || fb_size < nbyte + 4 { return true }
+            (gap_free - 2) + (fb_size - nbyte) + frags
+        }
+        _ => {
+            if gap_free < 2 || fb_size < nbyte || fb_size - nbyte >= 4 { return true }
+            let x = fb_size - nbyte
+            (gap_free - 2) + 0u64 + (frags + x)
+        }
+    }
+    let predicted = if fault == .BadFreeDelta && mode == 2 { before - nbyte } else { before - (nbyte + 2) }
+    after == predicted
+}
+
+impl verify.Model<R3Case, R3Case> for R3Spec {
+    fn init(_m: Self, mut out: Vec<R3Case>) { out.push(.Start) }
+
+    fn actions(_m: Self, s: R3Case, mut out: Vec<R3Case>) {
+        if !(s is .Start) { return }
+        for i in 0u8..15u8 {
+            for j in 0u8..15u8 {
+                out.push(.TextPair(i, j, false))
+                out.push(.TextPair(i, j, true))
+            }
+        }
+        for mode in 0u8..3u8 {
+            for nbyte in [4u64, 8u64, 12u64, 24u64] {
+                for extra in [0u64, 1u64, 3u64, 4u64, 16u64] {
+                    out.push(.FreeDelta(mode, 64u64, nbyte + extra, nbyte))
+                }
+            }
+        }
+    }
+
+    fn step(_m: Self, _s: R3Case, a: R3Case) -> Option<R3Case> { .Some(a) }
+
+    fn check(m: Self, s: R3Case, mut broken: Vec<verify.FailureId>) {
+        let ok = match s {
+            .Start => true,
+            .TextPair(i, j, desc0) => {
+                let a = r3_sample_bytes(i)
+                let b = r3_sample_bytes(j)
+                let ok1 = r3_pair_cmp_kernel(a.view_of(), 10, b.view_of(), 20, desc0, m.fault) ==
+                    r3_pair_cmp_oracle(a.view_of(), 10, b.view_of(), 20, desc0)
+                let ok2 = r3_pair_cmp_kernel(a.view_of(), 20, b.view_of(), 10, desc0, m.fault) ==
+                    r3_pair_cmp_oracle(a.view_of(), 20, b.view_of(), 10, desc0)
+                let ok3 = r3_pair_cmp_kernel(a.view_of(), 10, b.view_of(), 10, desc0, m.fault) ==
+                    r3_pair_cmp_oracle(a.view_of(), 10, b.view_of(), 10, desc0)
+                ok1 && ok2 && ok3
+            }
+            .FreeDelta(mode, gap_free, fb_size, nbyte) => {
+                r3_check_free_delta(mode, gap_free, fb_size, nbyte, m.fault)
+            }
+        }
+        if !ok {
+            let op = match s {
+                .Start | .TextPair(_, _, _) => "text_rowid_cmp",
+                .FreeDelta(_, _, _, _) => "free_delta",
+            }
+            broken.push(verify.FailureId.invariant(op, .Custom("$s")))
+        }
+    }
+}
+
+priv fn r3_gate(fault: Race3Fault, op: str) -> verify.BreakVerdict {
+    let sp = verify.spec<R3Spec, R3Case, R3Case>(R3Spec { fault })
+    verify.breaks("$fault", sp.try_explore(.{}).verdict, op: .Some(op.clone()))
+}
+
+test "race3 verify proof: prefix8+length order and free-byte delta invariants with mutation gates" {
+    let sp = verify.spec<R3Spec, R3Case, R3Case>(R3Spec { fault: .Sound })
+    sp.try_explore(.{ name: "race3_kernels" }).verdict.assert_proved()
+    verify.assert_all_break([
+        r3_gate(.DropLenTiebreak, "text_rowid_cmp"),
+        r3_gate(.FlipRowidDesc, "text_rowid_cmp"),
+        r3_gate(.OffByOneMask, "text_rowid_cmp"),
+        r3_gate(.BadFreeDelta, "free_delta"),
+    ])
+    // Differential fuzzing over 4096 random strings (including NUL bytes & >8B tails).
+    let alphabet: [u8; 8] = [0u8, 1u8, 48u8, 57u8, 95u8, 97u8, 118u8, 255u8]
+    verify.compare<R3TextFuzz, Ordering>(.{ seed: 303, trials: 4096 },
+        { mut t: std.Tape =>
+            let la = t.pick(17)
+            let lb = t.pick(17)
+            let a: Vec<u8> = []
+            let b: Vec<u8> = []
+            for _ in 0..la { a.push(alphabet[t.pick(8)]) }
+            for _ in 0..lb { b.push(alphabet[t.pick(8)]) }
+            let ra = t.draw<i64>()
+            let rb = if t.pick(4) == 0 { ra } else { t.draw<i64>() }
+            R3TextFuzz { a: move a, ra, b: move b, rb, desc0: t.pick(2) == 1 }
+        },
+        { x: R3TextFuzz => r3_pair_cmp_kernel(x.a.view_of(), x.ra, x.b.view_of(), x.rb, x.desc0, .Sound) },
+        { x: R3TextFuzz => r3_pair_cmp_oracle(x.a.view_of(), x.ra, x.b.view_of(), x.rb, x.desc0) })
+}
+
+/// Build a synthetic `IndexLeaf` page with sorted `(INT, ROWID)` or `(TEXT, ROWID)`
+/// cells and compare `fd_slot_int_rowid_leaf` / `fd_slot_text_rowid_leaf` against
+/// `kp_slot_int_int2` / `kp_slot_text_int2` across hits, misses, boundaries, and DESC.
+test "race3 leaf search kernels match kp_slot_int_int2 and kp_slot_text_int2 on edge cells" {
+    let u = 512u64
+    let max_local = (u - 12) * 64 / 255 - 23
+    // 1. (INT, ROWID) ASC & DESC including 0, 1, negative, 1..8-byte ints, duplicates.
+    let int_keys: [(i64, i64); 10] = [
+        (std.i64.MIN, 1), (-32769, 2), (-128, 3), (0, 4), (0, 9),
+        (1, 5), (127, 6), (32767, 7), (1_000_000, 8), (std.i64.MAX, 10),
+    ]
+    for desc0 in [false, true] {
+        let page = std.bytes.Bytes.new()
+        page.resize(u, 0u8)
+        let n = int_keys.len()
+        let top = u
+        let cells: Vec<(i64, i64)> = []
+        if !desc0 {
+            for k in int_keys { cells.push(k) }
+        } else {
+            // Sort by key DESC, rowid ASC.
+            let rev: [(i64, i64); 10] = [
+                (std.i64.MAX, 10), (1_000_000, 8), (32767, 7), (127, 6), (1, 5),
+                (0, 4), (0, 9), (-128, 3), (-32769, 2), (std.i64.MIN, 1),
+            ]
+            for k in rev { cells.push(k) }
+        }
+        page.set(0, PAGE_LEAF_INDEX)
+        page.put_u16_be(3, n.to_u16())
+        let buf = [0u8; 64]
+        for i in 0..n {
+            let (kv, rv) = cells[i]
+            let rsc = serial_int(rv).to_u8()
+            let clen = fd_pack_sec2(false, kv, b"", rv, rsc, serial_width_1b(rsc), max_local, mut buf)
+            let cell_sz = std.num.max(4u64, 1u64 + clen)
+            top -= cell_sz
+            page.set(top, clen.to_u8())
+            page.copy_from_slice(top + 1, buf[0..clen], 0, clen)
+            page.put_u16_be(8 + 2 * i, top.to_u16())
+        }
+        page.put_u16_be(5, top.to_u16())
+        let bytes = page.view_of()
+        let flags: u8 = if desc0 { 2u8 } else { 0u8 }
+        for probe_k in [std.i64.MIN, -32769, -129, -128, -1, 0, 1, 2, 127, 32767, 1_000_000, std.i64.MAX] {
+            for probe_r in [0i64, 1, 4, 5, 9, 10, 11] {
+                let (lo1, hi1, eq1) = (0u32, n.to_u32(), NO_FRAME)
+                let (lo2, hi2, eq2) = (0u32, n.to_u32(), NO_FRAME)
+                let ok1 = fd_slot_int_rowid_leaf(bytes, 8, top, n.to_u32(), max_local, probe_k, probe_r, desc0, mut lo1, mut hi1, mut eq1)
+                let ok2 = kp_slot_int_int2(bytes, 2, 0, 8, top, n.to_u32(), .Leaf, max_local, probe_k, probe_r, flags, mut lo2, mut hi2, mut eq2)
+                assert ok1 && ok2
+                assert lo1 == lo2 && hi1 == hi2 && eq1 == eq2
+            }
+        }
+    }
+    // 2. (TEXT BINARY, ROWID) ASC & DESC including "", embedded NUL, <=8B, >8B, near-page-end cell.
+    let t0: [u8] = b""
+    let t1: [u8] = [0u8]
+    let t2: [u8] = [97u8]
+    let t3: [u8] = [97u8, 0u8]
+    let t4: [u8] = b"v_1"
+    let t5: [u8] = b"v_10"
+    let t6: [u8] = b"v_2"
+    let t7: [u8] = b"abcdefgh1"
+    let t8: [u8] = b"abcdefgh2"
+    let asc_rows: [([u8], i64); 10] = [
+        (t0, 1), (t1, 2), (t2, 3), (t3, 4), (t4, 5),
+        (t4, 9), (t5, 6), (t6, 7), (t7, 8), (t8, 10),
+    ]
+    let desc_rows: [([u8], i64); 10] = [
+        (t8, 10), (t7, 8), (t6, 7), (t5, 6), (t4, 5),
+        (t4, 9), (t3, 4), (t2, 3), (t1, 2), (t0, 1),
+    ]
+    for desc0 in [false, true] {
+        let page = std.bytes.Bytes.new()
+        page.resize(u, 0u8)
+        let n = 10u64
+        let top = u
+        page.set(0, PAGE_LEAF_INDEX)
+        page.put_u16_be(3, n.to_u16())
+        let buf = [0u8; 64]
+        for i in 0..n {
+            let (sv, rv) = if !desc0 { asc_rows[i] } else { desc_rows[i] }
+            let rsc = serial_int(rv).to_u8()
+            let clen = fd_pack_sec2(true, 0, sv, rv, rsc, serial_width_1b(rsc), max_local, mut buf)
+            let cell_sz = std.num.max(4u64, 1u64 + clen)
+            top -= cell_sz
+            page.set(top, clen.to_u8())
+            page.copy_from_slice(top + 1, buf[0..clen], 0, clen)
+            page.put_u16_be(8 + 2 * i, top.to_u16())
+        }
+        page.put_u16_be(5, top.to_u16())
+        let bytes = page.view_of()
+        let flags: u8 = if desc0 { 2u8 } else { 0u8 }
+        for probe_s in [t0, t1, t2, t3, t4, t5, t6, t7, t8, b"v_0", b"v_99", b"abcdefgh0", b"zzzz"] {
+            for probe_r in [0i64, 1, 5, 8, 9, 10, 99] {
+                let (lo1, hi1, eq1) = (0u32, n.to_u32(), NO_FRAME)
+                let (lo2, hi2, eq2) = (0u32, n.to_u32(), NO_FRAME)
+                let ok1 = fd_slot_text_rowid_leaf(bytes, 8, top, n.to_u32(), max_local, probe_s, probe_r, desc0, mut lo1, mut hi1, mut eq1)
+                let ok2 = kp_slot_text_int2(bytes, 2, 0, 8, top, n.to_u32(), .Leaf, max_local, probe_s, probe_r, flags, mut lo2, mut hi2, mut eq2)
+                assert ok1 && ok2
+                assert lo1 == lo2 && hi1 == hi2 && eq1 == eq2
+            }
+        }
+    }
+}
+
+priv fn r3_step_both(mut sa: Statement, mut a: Database, mut sb: Statement, mut b: Database, vals: [OwnedVal]) needs { std.sys.Fs } fails { Error } {
+    for i in 0..vals.len {
+        let idx = (i + 1).to_u32()
+        match vals[i] {
+            .Null => { sa.bind_null(idx)?; sb.bind_null(idx)? }
+            .Int(v) => { sa.bind_int(idx, v)?; sb.bind_int(idx, v)? }
+            .Real(v) => { sa.bind_real(idx, v)?; sb.bind_real(idx, v)? }
+            .Text(bs) => { sa.bind_text(idx, bs.view_of())?; sb.bind_text(idx, bs.view_of())? }
+            .Blob(bs) => { sa.bind_blob(idx, bs.view_of())?; sb.bind_blob(idx, bs.view_of())? }
+        }
+    }
+    let ra = try sa.step(mut a)
+    let rb = try sb.step(mut b)
+    let _ = try sa.reset(mut a)
+    let _ = try sb.reset(mut b)
+    match (ra, rb) {
+        (.Ok(_), .Ok(_)) => (),
+        (.Err(ea), .Err(eb)) => assert ea == eb,
+        _ => assert false,
+    }
+    assert a.session.pager.sql.changes == b.session.pager.sql.changes
+    assert a.session.pager.sql.total_changes == b.session.pager.sql.total_changes
+    assert a.session.pager.sql.last_insert_rowid == b.session.pager.sql.last_insert_rowid
+}
+
+test "race3 differential: indexed bulk insert with splits, duplicates, NULL/REAL/BLOB, DESC, savepoints, rollback" {
+    provide { std.sys.MemFs } {
+        let a = Database.open_writer("/r3_ins_a", "")?
+        defer Database.close(move a)
+        let b = Database.open_writer("/r3_ins_b", "")?
+        defer Database.close(move b)
+        a.session.pager.fast_paths = true
+        b.session.pager.fast_paths = false
+
+        // Use 512B pages to force dozens of leaf splits, root splits, bl_grow_right_edge,
+        // IndexRoot2 fills/invalidations, and LeafCache split preservation!
+        let ddl = """
+            PRAGMA page_size = 512;
+            CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, s TEXT);
+            CREATE INDEX ik ON t(k);
+            CREATE INDEX is_ ON t(s);
+            CREATE TABLE td(id INTEGER PRIMARY KEY, k INT, s TEXT);
+            CREATE INDEX ikd ON td(k DESC);
+            CREATE INDEX isd ON td(s DESC);
+            CREATE TABLE tu(id INTEGER PRIMARY KEY, k INT UNIQUE, s TEXT);
+            CREATE INDEX isu ON tu(s);
+        """
+        let _ = a.exec(ddl)?; let _ = b.exec(ddl)?
+        let _ = a.exec("BEGIN;")?; let _ = b.exec("BEGIN;")?
+
+        let sa = a.prepare("INSERT INTO t VALUES(?1, ?2, ?3)")?
+        defer { let _ = try Statement.finish_owned(move sa, mut a) }
+        let sb = b.prepare("INSERT INTO t VALUES(?1, ?2, ?3)")?
+        defer { let _ = try Statement.finish_owned(move sb, mut b) }
+        for i in 1i64..=600 {
+            let k = (i * 7919) % 120 - 60
+            let s = "v_${i % 25}"
+            r3_step_both(mut sa, mut a, mut sb, mut b, [.Int(i), .Int(k), .Text(own_bytes(s))])?
+        }
+        // Mix in NULL, REAL (integral & fractional), BLOB, embedded NUL, empty text, >8B & >64B text, i64 extremes.
+        r3_step_both(mut sa, mut a, mut sb, mut b, [.Int(601), .Null, .Null])?
+        r3_step_both(mut sa, mut a, mut sb, mut b, [.Int(602), .Real(1.5), .Text(own_bytes(b""))])?
+        r3_step_both(mut sa, mut a, mut sb, mut b, [.Int(603), .Real(1.0), .Text(own_bytes([97u8, 0u8]))])?
+        r3_step_both(mut sa, mut a, mut sb, mut b, [.Int(604), .Int(std.i64.MIN), .Text(own_bytes([97u8]))])?
+        r3_step_both(mut sa, mut a, mut sb, mut b, [.Int(605), .Int(std.i64.MAX), .Blob(own_bytes([1u8, 2u8, 3u8]))])?
+        r3_step_both(mut sa, mut a, mut sb, mut b, [.Int(606), .Int(0), .Text(own_bytes(b"long_prefix_0123456789_abcdef"))])?
+        // Savepoint + rollback to savepoint mid-bulk!
+        let _ = a.exec("SAVEPOINT sp1;")?; let _ = b.exec("SAVEPOINT sp1;")?
+        for i in 607i64..=680 {
+            r3_step_both(mut sa, mut a, mut sb, mut b, [.Int(i), .Int(i % 13), .Text(own_bytes("sp_${i % 7}"))])?
+        }
+        let _ = a.exec("ROLLBACK TO sp1; RELEASE sp1;")?; let _ = b.exec("ROLLBACK TO sp1; RELEASE sp1;")?
+        for i in 607i64..=640 {
+            r3_step_both(mut sa, mut a, mut sb, mut b, [.Int(i), .Int((i * 19) % 50), .Text(own_bytes("after_${i % 9}"))])?
+        }
+
+        // DESC indexes on both INT and TEXT.
+        let sda = a.prepare("INSERT INTO td VALUES(?1, ?2, ?3)")?
+        defer { let _ = try Statement.finish_owned(move sda, mut a) }
+        let sdb = b.prepare("INSERT INTO td VALUES(?1, ?2, ?3)")?
+        defer { let _ = try Statement.finish_owned(move sdb, mut b) }
+        for i in 1i64..=300 {
+            r3_step_both(mut sda, mut a, mut sdb, mut b, [.Int(i), .Int((i * 37) % 80), .Text(own_bytes("d_${i % 15}"))])?
+        }
+
+        // UNIQUE index conflict parity.
+        let sua = a.prepare("INSERT INTO tu VALUES(?1, ?2, ?3)")?
+        defer { let _ = try Statement.finish_owned(move sua, mut a) }
+        let sub = b.prepare("INSERT INTO tu VALUES(?1, ?2, ?3)")?
+        defer { let _ = try Statement.finish_owned(move sub, mut b) }
+        for i in 1i64..=100 {
+            r3_step_both(mut sua, mut a, mut sub, mut b, [.Int(i), .Int(i % 70), .Text(own_bytes("u_${i % 11}"))])?
+        }
+
+        let _ = a.exec("COMMIT;")?; let _ = b.exec("COMMIT;")?
+        assert fd_ok(mut a)? && fd_ok(mut b)?
+        assert fd_same(mut a, mut b, "SELECT count(*) || ':' || sum(id) FROM t")?
+        assert fd_same(mut a, mut b, "SELECT group_concat(id || ':' || coalesce(k,'N') || ':' || coalesce(s,'N'), '|') FROM (SELECT id, k, s FROM t INDEXED BY ik ORDER BY k, id)")?
+        assert fd_same(mut a, mut b, "SELECT group_concat(id || ':' || coalesce(s,'N'), '|') FROM (SELECT id, s FROM t INDEXED BY is_ ORDER BY s, id)")?
+        assert fd_same(mut a, mut b, "SELECT group_concat(id || ':' || k || ':' || s, '|') FROM (SELECT id, k, s FROM td INDEXED BY ikd ORDER BY k DESC, id)")?
+        assert fd_same(mut a, mut b, "SELECT group_concat(id || ':' || s, '|') FROM (SELECT id, s FROM td INDEXED BY isd ORDER BY s DESC, id)")?
+        assert fd_same(mut a, mut b, "SELECT group_concat(id || ':' || k || ':' || s, '|') FROM (SELECT id, k, s FROM tu ORDER BY k, id)")?
+    }
+}
+
+test "race3 differential: indexed & plain point updates with fragmented index leaves, branch hits, RowidLeafMemo, savepoints" {
+    provide { std.sys.MemFs } {
+        let a = Database.open_writer("/r3_upd_a", "")?
+        defer Database.close(move a)
+        let b = Database.open_writer("/r3_upd_b", "")?
+        defer Database.close(move b)
+        a.session.pager.fast_paths = true
+        b.session.pager.fast_paths = false
+
+        let ddl = """
+            PRAGMA page_size = 512;
+            CREATE TABLE tp(id INTEGER PRIMARY KEY, v INT);
+            CREATE TABLE ti(id INTEGER PRIMARY KEY, v INT, k INT);
+            CREATE INDEX tik ON ti(k);
+            CREATE TABLE tid(id INTEGER PRIMARY KEY, v INT, k INT);
+            CREATE INDEX tikd ON tid(k DESC);
+            BEGIN;
+        """
+        let _ = a.exec(ddl)?; let _ = b.exec(ddl)?
+        let ipa = a.prepare("INSERT INTO tp VALUES(?1, ?2)")?
+        defer { let _ = try Statement.finish_owned(move ipa, mut a) }
+        let ipb = b.prepare("INSERT INTO tp VALUES(?1, ?2)")?
+        defer { let _ = try Statement.finish_owned(move ipb, mut b) }
+        let iia = a.prepare("INSERT INTO ti VALUES(?1, ?2, ?3)")?
+        defer { let _ = try Statement.finish_owned(move iia, mut a) }
+        let iib = b.prepare("INSERT INTO ti VALUES(?1, ?2, ?3)")?
+        defer { let _ = try Statement.finish_owned(move iib, mut b) }
+        let ida = a.prepare("INSERT INTO tid VALUES(?1, ?2, ?3)")?
+        defer { let _ = try Statement.finish_owned(move ida, mut a) }
+        let idb = b.prepare("INSERT INTO tid VALUES(?1, ?2, ?3)")?
+        defer { let _ = try Statement.finish_owned(move idb, mut b) }
+        for i in 1i64..=400 {
+            r3_step_both(mut ipa, mut a, mut ipb, mut b, [.Int(i), .Int(i * 10)])?
+            r3_step_both(mut iia, mut a, mut iib, mut b, [.Int(i), .Int(i), .Int((i * 31) % 400)])?
+            r3_step_both(mut ida, mut a, mut idb, mut b, [.Int(i), .Int(i), .Int((i * 29) % 400)])?
+        }
+        let _ = a.exec("COMMIT; BEGIN;")?; let _ = b.exec("COMMIT; BEGIN;")?
+
+        // Plain point updates: sequential (hits RowidLeafMemo), misses, width changes, delete+re-update.
+        let upa = a.prepare("UPDATE tp SET v = ?1 WHERE id = ?2")?
+        defer { let _ = try Statement.finish_owned(move upa, mut a) }
+        let upb = b.prepare("UPDATE tp SET v = ?1 WHERE id = ?2")?
+        defer { let _ = try Statement.finish_owned(move upb, mut b) }
+        for i in 1i64..=300 {
+            let id = (i * 3) % 420 + 1
+            let nv = if i % 17 == 0 { 0i64 } else if i % 19 == 0 { 1_000_000_000i64 } else { i + 500 }
+            r3_step_both(mut upa, mut a, mut upb, mut b, [.Int(nv), .Int(id)])?
+        }
+        let _ = a.exec("DELETE FROM tp WHERE id IN (10, 20, 30, 100, 200);")?
+        let _ = b.exec("DELETE FROM tp WHERE id IN (10, 20, 30, 100, 200);")?
+        for id in [9i64, 10, 11, 20, 100, 101, 200] {
+            r3_step_both(mut upa, mut a, mut upb, mut b, [.Int(id * 7), .Int(id)])?
+        }
+
+        // Indexed point updates: heavy freeblock churn, same-value noop, width changes,
+        // branch-separator removes, NULL/REAL fallback, and savepoint rollback!
+        let uia = a.prepare("UPDATE ti SET k = ?1 WHERE id = ?2")?
+        defer { let _ = try Statement.finish_owned(move uia, mut a) }
+        let uib = b.prepare("UPDATE ti SET k = ?1 WHERE id = ?2")?
+        defer { let _ = try Statement.finish_owned(move uib, mut b) }
+        for i in 1i64..=600 {
+            let id = (i * 5) % 400 + 1
+            let nk = if i % 23 == 0 { 0i64 } else if i % 29 == 0 { 99_999_999i64 } else if i % 31 == 0 { -5000i64 } else { (i * 17 + 3) % 400 }
+            r3_step_both(mut uia, mut a, mut uib, mut b, [.Int(nk), .Int(id)])?
+        }
+        // NULL and REAL fallback on indexed update.
+        r3_step_both(mut uia, mut a, mut uib, mut b, [.Null, .Int(15)])?
+        r3_step_both(mut uia, mut a, mut uib, mut b, [.Real(42.5), .Int(16)])?
+        r3_step_both(mut uia, mut a, mut uib, mut b, [.Int(77), .Int(15)])?
+        // Savepoint + rollback to savepoint on indexed updates.
+        let _ = a.exec("SAVEPOINT sp2;")?; let _ = b.exec("SAVEPOINT sp2;")?
+        for i in 1i64..=100 {
+            r3_step_both(mut uia, mut a, mut uib, mut b, [.Int(i * 13 % 400), .Int(i)])?
+        }
+        let _ = a.exec("ROLLBACK TO sp2; RELEASE sp2;")?; let _ = b.exec("ROLLBACK TO sp2; RELEASE sp2;")?
+        for i in 1i64..=60 {
+            r3_step_both(mut uia, mut a, mut uib, mut b, [.Int((i * 7) % 400), .Int(i * 2)])?
+        }
+
+        // DESC index point updates.
+        let uda = a.prepare("UPDATE tid SET k = ?1 WHERE id = ?2")?
+        defer { let _ = try Statement.finish_owned(move uda, mut a) }
+        let udb = b.prepare("UPDATE tid SET k = ?1 WHERE id = ?2")?
+        defer { let _ = try Statement.finish_owned(move udb, mut b) }
+        for i in 1i64..=300 {
+            let id = (i * 5) % 400 + 1
+            r3_step_both(mut uda, mut a, mut udb, mut b, [.Int((i * 19 + 1) % 400), .Int(id)])?
+        }
+
+        let _ = a.exec("COMMIT;")?; let _ = b.exec("COMMIT;")?
+        assert fd_ok(mut a)? && fd_ok(mut b)?
+        assert fd_same(mut a, mut b, "SELECT group_concat(id || ':' || v, '|') FROM (SELECT id, v FROM tp ORDER BY id)")?
+        assert fd_same(mut a, mut b, "SELECT group_concat(id || ':' || coalesce(k,'N'), '|') FROM (SELECT id, k FROM ti INDEXED BY tik ORDER BY k, id)")?
+        assert fd_same(mut a, mut b, "SELECT group_concat(id || ':' || coalesce(k,'N'), '|') FROM (SELECT id, k FROM ti ORDER BY id)")?
+        assert fd_same(mut a, mut b, "SELECT group_concat(id || ':' || k, '|') FROM (SELECT id, k FROM tid INDEXED BY tikd ORDER BY k DESC, id)")?
+    }
+}

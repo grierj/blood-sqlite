@@ -976,13 +976,17 @@ priv fn fd_move_int_cell(mut p: Pager, leaf: PageId, ticket: Ticket, node: Node,
 }
 
 /// For a non-NULL unique key the leading column identifies its row.
-/// Composite integer keys use all three terms, including rowid. Check
-/// the entire local record before removing the cell.
-/// An overflow or a different encoding uses the ordinary certified lookup.
+/// 2-term `(INT/TEXT_BINARY, ROWID)` and 3-term composite integer keys use
+/// cached index leaf descent. Check the entire local record before removing
+/// the cell. An overflow or a different encoding uses ordinary certified lookup.
 priv fn fd_remove_index(mut p: Pager, t: Table, sec: TreeSpec, old: [u8], mut tmp: TreeWork) -> Option<Ticket> needs { std.sys.Fs } fails { Error } {
     let prefix = sec.unique is .Terms(1) && old.len > 2 && old[1] != 0
-    if prefix || (fd_int_order(sec) && fd_int_key(old) is .Some) {
-        let terms = if prefix { 1u32 } else { 3u32 }
+    let two_term = !prefix && sec.order.len() == 2 && tr_order_is_prefix(sec, 2) &&
+        sec.order[1].direction is .Asc && old.len >= 3 && old[0] == 3 &&
+        old[1] < 128 && kp_is_int(old[2].to_u64()) &&
+        (kp_is_int(old[1].to_u64()) || (kp_is_text(old[1].to_u64()) && sec.order[0].coll is .Binary))
+    if prefix || two_term || (fd_int_order(sec) && fd_int_key(old) is .Some) {
+        let terms = if prefix { 1u32 } else if two_term { 2u32 } else { 3u32 }
         let (hit, n, ticket) = fd_find_record_fast(mut p, sec, old, terms, mut tmp)?
         if hit && n.kind is .IndexLeaf && !tmp.path.is_empty() {
             let st = tmp.path[tmp.path.len() - 1]
@@ -993,6 +997,235 @@ priv fn fd_remove_index(mut p: Pager, t: Table, sec: TreeSpec, old: [u8], mut tm
         }
     }
     remove_certified(mut p, t, sec, old, mut tmp)?
+}
+
+/// Out-of-line apply helper for `fast_update_int_sec1` when `old_val != new_val`:
+/// patches the primary leaf in place, removes `old_sec` using `IndexRoot2` +
+/// `LeafCache` (`known_free` + `fb_hint16`), inserts `new_sec` via fragmented-leaf
+/// fast insert, and updates active integer class histograms when `child_tracked`.
+@inline(never) @overflow(wrap)
+priv fn fd_update_int_sec1_apply(mut s: Session, epoch: Epoch, before: Epoch,
+                                 table: TableId, t: Table, sec: TreeSpec, set_col: u32,
+                                 id: i64, leaf: PageId, cticket: Ticket, keep_free: Option<u32>,
+                                 patch_off: u64, patch_w: u64, old_val: i64, new_val: i64,
+                                 new_ty: u64, child_tracked: bool) needs { std.sys.Fs } fails { Error } {
+    let rid_sc = serial_int(id).to_u8()
+    let rid_w = serial_width_1b(rid_sc)
+    let k_sc = new_ty.to_u8()
+    let old_buf = [0u8; 20]
+    let new_buf = [0u8; 20]
+    old_buf[0] = 3u8; old_buf[1] = k_sc; old_buf[2] = rid_sc
+    new_buf[0] = 3u8; new_buf[1] = k_sc; new_buf[2] = rid_sc
+    let p_old = if patch_w != 0u64 { fd_put_int_slice(mut old_buf, 3u64, old_val, patch_w) } else { 3u64 }
+    let p_new = if patch_w != 0u64 { fd_put_int_slice(mut new_buf, 3u64, new_val, patch_w) } else { 3u64 }
+    let old_len = if rid_w != 0u64 { fd_put_int_slice(mut old_buf, p_old, id, rid_w) } else { p_old }
+    let new_len = if rid_w != 0u64 { fd_put_int_slice(mut new_buf, p_new, id, rid_w) } else { p_new }
+    let old_sec = old_buf[0..old_len]
+    let new_sec = new_buf[0..new_len]
+    let was_virtual = fast_is_virtual(s.pager)
+    errdefer { if s.pager.mutation != before { s.pager.phase = .Poisoned } }
+    s.insert.mark = .None
+    // 1. Patch primary row in place (preserving RowidLeafMemo).
+    if patch_w != 0u64 {
+        let fs = private_known_slot(s.pager, leaf, cticket)
+        let nt_opt: Option<Ticket> = if fs >= 0i64 {
+            .Some(fd_replace_int_slot(mut s.pager, leaf, fs.to_u64(), cticket, patch_off, new_val, patch_w)?)
+        } else {
+            let buf = [0u8; 8]
+            if fd_put_int_slice(mut buf, 0u64, new_val, patch_w) != patch_w { fail Error.Corrupt }
+            fd_replace_page_slow(mut s.pager, leaf, cticket, patch_off.to_u32(), buf[0..patch_w])?
+        }
+        fd_lc_finish_same_keys(mut s.tree, leaf, nt_opt, was_virtual, keep_free, s.pager.mutation)
+    }
+    // 2. Remove old secondary key (using IndexRoot2 + LeafCache + known_free + fb_hint16).
+    let flags: u8 = if sec.order[0].direction is .Desc { 2u8 } else { 0u8 }
+    let g = s.pager.pool.geometry
+    let rem_mut = s.pager.mutation
+    let rem_free = LC_NO_FREE
+    let rem_done = false
+    if fd_find_index_leaf_free(mut s.pager, sec, false, old_val, b"", flags, .Rowid(id), mut s.tree, mut rem_free)? is .Some((rhit, rn, rticket)) {
+        if rhit && (rn.kind is .IndexLeaf) && !s.tree.path.is_empty() {
+            let rst = s.tree.path[s.tree.path.len() - 1]
+            if fd_index_cell(s.pager, rticket, rst.page, rn, rst.child, old_sec) is .Some((rcell, _)) {
+                require_edit(s.pager)?
+                let stored = (rcell.end - rcell.begin).to_u64()
+                let new_free: Option<u32> = .None
+                let fp: Option<FreePlan> = .None
+                let fb_link = 0u32
+                let fb_had_known = rem_free != LC_NO_FREE
+                let fb_had_hints = false
+                let fb_seed = [0u16; 16]
+                let fb_seeded = false
+                let ok_check: Result<bool, Error> = try {
+                    let page = slot_bytes(s.pager.pool, rticket.slot)
+                    if fb_had_known {
+                        let hints = tr_lc_fb_view(s.tree, rst.page)
+                        fb_had_hints = hints.len == LC_FB_LANES
+                        fp = slab_check_remove_known(page, rst.page, g, sec, rn, rst.child,
+                                                     rcell.begin.to_u64(), stored, rem_free, hints, mut fb_link)?
+                        if fp is .Some {
+                            let (low, width) = (page_header_off(rst.page.raw), ne_width(rn.kind))
+                            new_free = .Some((if rn.count == 1u32 { g.usable - low - width } else { rem_free.to_u64() + stored + 2u64 }).to_u32())
+                        }
+                    } else {
+                        fp = slab_check_remove_uncached(page, rst.page, g, sec, rn, rst.child,
+                                                        rcell.begin.to_u64(), stored, mut new_free, mut fb_seed, mut fb_seeded)?
+                    }
+                    true
+                }
+                if ok_check is .Ok(true) && fp is .Some(plan_r) {
+                    s.tree.pending_replace = .None
+                    let next_rt = tr_remove_slab_next(mut s.pager, rst.page, rticket, rn, rst.child, plan_r)?
+                    if !was_virtual && s.tree.lc_mutation == rem_mut {
+                        fd_lc_finish(mut s.tree, rst.page, .Some(next_rt), false, new_free, s.pager.mutation)
+                        if fb_had_known && fb_had_hints {
+                            tr_lc_fb_apply(mut s.tree, rst.page, g.usable, rn.count.to_u64(), plan_r, fb_link)
+                        } else if !fb_had_known && fb_seeded {
+                            tr_lc_fb_seed(mut s.tree, rst.page, fb_seed, g.usable, plan_r)
+                        }
+                    }
+                    rem_done = true
+                }
+            }
+        }
+    }
+    if !rem_done {
+        let removed = remove_certified(mut s.pager, t, sec, old_sec, mut s.tree)?
+        if !was_virtual && removed is .Some(rt) && s.tree.lc_mutation == rem_mut {
+            tr_lc_update(mut s.tree, rt.tag.page, rt, false, 0, s.pager.mutation)
+        }
+    }
+    // 3. Insert new secondary key (using IndexRoot2 + LeafCache + fragmented-leaf fast path).
+    let add_mut = s.pager.mutation
+    let add_free = LC_NO_FREE
+    let (ihit, inode, iticket) = match fd_find_index_leaf_free(mut s.pager, sec, false, new_val, b"", flags, .Rowid(id), mut s.tree, mut add_free)? {
+        .Some(found) => found,
+        .None => tr_find_record(mut s.pager, sec, new_sec, 2u32, mut s.tree)?,
+    }
+    if ihit || s.tree.path.is_empty() { fail Error.Corrupt }
+    let ileaf = s.tree.path[s.tree.path.len() - 1].page
+    let added: Option<Ticket> = .None
+    let sec_local = fd_insert_index_landed_next(mut s.pager, sec, inode, iticket, new_sec, mut s.tree, mut added)?
+    if sec_local && !was_virtual && s.tree.lc_mutation == add_mut {
+        let cell_len = (if new_len < 0x80u64 { 1u64 } else { varint_len(new_len) }) + new_len
+        let nbyte = std.num.max(4u64, cell_len)
+        let next_free: Option<u32> = if add_free != LC_NO_FREE && add_free.to_u64() >= nbyte + 2u64 {
+            .Some((add_free.to_u64() - nbyte - 2u64).to_u32())
+        } else { .None }
+        fd_lc_finish(mut s.tree, ileaf, added, false, next_free, s.pager.mutation)
+    }
+    if child_tracked {
+        fd_account_int_change(mut s.facts, table, set_col, old_val, new_val)
+    }
+    fd_finish_nested(mut s, epoch, before, 1, 0)
+}
+
+/// Fast path for `UPDATE t SET k = ?1 WHERE id = ?2` on a rowid table with one
+/// non-unique 1-column integer secondary index (no CHECKs, FKs, or triggers).
+/// Handles both untracked and active-histogram tracked tables, keeping the
+/// probe/no-op frame tiny and delegating mutations to `fd_update_int_sec1_apply`.
+@overflow(wrap)
+priv fn fast_update_int_sec1(mut s: Session, epoch: Epoch, before: Epoch,
+                             fast: FastUpdateChecked, t: Table, rules: Rules, primary: TreeSpec,
+                             sec: TreeSpec, id: i64, values: [OwnedVal], child_tracked: bool) -> Option<bool> needs { std.sys.Fs } fails { Error } {
+    let sets = fast.sets.view_of()
+    let set = sets[0]
+    let f = set.field.to_u64()
+    let ncols = primary.slots.len()
+    let fsec = fast.secondaries[0]
+    if ncols > 32u64 || f >= ncols || fsec.ncols != 1u8 || fsec.unique_terms != 0u32 || fsec.cols[0] != set.col {
+        return .None
+    }
+    if !(sec.order.len() == 2u64 && tr_order_is_prefix(sec, 2u32) && sec.order[1].direction is .Asc) { return .None }
+    let aff = t.cols[set.col].affinity
+    if aff is .Text || aff is .Real { return .None }
+    let sec_max = tr_index_max_local(s.pager.pool.geometry)
+    if sec_max < 20u64 { return .None }
+    let hit = empty_rowid_hit()
+    let .Some(cticket) = tr_rowid_lookup_update(mut s.pager, primary, id, mut s.tree, mut hit)? else {
+        fd_finish(mut s, epoch, before, 0)
+        return .Some(true)
+    }
+    if hit.has_overflow { return .None }
+    let off = hit.off.to_u64()
+    let total = hit.total
+    let leaf = hit.leaf
+    // kind: 0 = fallback, 1 = reject, 2 = noop, 3 = same-type replace
+    let (kind, patch_off, patch_w, old_val, new_val, new_ty) = (0u64, 0u64, 0u64, 0i64, 0i64, 0u64)
+    {
+        let page = slot_bytes(s.pager.pool, cticket.slot)
+        if off > page.len || total > page.len - off { fail Error.Corrupt }
+        if total != 0u64 && page[off] >= 1u8 && page[off] < 0x80u8 {
+            let hdr_len = page[off].to_u64()
+            if hdr_len > total { fail Error.Corrupt }
+            let sf = match set.rhs { .Arith(src_f, _, _) => src_f.to_u64(), _ => f }
+            let (body, col, f_ty, f_off, sf_ty, sf_off) = (hdr_len, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let all_small = for k in 1u64..hdr_len {
+                let b = page[off + k].to_u64()
+                if b >= 0x80u64 { break false }
+                if b == 10u64 || b == 11u64 { fail Error.Unsupported }
+                let w = fd_small_serial_len(b)
+                if w > total - body { fail Error.Corrupt }
+                if col == f { f_ty = b; f_off = body }
+                if col == sf { sf_ty = b; sf_off = body }
+                body += w
+                col += 1u64
+            } else { true }
+            if all_small {
+                if body != total { fail Error.Corrupt }
+                if col != ncols { kind = 1u64 } else if serial_is_int(f_ty) {
+                    let (got, nv) = (false, 0i64)
+                    match set.rhs {
+                        .Value(v) => match v {
+                            .Slot(n) => if n.to_u64() < values.len {
+                                if values[n] is .Int(iv) { got = true; nv = iv }
+                            }
+                            .Int(iv) => { got = true; nv = iv }
+                            _ => (),
+                        }
+                        .Arith(_, op, kv) => {
+                            if serial_is_int(sf_ty) {
+                                if fd_integer(kv, values) is .Some(.Some(bv)) {
+                                    let av = fd_int_be(page, off + sf_off, sf_ty)
+                                    let r = if op == OP_ADD { add_i(av, bv) } else if op == OP_SUB { sub_i(av, bv) } else { mul_i(av, bv) }
+                                    if r is .Some(iv) { got = true; nv = iv }
+                                }
+                            }
+                        }
+                    }
+                    if got {
+                        let nt = serial_int(nv)
+                        if rules.strict.len() != 0 && !strict_admits(rules.strict[set.col], nt) {
+                            kind = 1u64
+                        } else if nt == f_ty {
+                            let ov = fd_int_be(page, off + f_off, f_ty)
+                            if ov == nv {
+                                kind = 2u64
+                            } else if !child_tracked || (s.facts.current is .Active) {
+                                kind = 3u64
+                                patch_off = off + f_off
+                                patch_w = tr_int_width(nt)
+                                old_val = ov
+                                new_val = nv
+                                new_ty = nt
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if kind == 0u64 { return .None }
+    if kind == 1u64 { return .Some(false) }
+    if kind == 2u64 {
+        s.insert.mark = .None
+        fd_finish_nested(mut s, epoch, before, 1, 0)
+        return .Some(true)
+    }
+    let keep_free: Option<u32> = if hit.has_free { .Some(hit.free_bytes) } else { .None }
+    fd_update_int_sec1_apply(mut s, epoch, before, fast.table, t, sec, set.col, id, leaf, cticket,
+                             keep_free, patch_off, patch_w, old_val, new_val, new_ty, child_tracked)?
+    .Some(true)
 }
 
 /// An active histogram already belongs to this transaction. For a single
@@ -1033,13 +1266,6 @@ priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8],
         if sec.partial is .Some || (!s.facts.trusted && !mu_coverage_exact(cat, s.pager, s.facts, sec)) { return false }
         if tr_index_max_local(s.pager.pool.geometry) == 0 { return false }
     }
-    let none_sets: [FastSet; 0] = []
-    let audit_tracked = fast.trig.active && fd_tracked(s.facts, fast.trig.target, none_sets, true)
-    defer {
-        if s.work.key_buf.bytes.len() != 0 { s.work.key_buf.bytes.clear() }
-        if s.work.val_buf.bytes.len() != 0 { s.work.val_buf.bytes.clear() }
-        if s.exec.decode.bytes.len() != 0 { s.exec.decode.bytes.clear() }
-    }
     s.rules.schema_used = true
     let .Some(key_opt) = fd_integer(fast.key, values) else { return false }
     let before = s.pager.mutation
@@ -1047,8 +1273,22 @@ priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8],
         fd_finish(mut s, epoch, before, 0)
         return true
     }
+    if fast.nchecks == 0u8 && !fast.general_checks && fast.nfks == 0u8 &&
+       !fast.trig.active && sets.len == 1u64 && fast.secondaries.len() == 1u64 {
+        let sec0 = cat.trees[fast.secondaries[0].tree.raw]
+        if fast_update_int_sec1(mut s, epoch, before, fast, t, rules, primary, sec0, id, values, child_tracked)? is .Some(done) {
+            return done
+        }
+    }
+    let none_sets: [FastSet; 0] = []
+    let audit_tracked = fast.trig.active && fd_tracked(s.facts, fast.trig.target, none_sets, true)
+    defer {
+        if s.work.key_buf.bytes.len() != 0 { s.work.key_buf.bytes.clear() }
+        if s.work.val_buf.bytes.len() != 0 { s.work.val_buf.bytes.clear() }
+        if s.exec.decode.bytes.len() != 0 { s.exec.decode.bytes.clear() }
+    }
     let hit = empty_rowid_hit()
-    let .Some(cticket) = tr_rowid_lookup(mut s.pager, primary, id, mut s.tree, mut hit)? else {
+    let .Some(cticket) = tr_rowid_lookup_update(mut s.pager, primary, id, mut s.tree, mut hit)? else {
         fd_finish(mut s, epoch, before, 0)
         return true
     }
@@ -1245,7 +1485,7 @@ priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8],
                 if fd_put_int_slice(mut buf, 0, v, width) != width { fail Error.Corrupt }
                 fd_replace_page_slow(mut s.pager, leaf, live_ct, at.to_u32(), buf[0..width])?
             }
-            fd_lc_finish(mut s.tree, leaf, nt, was_virtual, keep_free, s.pager.mutation)
+            fd_lc_finish_same_keys(mut s.tree, leaf, nt, was_virtual, keep_free, s.pager.mutation)
         }
     } else if !(plan is .Spliced) {
         s.tree.out.ops.clear()
@@ -1263,7 +1503,7 @@ priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8],
             patch_page(mut s.pager, move w, .Program(s.tree.out.ops.view_of(), s.tree.out.bytes.view_of()))?
             if !was_virtual {
                 match tr_ticket_after_patch(s.pager, ws, wt, wi) {
-                    .Some(nt) => tr_lc_update(mut s.tree, leaf, nt, hit.has_free, hit.free_bytes, s.pager.mutation),
+                    .Some(nt) => tr_lc_update_same_keys(mut s.tree, leaf, nt, hit.has_free, hit.free_bytes, s.pager.mutation),
                     .None => tr_lc_drop(mut s.tree, leaf, s.pager.mutation),
                 }
             }
@@ -1277,7 +1517,7 @@ priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8],
         if diff_opt is .Some((first, last)) {
             let next = s.insert.record.bytes.view_of()
             let nt = fd_replace_page(mut s.pager, leaf, live_ct, (off + first).to_u32(), next[first..(last + 1)])?
-            fd_lc_finish(mut s.tree, leaf, nt, was_virtual, keep_free, s.pager.mutation)
+            fd_lc_finish_same_keys(mut s.tree, leaf, nt, was_virtual, keep_free, s.pager.mutation)
         }
     } else {
         let payload = s.insert.record.bytes.view_of()
@@ -1285,7 +1525,7 @@ priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8],
         if tr_local_leaf_swap(mut s.pager, primary, leaf, live_ct, node, slot,
                               hit.begin.to_u64(), (hit.end - hit.begin).to_u64(),
                               id, payload, mut s.tree, mut next_t)? {
-            fd_lc_finish(mut s.tree, leaf, next_t, was_virtual, .None, s.pager.mutation)
+            fd_lc_finish_same_keys(mut s.tree, leaf, next_t, was_virtual, .None, s.pager.mutation)
         } else {
             audit_edge_ok = false
             u_land = .None

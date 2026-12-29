@@ -244,14 +244,21 @@ priv fn encode_node(group: Neighborhood, part: u32, kind: NodeKind, usable: u32,
     std.bytes.store_u16_be_slice(mut dst, 5u64, (if top == 65536u64 { 0u64 } else { top }).to_u16())
 }
 
-/// Encode and install one part at a page through the write barrier.
-priv fn bl_write(mut p: Pager, id: PageId, kind: NodeKind, site: NodeSite, group: Neighborhood, part: u32, mut out: Encoded) needs { std.sys.Fs } fails { Error } {
+/// Encode and install one part at a page through the write barrier, returning its refreshed ticket.
+priv fn bl_write_ticket(mut p: Pager, id: PageId, kind: NodeKind, site: NodeSite, group: Neighborhood, part: u32, mut out: Encoded) -> Option<Ticket> needs { std.sys.Fs } fails { Error } {
     let g = p.pool.geometry
     encode_node(group, part, kind, g.usable.to_u32(), site, mut out)?
     materialize_first(mut p)?
     let permit = permit_page(p, id, .Existing)?
     let w = writable(mut p, move permit)?
+    let (ws, wt, wi) = (w.frame.slot, w.frame.tag, w.frame.incarnation)
     patch_page(mut p, move w, .Replace(bl_low(site).to_u32(), out.bytes.view_of()))?
+    tr_ticket_after_patch(p, ws, wt, wi)
+}
+
+/// Encode and install one part at a page through the write barrier.
+priv fn bl_write(mut p: Pager, id: PageId, kind: NodeKind, site: NodeSite, group: Neighborhood, part: u32, mut out: Encoded) needs { std.sys.Fs } fails { Error } {
+    let _ = bl_write_ticket(mut p, id, kind, site, group, part, mut out)?
 }
 
 priv fn bl_single(mut nb: Neighborhood) {
@@ -290,9 +297,13 @@ priv fn bl_divider(src: Neighborhood, t: u64, kind: NodeKind, page: PageId, mut 
 
 /// A strictly ascending table append never changes a left sibling or
 /// moves its overflow chains. Only the new leaf and its ancestors change.
-priv fn bl_grow_right(mut p: Pager, spec: TreeSpec, edge: RightEdge, id: i64, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+/// Returns `.Some(edge)` (and populates the 8-byte leaf header in `image`)
+/// when the parent accepted the divider locally without splitting.
+priv fn bl_grow_right_edge(mut p: Pager, spec: TreeSpec, edge: RightEdge, id: i64, mut image: std.bytes.Bytes, mut tmp: TreeWork) -> Option<RightEdge> needs { std.sys.Fs } fails { Error } {
     let .Some(fence) = edge.last else { fail Error.Corrupt }
     if tmp.path.len() < 2 { fail Error.Corrupt }
+    let lc_keep = !fast_is_virtual(p) && tmp.lc_gen != 0u32 && tmp.lc_mutation == p.mutation &&
+        tmp.lc_levels == p.edits.levels.len() && header(p).freelist_trunk == 0u32
     let depth = tmp.path.len() - 2
     let parent = tmp.path[depth]
     let grant = allocate_page(mut p, .Node(spec.id))?
@@ -301,7 +312,9 @@ priv fn bl_grow_right(mut p: Pager, spec: TreeSpec, edge: RightEdge, id: i64, mu
     nb_clear(mut tmp.group)
     nb_push(mut tmp.group, tmp.cell.view_of(), .None, .Some(id))?
     bl_single(mut tmp.group)
-    bl_write(mut p, page, .TableLeaf, .Child, tmp.group, 0, mut tmp.out)?
+    let leaf_t = bl_write_ticket(mut p, page, .TableLeaf, .Child, tmp.group, 0, mut tmp.out)?
+    let cell_sz = std.num.max(4u64, tmp.cell.len())
+    let top = p.pool.geometry.usable - cell_sz
     let ticket = fetch(mut p, parent.page, .Current, .Seek)?
     let bytes = page_view(p, ticket)?
     let n = tr_head(bytes, parent.page, p.pool.geometry, spec)?
@@ -317,13 +330,31 @@ priv fn bl_grow_right(mut p: Pager, spec: TreeSpec, edge: RightEdge, id: i64, mu
         let permit = permit_page(p, parent.page, .Existing)?
         let w = writable(mut p, move permit)?
         patch_page(mut p, move w, .Program(tmp.out.ops.view_of(), tmp.out.bytes.view_of()))?
-        return
+        if lc_keep {
+            tr_lc_drop(mut tmp, page, p.mutation)
+            tr_lc_drop(mut tmp, parent.page, p.mutation)
+        }
+        let top_w = if top == MAX_PAGE_SIZE { 0u64 } else { top }
+        let hdr = [PAGE_LEAF_TABLE, 0u8, 0u8, 0u8, 1u8, ((top_w >> 8) & 0xff).to_u8(), (top_w & 0xff).to_u8(), 0u8]
+        image.clear()
+        image.push_bytes(hdr)
+        let live_t: Option<Ticket> = match leaf_t {
+            .Some(lt) => if tr_ticket_live(p, lt, page) { .Some(lt) } else { .None },
+            .None => .None,
+        }
+        return .Some(RightEdge { page, initial: 1, count: 1, last: .Some(id), revision: p.mutation, ticket: live_t })
     }
     nb_clear(mut tmp.group)
     let _ = nb_load(mut p, spec, parent.page, mut tmp.group, mut tmp.check)?
     nb_push(mut tmp.group, tmp.divider.view_range(4, tmp.divider.len()), .Some(edge.page), .Some(fence))?
     tmp.group.right = .Some(page)
     balance(mut p, spec, depth.to_u32(), .None, mut tmp)?
+    .None
+}
+
+priv fn bl_grow_right(mut p: Pager, spec: TreeSpec, edge: RightEdge, id: i64, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let scratch = std.bytes.Bytes.new()
+    let _ = bl_grow_right_edge(mut p, spec, edge, id, mut scratch, mut tmp)?
 }
 
 /// Bottom-up repair from tmp.path[level], whose logical content is in tmp.group.
@@ -358,9 +389,22 @@ priv fn bl_pass(mut p: Pager, spec: TreeSpec, level: u64, mut tmp: TreeWork) nee
     if level >= tmp.path.len() { fail Error.Corrupt }
     let d = level
     let kind = bl_kind(mut p, tmp.path[d].page)?
+    // Track a simple 1-level overflow split when freelist_trunk == 0 so we can
+    // drop just (p0, p1, parent) from LeafCache instead of wiping all 256 slots.
+    let lc_keep = d > 0 && tmp.pending_replace is .None && !fast_is_virtual(p) &&
+        tmp.lc_gen != 0u32 && tmp.lc_mutation == p.mutation &&
+        tmp.lc_levels == p.edits.levels.len() && header(p).freelist_trunk == 0u32
+    let (split_done, split_p0, split_p1) = (false, PageId { raw: 0 }, PageId { raw: 0 })
     loop {
         if d == 0 {
+            let root_fits = lc_keep && split_done && (!bl_branch(kind) || tmp.group.cells.len() != 0) &&
+                bl_used(tmp.group, kind) <= node_capacity(kind, u, .Root(spec.root))?
             bl_root(mut p, spec, kind, mut tmp)?
+            if root_fits {
+                tr_lc_drop(mut tmp, split_p0, p.mutation)
+                tr_lc_drop(mut tmp, split_p1, p.mutation)
+                tr_lc_drop(mut tmp, spec.root, p.mutation)
+            }
             return
         }
         let cap = node_capacity(kind, u, .Child)?
@@ -368,8 +412,17 @@ priv fn bl_pass(mut p: Pager, spec: TreeSpec, level: u64, mut tmp: TreeWork) nee
         let settled = used <= cap && tmp.group.cells.len() != 0 && (cap - used) * 3 <= cap * 2
         if settled {
             bl_single(mut tmp.group)
-            bl_write(mut p, tmp.path[d].page, kind, .Child, tmp.group, 0, mut tmp.out)?
-            let .Some(pd) = tmp.pending_replace else { return }
+            let target_pg = tmp.path[d].page
+            bl_write(mut p, target_pg, kind, .Child, tmp.group, 0, mut tmp.out)?
+            let .Some(pd) = tmp.pending_replace else {
+                if lc_keep && split_done {
+                    tr_lc_drop(mut tmp, split_p0, p.mutation)
+                    tr_lc_drop(mut tmp, split_p1, p.mutation)
+                    tr_lc_drop(mut tmp, target_pg, p.mutation)
+                }
+                return
+            }
+            lc_keep = false
             let up = pd.depth.to_u64()
             if up >= d { fail Error.Corrupt }
             d = up
@@ -378,9 +431,17 @@ priv fn bl_pass(mut p: Pager, spec: TreeSpec, level: u64, mut tmp: TreeWork) nee
         }
         if used > cap && tmp.pending_replace is .None {
             if bl_split_overflow(mut p, spec, d, kind, mut tmp)? is .Some(parent) {
+                if lc_keep && !split_done && tmp.gather.pages.len() == 2 {
+                    split_done = true
+                    split_p0 = tmp.gather.pages[0]
+                    split_p1 = tmp.gather.pages[1]
+                } else {
+                    lc_keep = false
+                }
                 kind = parent; d -= 1; continue
             }
         }
+        lc_keep = false
         match bl_neighbors(mut p, spec, d, kind, mut tmp)? {
             .Some(parent) => {
                 kind = parent

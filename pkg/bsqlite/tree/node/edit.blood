@@ -1056,7 +1056,7 @@ priv fn slab_append_leaf(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u6
 }
 
 /// Insert one cell into an unfragmented gap at `at`, shifting the directory tail.
-@overflow(wrap)
+@inline @overflow(wrap)
 priv fn slab_insert_gap(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u64,
                    at: u64, width: u64, count: u64, slot: u64, cell_len: u64, src: CellSrc, data: [u8]) fails { Error } {
     if usable > MAX_PAGE_SIZE || low > usable || width > usable - low || count >= 0xffff || slot > count ||
@@ -1071,8 +1071,34 @@ priv fn slab_insert_gap(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u64
     let dst = b.slice_mut(base, base + usable)
     slab_write_cell_slice(mut dst, at, src, data, cell_len)
     std.bytes.store_u16_be_slice(mut dst, ptr, at.to_u16())
-    std.bytes.store_u16_be_slice(mut dst, low + 3u64, (count + 1u64).to_u16())
-    std.bytes.store_u16_be_slice(mut dst, low + 5u64, (if at == MAX_PAGE_SIZE { 0u64 } else { at }).to_u16())
+    // `nbyte >= 4` and `at <= usable - nbyte <= MAX_PAGE_SIZE - 4`, so `at` fits in `u16` and is never 65536.
+    std.bytes.store_u32_be_slice(mut dst, low + 3u64, (((count + 1u64) << 16u64) | at).to_u32())
+}
+
+/// Specialized gap insert for a local `IndexLeaf` cell (`width == 8`, `cell_len` already computed).
+@inline(always) @overflow(wrap)
+priv fn slab_insert_index_gap(mut b: std.bytes.Bytes, low: u64, usable: u64,
+                              at: u64, count: u64, slot: u64, cell_len: u64, nbyte: u64, payload: [u8]) fails { Error } {
+    let plen = payload.len()
+    if usable > MAX_PAGE_SIZE || low > usable || usable - low < 8u64 || count >= 0xffffu64 || slot > count ||
+       plen == 0u64 || plen > usable || usable > b.len() || nbyte < 4u64 || cell_len > nbyte ||
+       nbyte > usable || at > usable - nbyte || low + 8u64 + (count << 1u64) + 2u64 > at {
+        fail Error.Corrupt
+    }
+    let ptr = low + 8u64 + (slot << 1u64)
+    if slot < count { b.copy_within(ptr + 2u64, ptr, (count - slot) << 1u64) }
+    let dst = b.slice_mut(0u64, usable)
+    if plen < 0x80u64 {
+        dst[at] = plen.to_u8()
+        copy_bytes_exact(mut dst[(at + 1u64)..(at + 1u64 + plen)], payload)
+    } else {
+        let p1 = slice_put_varint(mut dst, at, plen)
+        copy_bytes_exact(mut dst[p1..(p1 + plen)], payload)
+    }
+    let k = cell_len
+    while k < 4u64 { dst[at + k] = 0u8; k += 1u64 }
+    std.bytes.store_u16_be_slice(mut dst, ptr, at.to_u16())
+    std.bytes.store_u32_be_slice(mut dst, low + 3u64, (((count + 1u64) << 16u64) | at).to_u32())
 }
 
 @inline(always) @overflow(wrap)

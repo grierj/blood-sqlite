@@ -95,6 +95,38 @@ priv fn tr_tag_eq(a: Tag, b: Tag) -> bool {
         _ => false,
     }
 }
+priv const IR2_MAX_SLOTS: u64 = 4
+
+/// Flat cached separator array for a 2-term `(INT, ROWID)` or `(TEXT BINARY, ROWID)`
+/// index root branch. Valid while `gen == TreeWork.lc_gen` and the frame at `slot`
+/// still carries `(inc, content, root)`.
+priv struct IndexRoot2 {
+    priv root: u32, priv slot: u32, priv gen: u32, priv right: u32,
+    priv inc: u64, priv content: u64, priv flags: u8, priv kind: u8,
+    priv keys: Vec<i64>, priv rowids: Vec<i64>, priv kids: Vec<u32>,
+    priv offs: Vec<u32>, priv bytes: std.bytes.Bytes,
+}
+
+/// Heap-backed index root separator caches kept off `TreeWork`'s inline footprint.
+priv struct IndexRootBank {
+    priv ir1_keys: Vec<i64>, priv ir1_kids: Vec<u32>, priv ir1_offs: Vec<u32>, priv ir1_bytes: std.bytes.Bytes,
+    priv ir2: Vec<IndexRoot2>,
+}
+
+priv fn index_root2_new() -> IndexRoot2 {
+    IndexRoot2 {
+        root: 0, slot: 0, gen: 0, right: 0, inc: 0, content: 0, flags: 0, kind: 0,
+        keys: [], rowids: [], kids: [], offs: [], bytes: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn index_root_bank_new() -> IndexRootBank {
+    IndexRootBank {
+        ir1_keys: [], ir1_kids: [], ir1_offs: [], ir1_bytes: std.bytes.Bytes.new(),
+        ir2: [],
+    }
+}
+
 /// Reusable mutation scratch. cell holds the staged stored cell of the change in
 /// flight (no child prefix), independent of out, which receives node images
 /// and local edit programs.
@@ -110,7 +142,9 @@ priv struct TreeWork {
     priv rt2_inc: u64, priv rt2_content: u64, priv rt2_keys: Vec<i64>, priv rt2_kids: Vec<u32>,
     priv ir_root: u32, priv ir_slot: u32, priv ir_gen: u32, priv ir_right: u32,
     priv ir_inc: u64, priv ir_content: u64, priv ir_flags: u8, priv ir_kind: u8,
-    priv ir_keys: Vec<i64>, priv ir_kids: Vec<u32>, priv ir_offs: Vec<u32>, priv ir_bytes: std.bytes.Bytes,
+    priv ir_bank: Vec<IndexRootBank>,
+    priv rl_root: u32, priv rl_page: u32, priv rl_slot: u32, priv rl_gen: u32,
+    priv rl_inc: u64, priv rl_content: u64, priv rl_lo: i64, priv rl_hi: i64,
 }
 
 /// One row to store. id is the table rowid (or the rowid a .Rowid slot asks for);
@@ -149,7 +183,9 @@ priv fn tree_work() -> TreeWork {
         rt2_inc: 0, rt2_content: 0, rt2_keys: [], rt2_kids: [],
         ir_root: 0, ir_slot: 0, ir_gen: 0, ir_right: 0,
         ir_inc: 0, ir_content: 0, ir_flags: 0, ir_kind: 0,
-        ir_keys: [], ir_kids: [], ir_offs: [], ir_bytes: std.bytes.Bytes.new(),
+        ir_bank: [],
+        rl_root: 0, rl_page: 0, rl_slot: 0, rl_gen: 0,
+        rl_inc: 0, rl_content: 0, rl_lo: 0, rl_hi: 0,
     }
 }
 

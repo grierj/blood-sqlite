@@ -1160,7 +1160,8 @@ priv fn fd_insert_index_landed(mut p: Pager, spec: TreeSpec, node: Node, ticket:
 }
 
 /// Append `s.insert.record.bytes` at the right edge of `primary`.
-/// Returns `.Some(next)` when the append stayed on the same leaf without splitting.
+/// Returns `.Some(next)` when the append stayed on the same leaf or grew a fresh
+/// right leaf without splitting the parent.
 @inline
 priv fn fd_append_rowid(mut s: Session, table: TableId, epoch: Epoch, primary: TreeSpec,
                    edge: RightEdge, id: i64) -> Option<RightEdge> needs { std.sys.Fs } fails { Error } {
@@ -1172,9 +1173,9 @@ priv fn fd_append_rowid(mut s: Session, table: TableId, epoch: Epoch, primary: T
             .Some(next)
         }
         .None => {
-            let fresh = tr_right(mut s.pager, primary, mut s.insert.image, mut s.tree)?
-            if tr_append(mut s.pager, primary, fresh, id, payload, mut s.insert.image, mut s.tree)? is .Some(open) {
-                tr_flush_right(mut s.pager, open, s.insert.image)?
+            if tr_append_split(mut s.pager, primary, id, payload, mut s.insert.image, mut s.tree)? is .Some(next) {
+                s.insert.mark = .Some(fast_mark(s, table, epoch, next))
+                return .Some(next)
             }
             .None
         }

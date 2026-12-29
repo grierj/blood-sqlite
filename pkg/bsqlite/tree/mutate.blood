@@ -179,7 +179,7 @@ priv fn tr_edit_slow(mut p: Pager, at: PageId, ticket: Option<Ticket>, op: SlabO
     out
 }
 
-@overflow(wrap)
+@inline @overflow(wrap)
 priv fn tr_append_now_in_place(mut p: Pager, mut edge: RightEdge, id: i64, payload: [u8], mut image: std.bytes.Bytes, mut tmp: TreeWork) -> bool needs { std.sys.Fs } fails { Error } {
     if edge.revision != p.mutation || (edge.last is .Some(k) && id <= k) { fail .Corrupt }
     let usable = p.pool.geometry.usable
@@ -187,9 +187,12 @@ priv fn tr_append_now_in_place(mut p: Pager, mut edge: RightEdge, id: i64, paylo
     let ilen = image.len()
     let have_full = ilen >= usable
     if usable < 35 || usable > MAX_PAGE_SIZE || edge.count > 32768 || total == 0 || total > usable - 35 || (!have_full && ilen != 8) { fail .Corrupt }
-    let cell_len = cell_src_len(.Leaf(id), payload)
-    let nbyte = std.num.max(4, cell_len)
-    let gap = 8 + 2 * edge.count.to_u64()
+    let tv = if total < 0x80u64 { 1u64 } else { varint_len(total) }
+    let id_u = id.to_u64()
+    let iv = if id_u < 0x80u64 { 1u64 } else if id_u < 0x4000u64 { 2u64 } else if id_u < 0x20_0000u64 { 3u64 } else { varint_len(id_u) }
+    let cell_len = tv + iv + total
+    let nbyte = std.num.max(4u64, cell_len)
+    let gap = 8 + (edge.count.to_u64() << 1)
     // 8-byte leaf header: bytes 1..=2 = freeblock head, 5..=6 = content top, 7 = fragmented bytes.
     let hdr8 = std.bytes.load_u64_be(image.view_of(), 0)
     let raw_top = (hdr8 >> 8) & 0xffff
@@ -231,6 +234,26 @@ priv fn tr_append_now_in_place(mut p: Pager, mut edge: RightEdge, id: i64, paylo
 priv fn tr_append_now(mut p: Pager, edge: RightEdge, id: i64, payload: [u8], mut image: std.bytes.Bytes, mut tmp: TreeWork) -> Option<RightEdge> needs { std.sys.Fs } fails { Error } {
     let cur = edge
     if tr_append_now_in_place(mut p, mut cur, id, payload, mut image, mut tmp)? { .Some(cur) } else { .None }
+}
+
+/// Handle a full rightmost table leaf directly without copying a 4 KiB page image
+/// or retrying `ne_insert_image`. Returns `.Some(next_edge)` when `bl_grow_right_edge`
+/// installs a fresh right leaf without splitting the parent.
+@cold
+priv fn tr_append_split(mut p: Pager, spec: TreeSpec, id: i64, payload: [u8], mut image: std.bytes.Bytes, mut tmp: TreeWork) -> Option<RightEdge> needs { std.sys.Fs } fails { Error } {
+    let fresh = tr_right_lazy(mut p, spec, mut image, mut tmp)?
+    let depth = tmp.path.len() - 1
+    if depth >= 2 || (depth == 1 && tmp.path[0].child >= 3) {
+        if fresh.revision != p.mutation || (fresh.last is .Some(k) && id <= k) { fail Error.Corrupt }
+        cell_body(.TableLeaf, .Some(id), payload, .None, p.pool.geometry.usable, mut tmp.cell)?
+        errdefer { p.phase = .Poisoned }
+        return bl_grow_right_edge(mut p, spec, fresh, id, mut image, mut tmp)?
+    }
+    let full = tr_right(mut p, spec, mut image, mut tmp)?
+    if tr_append(mut p, spec, full, id, payload, mut image, mut tmp)? is .Some(open) {
+        tr_flush_right(mut p, open, image)?
+    }
+    .None
 }
 
 /// Only local cells reach this path. On a full rightmost child the old
@@ -942,7 +965,95 @@ priv fn tr_local_leaf(mut p: Pager, spec: TreeSpec, at: PageId, t: Ticket, n: No
 /// Maximum wholly local payload size on an index/WITHOUT ROWID B-tree page.
 @inline(always)
 priv fn tr_index_max_local(g: Geometry) -> u64 {
+    if g.usable == 4096u64 && g.size == 4096u64 { return 1002u64 }
     if valid_geometry(g) { (g.usable - 12) * 64 / 255 - 23 } else { 0u64 }
+}
+
+/// Direct single-pass freeblock-or-gap insert on a private fragmented `IndexLeaf`
+/// (`head != 0`), matching SQLite's `allocateSpace` / `pageFindSlot` exactly without
+/// staging `tmp.cell`, `permit_page`, `writable_known`, or a second freeblock walk.
+@overflow(wrap)
+priv fn tr_local_index_add_frag(mut p: Pager, at: PageId, t: Ticket, sidx: u64,
+                                low: u64, usable: u64, count: u64, content: u64,
+                                head: u64, frags: u64, slot: u64, cell_len: u64, nbyte: u64,
+                                payload: [u8], mut out_ticket: Option<Ticket>) -> bool fails { Error } {
+    if usable > MAX_PAGE_SIZE || low + 8u64 > usable || count >= 0xffffu64 || slot > count || nbyte > usable {
+        return false
+    }
+    let gap = low + 8u64 + (count << 1u64)
+    if content < gap || content > usable || frags > MAX_FRAG_BYTES { return false }
+    // kind: 0 = no direct fit (defrag/split), 1 = gap, 2 = unlink freeblock, 3 = shrink freeblock
+    let (kind, pos, w_pos, w_val, new_frags) = (0u8, 0u64, 0u64, 0u64, 0u64)
+    {
+        let page = slot_bytes(p.pool, t.slot)
+        if usable > page.len { fail Error.Corrupt }
+        let max_pc = usable - nbyte
+        let max_seen = usable >> 2u64
+        if gap + 2u64 <= content {
+            let link = low + 1u64
+            let pc = head
+            let prev = low + 1u64
+            let seen = 0u64
+            while pc != 0u64 && pc <= max_pc {
+                if pc <= prev || pc + 4u64 > usable { return false }
+                let (after, size) = ne_fb_pair(page, pc)
+                if size < 4u64 || size > usable - pc { return false }
+                if after != 0u64 && (after < pc + size || after + 4u64 > usable) { return false }
+                seen += 1u64
+                if seen > max_seen { return false }
+                if size >= nbyte {
+                    let x = size - nbyte
+                    if x < 4u64 {
+                        if frags <= MAX_FRAG_FAST && pc > gap {
+                            kind = 2u8; pos = pc; w_pos = link; w_val = after; new_frags = frags + x
+                        }
+                    } else {
+                        let p_at = pc + x
+                        if p_at <= max_pc && p_at > gap {
+                            kind = 3u8; pos = p_at; w_pos = pc; w_val = (after << 16u64) | x
+                        }
+                    }
+                    break
+                }
+                link = pc; prev = pc; pc = after
+            }
+            if kind == 0u8 && pc > max_pc && pc + 4u64 > usable { return false }
+        }
+        if kind == 0u8 && nbyte <= content && gap + 2u64 <= content - nbyte {
+            kind = 1u8
+            pos = content - nbyte
+        }
+    }
+    if kind == 0u8 { return false }
+    errdefer { p.phase = .Poisoned }
+    let stamp = tr_stamp_private(mut p, at)?
+    let ptr = low + 8u64 + (slot << 1u64)
+    if slot < count { p.pool.slabs[sidx].copy_within(ptr + 2u64, ptr, (count - slot) << 1u64) }
+    let dst = p.pool.slabs[sidx].slice_mut(0u64, usable)
+    if kind == 1u8 {
+        std.bytes.store_u32_be_slice(mut dst, low + 3u64, (((count + 1u64) << 16u64) | pos).to_u32())
+    } else {
+        if kind == 2u8 {
+            std.bytes.store_u16_be_slice(mut dst, w_pos, w_val.to_u16())
+            dst[low + 7u64] = new_frags.to_u8()
+        } else {
+            std.bytes.store_u32_be_slice(mut dst, w_pos, w_val.to_u32())
+        }
+        std.bytes.store_u16_be_slice(mut dst, low + 3u64, (count + 1u64).to_u16())
+    }
+    let plen = payload.len()
+    if plen < 0x80u64 {
+        dst[pos] = plen.to_u8()
+        copy_bytes_exact(mut dst[(pos + 1u64)..(pos + 1u64 + plen)], payload)
+    } else {
+        let p1 = slice_put_varint(mut dst, pos, plen)
+        copy_bytes_exact(mut dst[p1..(p1 + plen)], payload)
+    }
+    let k = cell_len
+    while k < 4u64 { dst[pos + k] = 0u8; k += 1u64 }
+    std.bytes.store_u16_be_slice(mut dst, ptr, pos.to_u16())
+    out_ticket = .Some(commit_private_slot(mut p, sidx, t, stamp)?)
+    true
 }
 
 /// Fast local insert into an `IndexLeaf` for a wholly local payload, writing the
@@ -956,7 +1067,8 @@ priv fn tr_local_index_add_next(mut p: Pager, spec: TreeSpec, at: PageId, t: Tic
     if !(n.kind is .IndexLeaf) || payload.len == 0 || payload.len > max_local || slot > n.count {
         fail Error.Corrupt
     }
-    let cell_len = varint_len(payload.len) + payload.len
+    let plen = payload.len()
+    let cell_len = (if plen < 0x80u64 { 1u64 } else { varint_len(plen) }) + plen
     let nbyte = std.num.max(4u64, cell_len)
     let low = page_header_off(at.raw)
     let count = n.count.to_u64()
@@ -968,7 +1080,7 @@ priv fn tr_local_index_add_next(mut p: Pager, spec: TreeSpec, at: PageId, t: Tic
         (std.bytes.load_u16_be(page, low + 1).to_u64(), page[low + 7])
     }
     if head == 0 {
-        let gap = low + 8 + 2 * count
+        let gap = low + 8 + (count << 1)
         if content <= usable && nbyte <= content && gap + 2 <= content - nbyte && count < 0xffff {
             let pos = content - nbyte
             let fs = private_known_slot(p, at, t)
@@ -976,11 +1088,18 @@ priv fn tr_local_index_add_next(mut p: Pager, spec: TreeSpec, at: PageId, t: Tic
                 errdefer { p.phase = .Poisoned }
                 let sidx = fs.to_u64()
                 let stamp = tr_stamp_private(mut p, at)?
-                slab_insert_gap(mut p.pool.slabs[sidx], 0u64, low, usable, pos, 8u64, count, slot.to_u64(), cell_len, .Index, payload)?
+                slab_insert_index_gap(mut p.pool.slabs[sidx], low, usable, pos, count, slot.to_u64(), cell_len, nbyte, payload)?
                 out_ticket = .Some(commit_private_slot(mut p, sidx, t, stamp)?)
             } else {
                 out_ticket = .Some(tr_edit_slow(mut p, at, .Some(t), .InsertGap(pos, 8, count, slot.to_u64(), cell_len, .Index), payload)?)
             }
+            return true
+        }
+    } else {
+        let fs = private_known_slot(p, at, t)
+        if fs >= 0i64 && tr_local_index_add_frag(mut p, at, t, fs.to_u64(), low, usable, count, content,
+                                                 head, frags.to_u64(), slot.to_u64(), cell_len, nbyte,
+                                                 payload, mut out_ticket)? {
             return true
         }
     }

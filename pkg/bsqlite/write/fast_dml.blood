@@ -488,7 +488,7 @@ priv fn fd_route(mut s: Session, fast: FastDml, prog: Program, values: [OwnedVal
 /// Ordinary DML copies each distinct text or blob binding into the query's
 /// literal arena (resolve_operands) and fails ResourceLimit past
 /// MAX_BUFFERED_RECORD, even when no row matches; so does the fast plan.
-@inline
+@inline(always)
 priv fn fd_within_arena(q: Query, values: [OwnedVal]) -> bool {
     let total = q.lits.len()
     if total > MAX_BUFFERED_RECORD { return false }
@@ -530,7 +530,12 @@ priv fn fd_ready_table(s: Session, table: TableId, shape: TableShape, checks: Ch
 priv fn fd_ready_kind(s: Session, table: TableId, shape: TableShape) -> bool {
     if !fd_ready_table(s, table, shape, .Allow) { return false }
     let .Some(cat) = s.catalog else { return false }
-    !needs_events(cat, s.rules, table)
+    if cat.objects is .Some(objs) {
+        if objs.triggers.len() != 0 || (s.rules.foreign_keys && objs.references.len() != 0) {
+            return !needs_events(cat, s.rules, table)
+        }
+    }
+    true
 }
 
 @inline
@@ -1086,19 +1091,28 @@ priv fn fd_lc_finish(mut tmp: TreeWork, leaf: PageId, next_t: Option<Ticket>, wa
     }
 }
 
-/// Rewrite the row `id`: .Some(0) when there is none, .None (nothing written)
-/// for ordinary DML. One descent lands on the leaf slot; an equal-size record
-/// overwrites just its changed bytes, any other size swaps the cell in place
-/// on the same leaf, or rebalances the leaf as change_cell does.
-priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, values: [OwnedVal], lits: [u8], tracked: bool) -> Option<i64> needs { std.sys.Fs } fails { Error } {
-    let .Some(cat) = s.catalog else { return .None }
-    let t = cat.schema.tables[table.raw]
-    let rules = cat.tables[table.raw]
-    let primary = cat.trees[rules.primary.raw]
-    let hit = empty_rowid_hit()
-    let .Some(ticket) = tr_rowid_lookup(mut s.pager, primary, id, mut s.tree, mut hit)? else { return .Some(0) }
-    // An overflow chain must be retired with the cell: ordinary DML.
-    if hit.has_overflow { return .None }
+@inline
+priv fn fd_lc_finish_same_keys(mut tmp: TreeWork, leaf: PageId, next_t: Option<Ticket>, was_virtual: bool,
+                free: Option<u32>, mutation: Epoch) {
+    if was_virtual { return }
+    if leaf.raw == tmp.rt2_root { tmp.rt2_gen = 0u32 }
+    if leaf.raw == tmp.ir_root { tmp.ir_gen = 0u32 }
+    let (fv, fb) = match free { .Some(f) => (true, f), .None => (false, 0u32) }
+    match next_t {
+        .Some(nt) => tr_lc_update_same_keys(mut tmp, leaf, nt, fv, fb, mutation),
+        .None => tr_lc_drop(mut tmp, leaf, mutation),
+    }
+}
+
+/// Cold path of `fd_update_row`: handles width-changing integer updates
+/// (`kind == 4`, `shrink_patch`, `kind == 5`), multi-SET updates, tracked
+/// histograms, non-integer values, and B-tree rebalancing. Keeping this out of
+/// line keeps the hot lookup / no-op / same-width integer frame minimal.
+@inline(never)
+priv fn fd_update_row_slow(mut s: Session, table: TableId, t: Table, rules: Rules, primary: TreeSpec,
+                           sets: [FastSet], id: i64, values: [OwnedVal], lits: [u8], tracked: bool,
+                           mut hit: RowidHit, ticket: Ticket, was_virtual: bool,
+                           keep_free: Option<u32>) -> Option<i64> needs { std.sys.Fs } fails { Error } {
     let usable = s.pager.pool.geometry.usable
     let off = hit.off.to_u64()
     let total = hit.total
@@ -1106,17 +1120,13 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
     let leaf = hit.leaf
     let slot = hit.slot
     let node = hit.node
-    let was_virtual = s.pager.edits.live is .Some(lv) && lv.extent is .Virtual
-    let keep_free: Option<u32> = if hit.has_free { .Some(hit.free_bytes) } else { .None }
-    // Single-SET integer fast path: inline 1-byte header scan, zero Vec/FdPlan sret.
-    // kind: 0 = fallback, 1 = reject, 2 = noop, 3 = same-type replace, 4 = 0-width header replace, 5 = splice in record.bytes
     if !tracked && sets.len == 1 && ncols <= 32 {
         let set = sets[0]
         let f = set.field.to_u64()
         if f >= ncols { return .None }
         let aff = t.cols[set.col].affinity
         if !(aff is .Text) && !(aff is .Real) {
-            let (kind, patch_off, patch_w, patch_val, patch_ty) = (0u64, 0u64, 0u64, 0i64, 0u8)
+            let (kind, patch_off, patch_ty) = (0u64, 0u64, 0u8)
             let shrink_patch: Option<FastUpdate.IntShrinkPatch> = .None
             {
                 let page = slot_bytes(s.pager.pool, ticket.slot)
@@ -1163,14 +1173,7 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
                                 let nt = serial_int(nv)
                                 if rules.strict.len() != 0 && !strict_admits(rules.strict[set.col], nt) {
                                     kind = 1
-                                } else if nt == f_ty {
-                                    let nw = tr_int_width(nt)
-                                    if nw == 0 || fd_int_be(page, off + f_off, f_ty) == nv {
-                                        kind = 2
-                                    } else {
-                                        kind = 3; patch_off = off + f_off; patch_w = nw; patch_val = nv
-                                    }
-                                } else {
+                                } else if nt != f_ty {
                                     let ow = fd_small_serial_len(f_ty)
                                     let nw = tr_int_width(nt)
                                     if nw == ow && nw == 0 {
@@ -1229,20 +1232,6 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
                 }
             }
             if kind == 1 { return .None }
-            if kind == 2 { s.insert.mark = .None; return .Some(1) }
-            if kind == 3 {
-                s.insert.mark = .None
-                let fs = private_known_slot(s.pager, leaf, ticket)
-                let nt: Option<Ticket> = if fs >= 0i64 {
-                    .Some(fd_replace_int_slot(mut s.pager, leaf, fs.to_u64(), ticket, patch_off, patch_val, patch_w)?)
-                } else {
-                    s.tree.out.bytes.clear()
-                    tr_put_int(mut s.tree.out.bytes, patch_val, patch_w)
-                    fd_replace_page_slow(mut s.pager, leaf, ticket, patch_off.to_u32(), s.tree.out.bytes.view_of())?
-                }
-                fd_lc_finish(mut s.tree, leaf, nt, was_virtual, keep_free, s.pager.mutation)
-                return .Some(1)
-            }
             if kind == 4 {
                 s.insert.mark = .None
                 let fs = private_known_slot(s.pager, leaf, ticket)
@@ -1253,7 +1242,7 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
                     s.tree.out.bytes.push_byte(patch_ty)
                     fd_replace_page_slow(mut s.pager, leaf, ticket, patch_off.to_u32(), s.tree.out.bytes.view_of())?
                 }
-                fd_lc_finish(mut s.tree, leaf, nt, was_virtual, keep_free, s.pager.mutation)
+                fd_lc_finish_same_keys(mut s.tree, leaf, nt, was_virtual, keep_free, s.pager.mutation)
                 return .Some(1)
             }
             if shrink_patch is .Some(patch) {
@@ -1264,7 +1253,7 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
                     .Some(fb) => .Some(fb + delta),
                     .None => .None,
                 }
-                fd_lc_finish(mut s.tree, leaf, .Some(nt), was_virtual, next_free, s.pager.mutation)
+                fd_lc_finish_same_keys(mut s.tree, leaf, .Some(nt), was_virtual, next_free, s.pager.mutation)
                 return .Some(1)
             }
             if kind == 5 {
@@ -1281,11 +1270,16 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
                             set_proven_changed(mut s.pager, leaf, wv)
                         }
                     }
-                    fd_lc_finish(mut s.tree, leaf, next_t, was_virtual, .None, s.pager.mutation)
+                    fd_lc_finish_same_keys(mut s.tree, leaf, next_t, was_virtual, .None, s.pager.mutation)
                 } else {
+                    if hit.depth == NO_FRAME {
+                        let full_hit = empty_rowid_hit()
+                        if tr_rowid_lookup(mut s.pager, primary, id, mut s.tree, mut full_hit)? is .None { fail Error.Corrupt }
+                        hit = full_hit
+                    }
                     cell_body(.TableLeaf, .Some(id), payload, .None, usable, mut s.tree.cell)?
                     s.tree.pending_replace = .None
-                    tr_regroup(mut s.pager, primary, leaf, slot, .Some(id), mut s.tree)?
+                    tr_regroup(mut s.pager, primary, hit.leaf, hit.slot, .Some(id), mut s.tree)?
                     balance(mut s.pager, primary, hit.depth, .None, mut s.tree)?
                 }
                 return .Some(1)
@@ -1317,7 +1311,7 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
             }
             if !was_virtual {
                 match tr_ticket_after_patch(s.pager, ws, wt, wi) {
-                    .Some(nt) => tr_lc_update(mut s.tree, leaf, nt, hit.has_free, hit.free_bytes, s.pager.mutation),
+                    .Some(nt) => tr_lc_update_same_keys(mut s.tree, leaf, nt, hit.has_free, hit.free_bytes, s.pager.mutation),
                     .None => tr_lc_drop(mut s.tree, leaf, s.pager.mutation),
                 }
             }
@@ -1327,7 +1321,7 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
         // The cell keeps its extent: SQLite's equal-size overwrite.
         if fd_diff(record, next) is .Some((first, last)) {
             let nt = fd_replace_page(mut s.pager, leaf, ticket, (off + first).to_u32(), next[first..last + 1])?
-            fd_lc_finish(mut s.tree, leaf, nt, was_virtual, keep_free, s.pager.mutation)
+            fd_lc_finish_same_keys(mut s.tree, leaf, nt, was_virtual, keep_free, s.pager.mutation)
         }
     } else {
         let payload = s.insert.record.bytes.view_of()
@@ -1342,17 +1336,128 @@ priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, 
                     set_proven_changed(mut s.pager, leaf, wv)
                 }
             }
-            fd_lc_finish(mut s.tree, leaf, next_t, was_virtual, .None, s.pager.mutation)
+            fd_lc_finish_same_keys(mut s.tree, leaf, next_t, was_virtual, .None, s.pager.mutation)
         } else {
+            if hit.depth == NO_FRAME {
+                let full_hit = empty_rowid_hit()
+                if tr_rowid_lookup(mut s.pager, primary, id, mut s.tree, mut full_hit)? is .None { fail Error.Corrupt }
+                hit = full_hit
+            }
             cell_body(.TableLeaf, .Some(id), payload, .None, usable, mut s.tree.cell)?
             // change_cell's Replace: the leaf no longer holds the cell.
             s.tree.pending_replace = .None
-            tr_regroup(mut s.pager, primary, leaf, slot, .Some(id), mut s.tree)?
+            tr_regroup(mut s.pager, primary, hit.leaf, hit.slot, .Some(id), mut s.tree)?
             balance(mut s.pager, primary, hit.depth, .None, mut s.tree)?
         }
     }
     if tracked { fd_account(mut s.facts, table, sets, s.insert.cells.view_of(), mut s.insert.row) }
     .Some(1)
+}
+
+/// Rewrite the row `id`: .Some(0) when there is none, .None (nothing written)
+/// for ordinary DML. Hot path handles single-SET integer no-ops and same-type
+/// in-place overwrites with a minimal stack frame; all other cases delegate to
+/// `fd_update_row_slow`.
+priv fn fd_update_row(mut s: Session, table: TableId, sets: [FastSet], id: i64, values: [OwnedVal], lits: [u8], tracked: bool) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let .Some(cat) = s.catalog else { return .None }
+    let t = cat.schema.tables[table.raw]
+    let rules = cat.tables[table.raw]
+    let primary = cat.trees[rules.primary.raw]
+    let hit = empty_rowid_hit()
+    let .Some(ticket) = tr_rowid_lookup_update(mut s.pager, primary, id, mut s.tree, mut hit)? else { return .Some(0) }
+    // An overflow chain must be retired with the cell: ordinary DML.
+    if hit.has_overflow { return .None }
+    let off = hit.off.to_u64()
+    let total = hit.total
+    let ncols = primary.slots.len()
+    let leaf = hit.leaf
+    let was_virtual = fast_is_virtual(s.pager)
+    let keep_free: Option<u32> = if hit.has_free { .Some(hit.free_bytes) } else { .None }
+    // Single-SET integer hot path: inline 1-byte header scan, zero Vec/FdPlan sret.
+    // kind: 0 = fallback to slow, 1 = reject, 2 = noop, 3 = same-type replace
+    if !tracked && sets.len == 1 && ncols <= 32 {
+        let set = sets[0]
+        let f = set.field.to_u64()
+        if f >= ncols { return .None }
+        let aff = t.cols[set.col].affinity
+        if !(aff is .Text) && !(aff is .Real) {
+            let (kind, patch_off, patch_w, patch_val) = (0u64, 0u64, 0u64, 0i64)
+            {
+                let page = slot_bytes(s.pager.pool, ticket.slot)
+                if off > page.len || total > page.len - off { fail Error.Corrupt }
+                if total != 0 && page[off] >= 1 && page[off] < 0x80 {
+                    let hdr_len = page[off].to_u64()
+                    if hdr_len > total { fail Error.Corrupt }
+                    let sf = match set.rhs { .Arith(src_f, _, _) => src_f.to_u64(), _ => f }
+                    let (body, col, f_ty, f_off, sf_ty, sf_off) = (hdr_len, 0u64, 0u64, 0u64, 0u64, 0u64)
+                    let all_small = for k in 1..hdr_len {
+                        let b = page[off + k].to_u64()
+                        if b >= 0x80 { break false }
+                        if b == 10 || b == 11 { fail Error.Unsupported }
+                        let w = fd_small_serial_len(b)
+                        if w > total - body { fail Error.Corrupt }
+                        if col == f { f_ty = b; f_off = body }
+                        if col == sf { sf_ty = b; sf_off = body }
+                        body += w
+                        col += 1
+                    } else { true }
+                    if all_small {
+                        if body != total { fail Error.Corrupt }
+                        if col != ncols { kind = 1 } else {
+                            let (got, nv) = (false, 0i64)
+                            match set.rhs {
+                                .Value(v) => match v {
+                                    .Slot(n) => if n.to_u64() < values.len {
+                                        if values[n] is .Int(iv) { got = true; nv = iv }
+                                    }
+                                    .Int(iv) => { got = true; nv = iv }
+                                    _ => (),
+                                }
+                                .Arith(_, op, kv) => {
+                                    if serial_is_int(sf_ty) {
+                                        if fd_integer(kv, values) is .Some(.Some(bv)) {
+                                            let av = fd_int_be(page, off + sf_off, sf_ty)
+                                            let r = if op == OP_ADD { add_i(av, bv) } else if op == OP_SUB { sub_i(av, bv) } else { mul_i(av, bv) }
+                                            if r is .Some(iv) { got = true; nv = iv }
+                                        }
+                                    }
+                                }
+                            }
+                            if got {
+                                let nt = serial_int(nv)
+                                if rules.strict.len() != 0 && !strict_admits(rules.strict[set.col], nt) {
+                                    kind = 1
+                                } else if nt == f_ty {
+                                    let nw = tr_int_width(nt)
+                                    if nw == 0 || fd_int_be(page, off + f_off, f_ty) == nv {
+                                        kind = 2
+                                    } else {
+                                        kind = 3; patch_off = off + f_off; patch_w = nw; patch_val = nv
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if kind == 1 { return .None }
+            if kind == 2 { s.insert.mark = .None; return .Some(1) }
+            if kind == 3 {
+                s.insert.mark = .None
+                let fs = private_known_slot(s.pager, leaf, ticket)
+                let nt: Option<Ticket> = if fs >= 0i64 {
+                    .Some(fd_replace_int_slot(mut s.pager, leaf, fs.to_u64(), ticket, patch_off, patch_val, patch_w)?)
+                } else {
+                    s.tree.out.bytes.clear()
+                    tr_put_int(mut s.tree.out.bytes, patch_val, patch_w)
+                    fd_replace_page_slow(mut s.pager, leaf, ticket, patch_off.to_u32(), s.tree.out.bytes.view_of())?
+                }
+                fd_lc_finish_same_keys(mut s.tree, leaf, nt, was_virtual, keep_free, s.pager.mutation)
+                return .Some(1)
+            }
+        }
+    }
+    fd_update_row_slow(mut s, table, t, rules, primary, sets, id, values, lits, tracked, mut hit, ticket, was_virtual, keep_free)?
 }
 
 /// Move a rewritten row's tracked classes from its stored fields (row) to

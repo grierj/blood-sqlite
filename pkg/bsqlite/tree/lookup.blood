@@ -12,31 +12,31 @@ priv fn tr_rowid_path(mut p: Pager, spec: TreeSpec, target: i64, mut path: Vec<S
 }
 
 /// Checked table-node header (`TableLeaf` or `TableBranch`) for `tr_rowid_hit` / `tr_rowid_lookup`.
-@inline
+@inline @overflow(wrap)
 priv fn tr_table_head(page: [u8], id: PageId, g: Geometry, spec: TreeSpec) -> Node fails { Error } {
     let u = g.usable
-    if u > page.len { fail Error.Corrupt }
+    if u < MIN_USABLE_SIZE || u > MAX_PAGE_SIZE || u > page.len { fail Error.Corrupt }
     let h = if id.raw == 1 { DB_HEADER_LEN } else { 0u64 }
     if h + 8 > u { fail Error.Corrupt }
-    let mark = page[h]
+    let w = std.bytes.load_u64_be(page, h)
+    let mark = (w >> 56).to_u8()
     let (kind, first): (NodeKind, u64) = if mark == PAGE_LEAF_TABLE { (.TableLeaf, h + 8) }
         else if mark == PAGE_INTERIOR_TABLE { (.TableBranch, h + 12) }
         else { fail Error.Corrupt }
-    let count = std.bytes.load_u16_be(page, h + 3).to_u64()
-    let start = std.bytes.load_u16_be(page, h + 5).to_u64()
+    if first > u { fail Error.Corrupt }
+    let (count, start) = ((w >> 24) & 0xffff, (w >> 8) & 0xffff)
     let content = if start == 0 {
         if u != MAX_PAGE_SIZE { fail Error.Corrupt }
         MAX_PAGE_SIZE
     } else { start }
-    if content > u || first + count * 2 > content || count * 4 > u - content { fail Error.Corrupt }
-    let block = std.bytes.load_u16_be(page, h + 1).to_u64()
-    if page[h + 7] > 60 || (block != 0 && (block <= content || block + 4 > u)) { fail Error.Corrupt }
+    if content > u || first + (count << 1) > content || (count << 2) > u - content { fail Error.Corrupt }
+    let block = (w >> 40) & 0xffff
+    if (w & 0xff) > 60 || (block != 0 && (block <= content || block + 4 > u)) { fail Error.Corrupt }
     if count == 0 {
         let site: NodeSite = if spec.root == id { .Root(id) } else { .Child }
         if !count_ok(site, kind, 0) || ((kind is .TableBranch) && !(spec.kind is .Schema)) { fail Error.Corrupt }
     }
     let right: Option<PageId> = if kind is .TableLeaf { .None } else {
-        if h + 12 > u { fail Error.Corrupt }
         .Some(node_page_ref(g, id, std.bytes.load_u32_be(page, h + 8))?)
     }
     Node { kind, first: first.to_u32(), count: count.to_u32(), content: content.to_u32(), right, free_bytes: 0 }
@@ -70,6 +70,10 @@ priv fn tr_lc_sync_slow(p: Pager, mut tmp: TreeWork) {
     tmp.rt_gen = 0
     tmp.rt2_gen = 0
     tmp.ir_gen = 0
+    tmp.rl_gen = 0
+    if tmp.ir_bank.len() != 0 {
+        for slot in mut tmp.ir_bank[0].ir2 { slot.gen = 0u32 }
+    }
     tmp.lc_snap = p.snap.id
     tmp.lc_lease = p.lease.id
     tmp.lc_schema = p.schema_epoch
@@ -149,6 +153,40 @@ priv fn tr_lc_update(mut tmp: TreeWork, leaf: PageId, ticket: Ticket, free_valid
         if leaf.raw == tmp.rt_root && tmp.rt_content != ticket.content.raw { tmp.rt_gen = 0 }
         if leaf.raw == tmp.rt2_root && tmp.rt2_content != ticket.content.raw { tmp.rt2_gen = 0 }
         if leaf.raw == tmp.ir_root && tmp.ir_content != ticket.content.raw { tmp.ir_gen = 0 }
+        if leaf.raw == tmp.rl_page { tmp.rl_gen = 0 }
+        if tmp.ir_bank.len() != 0 {
+            for s in mut tmp.ir_bank[0].ir2 {
+                if s.root == leaf.raw && s.content != ticket.content.raw { s.gen = 0u32 }
+            }
+        }
+        tmp.lc_mutation = mutation
+    }
+}
+
+/// Update `leaf`'s cache slot after an in-place rowid-preserving UPDATE so the
+/// cached rowid leaf interval (`rl_*`) stays live at the new content stamp.
+@inline
+priv fn tr_lc_update_same_keys(mut tmp: TreeWork, leaf: PageId, ticket: Ticket, free_valid: bool, free_bytes: u32, mutation: Epoch) {
+    if tmp.lc_entries.len() == LC_SLOTS && tmp.lc_gen != 0 {
+        let idx = (leaf.raw & LC_MASK).to_u64()
+        let fb = if free_valid { free_bytes & LC_FREE_MASK } else { LC_NO_FREE }
+        tmp.lc_entries[idx] = LeafCache {
+            page: leaf.raw, gen: tmp.lc_gen, slot: ticket.slot.raw,
+            free_bytes: fb, incarnation: ticket.incarnation.raw, content: ticket.content.raw,
+        }
+        if leaf.raw == tmp.rt_root && tmp.rt_content != ticket.content.raw { tmp.rt_gen = 0 }
+        if leaf.raw == tmp.rt2_root && tmp.rt2_content != ticket.content.raw { tmp.rt2_gen = 0 }
+        if leaf.raw == tmp.ir_root && tmp.ir_content != ticket.content.raw { tmp.ir_gen = 0 }
+        if leaf.raw == tmp.rl_page && tmp.rl_gen == tmp.lc_gen {
+            tmp.rl_slot = ticket.slot.raw
+            tmp.rl_inc = ticket.incarnation.raw
+            tmp.rl_content = ticket.content.raw
+        }
+        if tmp.ir_bank.len() != 0 {
+            for s in mut tmp.ir_bank[0].ir2 {
+                if s.root == leaf.raw && s.content != ticket.content.raw { s.gen = 0u32 }
+            }
+        }
         tmp.lc_mutation = mutation
     }
 }
@@ -162,6 +200,12 @@ priv fn tr_lc_drop(mut tmp: TreeWork, leaf: PageId, mutation: Epoch) {
         if leaf.raw == tmp.rt_root { tmp.rt_gen = 0 }
         if leaf.raw == tmp.rt2_root { tmp.rt2_gen = 0 }
         if leaf.raw == tmp.ir_root { tmp.ir_gen = 0 }
+        if leaf.raw == tmp.rl_page { tmp.rl_gen = 0 }
+        if tmp.ir_bank.len() != 0 {
+            for s in mut tmp.ir_bank[0].ir2 {
+                if s.root == leaf.raw { s.gen = 0u32 }
+            }
+        }
         tmp.lc_mutation = mutation
     }
 }
@@ -323,12 +367,13 @@ priv fn tr_ir_fill_leaf1(p: Pager, id: PageId, slot: u32, g: Geometry, n: Node, 
     let (first, cstart, count) = (n.first.to_u64(), n.content.to_u64(), n.count.to_u64())
     if first + count * 2 > cstart || cstart > u { return }
     tmp.ir_gen = 0u32
-    tmp.ir_keys.clear()
-    tmp.ir_kids.clear()
+    if tmp.ir_bank.len() == 0 { tmp.ir_bank.push(index_root_bank_new()) }
+    tmp.ir_bank[0].ir1_keys.clear()
+    tmp.ir_bank[0].ir1_kids.clear()
     if is_text {
-        tmp.ir_offs.clear()
-        tmp.ir_bytes.clear()
-        tmp.ir_offs.push(0u32)
+        tmp.ir_bank[0].ir1_offs.clear()
+        tmp.ir_bank[0].ir1_bytes.clear()
+        tmp.ir_bank[0].ir1_offs.push(0u32)
     }
     let desc = flags == 2u8
     let prev = 0i64
@@ -353,7 +398,7 @@ priv fn tr_ir_fill_leaf1(p: Pager, id: PageId, slot: u32, g: Geometry, n: Node, 
             // always takes the full descent to compare the remaining terms.
             if k != 0 && ((desc && key > prev) || (!desc && key < prev)) { break false }
             prev = key
-            tmp.ir_keys.push(key)
+            tmp.ir_bank[0].ir1_keys.push(key)
         } else {
             if s0 < 13 || s0 >= 0x80 || (s0 & 1) == 0 { break false }
             let w0 = (s0 - 13) >> 1
@@ -363,24 +408,151 @@ priv fn tr_ir_fill_leaf1(p: Pager, id: PageId, slot: u32, g: Geometry, n: Node, 
                 let ord = std.slice.cmp<u8>(cur, bytes[prev_off..(prev_off + prev_len)])
                 if if desc { !(ord is .Less) } else { !(ord is .Greater) } { break false }
             }
-            if w0 > IR_MAX_BYTES - tmp.ir_bytes.len() { break false }
-            tmp.ir_keys.push(tr_ir_prefix8(cur).to_i64())
+            if w0 > IR_MAX_BYTES - tmp.ir_bank[0].ir1_bytes.len() { break false }
+            tmp.ir_bank[0].ir1_keys.push(tr_ir_prefix8(cur).to_i64())
             if w0 != 0 {
-                let dst = tmp.ir_bytes.len()
-                tmp.ir_bytes.resize(dst + w0, 0u8)
-                tmp.ir_bytes.copy_from_slice(dst, cur, 0u64, w0)
+                let dst = tmp.ir_bank[0].ir1_bytes.len()
+                tmp.ir_bank[0].ir1_bytes.resize(dst + w0, 0u8)
+                tmp.ir_bank[0].ir1_bytes.copy_from_slice(dst, cur, 0u64, w0)
             }
-            tmp.ir_offs.push(tmp.ir_bytes.len().to_u32())
+            tmp.ir_bank[0].ir1_offs.push(tmp.ir_bank[0].ir1_bytes.len().to_u32())
             prev_off = body + hlen
             prev_len = w0
         }
-        tmp.ir_kids.push(ch)
+        tmp.ir_bank[0].ir1_kids.push(ch)
     } else { true }
-    if !ok { tmp.ir_keys.clear(); tmp.ir_kids.clear(); return }
+    if !ok { tmp.ir_bank[0].ir1_keys.clear(); tmp.ir_bank[0].ir1_kids.clear(); return }
     tmp.ir_root = id.raw; tmp.ir_slot = slot; tmp.ir_right = right.raw
     tmp.ir_inc = inc; tmp.ir_content = content; tmp.ir_flags = flags
     tmp.ir_kind = if is_text { 2u8 } else { 1u8 }
     tmp.ir_gen = gen
+}
+
+/// Cold fill of a 2-term `(INT, ROWID)` or `(TEXT BINARY, ROWID)` root branch
+/// separator cache slot inside `tmp.ir_bank[0].ir2` (up to `IR2_MAX_SLOTS` roots).
+@cold @overflow(wrap)
+priv fn tr_ir2_fill(p: Pager, id: PageId, slot: u32, g: Geometry, n: Node, max_local: u64,
+                    lock_pg: u32, flags: u8, gen: u32, is_text: bool, mut tmp: TreeWork) {
+    if gen == 0u32 || n.count == 0u32 || n.count > RT_MAX_KEYS || (flags != 0u8 && flags != 2u8) { return }
+    let .Some(right) = n.right else { return }
+    let .Some(f) = p.pool.frames[slot] else { return }
+    if f.tag.page.raw != id.raw { return }
+    let (inc, content) = (f.incarnation.raw, f.content.raw)
+    let page = slot_bytes(p.pool, FrameId { raw: slot })
+    let u = g.usable
+    if u > page.len { return }
+    let bytes = page[0..u]
+    let (first, cstart, count) = (n.first.to_u64(), n.content.to_u64(), n.count.to_u64())
+    if first + count * 2 > cstart || cstart > u { return }
+    if tmp.ir_bank.len() == 0 { tmp.ir_bank.push(index_root_bank_new()) }
+    let want_kind: u8 = if is_text { 2u8 } else { 1u8 }
+    let idx = {
+        let len = tmp.ir_bank[0].ir2.len()
+        let found = len
+        for i in 0..len {
+            if tmp.ir_bank[0].ir2[i].root == id.raw { found = i; break }
+        }
+        if found == len {
+            for i in 0..len {
+                if tmp.ir_bank[0].ir2[i].gen != gen { found = i; break }
+            }
+        }
+        if found == len {
+            if len < IR2_MAX_SLOTS {
+                tmp.ir_bank[0].ir2.push(index_root2_new())
+            } else {
+                found = 0u64
+            }
+        }
+        found
+    }
+    tmp.ir_bank[0].ir2[idx].gen = 0u32
+    let want_cap = std.num.max(64u64, count)
+    tmp.ir_bank[0].ir2[idx].keys.clear()
+    if tmp.ir_bank[0].ir2[idx].keys.cap() < want_cap { tmp.ir_bank[0].ir2[idx].keys.reserve(want_cap) }
+    tmp.ir_bank[0].ir2[idx].rowids.clear()
+    if tmp.ir_bank[0].ir2[idx].rowids.cap() < want_cap { tmp.ir_bank[0].ir2[idx].rowids.reserve(want_cap) }
+    tmp.ir_bank[0].ir2[idx].kids.clear()
+    if tmp.ir_bank[0].ir2[idx].kids.cap() < want_cap { tmp.ir_bank[0].ir2[idx].kids.reserve(want_cap) }
+    if is_text {
+        tmp.ir_bank[0].ir2[idx].offs.clear()
+        if tmp.ir_bank[0].ir2[idx].offs.cap() < want_cap + 1u64 { tmp.ir_bank[0].ir2[idx].offs.reserve(want_cap + 1u64) }
+        tmp.ir_bank[0].ir2[idx].bytes.clear()
+        if tmp.ir_bank[0].ir2[idx].bytes.cap() < 512u64 { tmp.ir_bank[0].ir2[idx].bytes.reserve(512u64) }
+        tmp.ir_bank[0].ir2[idx].offs.push(0u32)
+    }
+    let desc = flags == 2u8
+    let prev_k = 0i64
+    let prev_r = 0i64
+    let (prev_off, prev_len) = (0u64, 0u64)
+    let ok = for k in 0..count {
+        let off = std.bytes.load_u16_be(bytes, first + (k << 1)).to_u64()
+        if off < cstart || off + 8 > u { break false }
+        let ch = std.bytes.load_u32_be(bytes, off)
+        if ch <= 1u32 || ch == id.raw || ch == lock_pg || ch.to_u64() > MAX_DB_PAGES { break false }
+        let w = std.bytes.load_u32_le(bytes, off + 4)
+        if (w & 0x0000_ff80u32) != 0x0000_0300u32 { break false }
+        let total = (w & 0xffu32).to_u64()
+        let s0 = ((w >> 16u32) & 0xffu32).to_u64()
+        let s1 = ((w >> 24u32) & 0xffu32).to_u64()
+        if s1 > 9u64 || ((0x37eu64 >> s1) & 1u64) == 0u64 { break false }
+        let w1 = serial_width_1b(s1.to_u8())
+        let voff = off + 8u64
+        if !is_text {
+            if s0 > 9u64 || ((0x37eu64 >> s0) & 1u64) == 0u64 { break false }
+            let w0 = serial_width_1b(s0.to_u8())
+            if 3u64 + w0 + w1 != total || total > max_local || voff + w0 + w1 > u { break false }
+            let key = page_int_inline(bytes, voff, s0.to_u8(), w0)
+            let rid = page_int_inline(bytes, voff + w0, s1.to_u8(), w1)
+            if k != 0 {
+                let ordered = if key != prev_k { (prev_k < key) != desc } else { prev_r < rid }
+                if !ordered { break false }
+            }
+            prev_k = key; prev_r = rid
+            tmp.ir_bank[0].ir2[idx].keys.push(key)
+            tmp.ir_bank[0].ir2[idx].rowids.push(rid)
+        } else {
+            if s0 < 13u64 || s0 >= 0x80u64 || (s0 & 1u64) == 0u64 { break false }
+            let w0 = (s0 - 13u64) >> 1u64
+            if 3u64 + w0 + w1 != total || total > max_local || voff + w0 + w1 > u { break false }
+            let cur = bytes[voff..(voff + w0)]
+            let rid = page_int_inline(bytes, voff + w0, s1.to_u8(), w1)
+            if k != 0 {
+                let ord = std.slice.cmp<u8>(bytes[prev_off..(prev_off + prev_len)], cur)
+                let ordered = match ord {
+                    .Less => !desc,
+                    .Greater => desc,
+                    .Equal => prev_r < rid,
+                }
+                if !ordered { break false }
+            }
+            if w0 > IR_MAX_BYTES - tmp.ir_bank[0].ir2[idx].bytes.len() { break false }
+            tmp.ir_bank[0].ir2[idx].keys.push(tr_ir_prefix8(cur).to_i64())
+            tmp.ir_bank[0].ir2[idx].rowids.push(rid)
+            if w0 != 0 {
+                let dst = tmp.ir_bank[0].ir2[idx].bytes.len()
+                tmp.ir_bank[0].ir2[idx].bytes.resize(dst + w0, 0u8)
+                tmp.ir_bank[0].ir2[idx].bytes.copy_from_slice(dst, cur, 0u64, w0)
+            }
+            tmp.ir_bank[0].ir2[idx].offs.push(tmp.ir_bank[0].ir2[idx].bytes.len().to_u32())
+            prev_off = voff; prev_len = w0; prev_r = rid
+        }
+        tmp.ir_bank[0].ir2[idx].kids.push(ch)
+    } else { true }
+    if !ok {
+        tmp.ir_bank[0].ir2[idx].keys.clear()
+        tmp.ir_bank[0].ir2[idx].rowids.clear()
+        tmp.ir_bank[0].ir2[idx].kids.clear()
+        return
+    }
+    tmp.ir_bank[0].ir2[idx].root = id.raw
+    tmp.ir_bank[0].ir2[idx].slot = slot
+    tmp.ir_bank[0].ir2[idx].right = right.raw
+    tmp.ir_bank[0].ir2[idx].inc = inc
+    tmp.ir_bank[0].ir2[idx].content = content
+    tmp.ir_bank[0].ir2[idx].flags = flags
+    tmp.ir_bank[0].ir2[idx].kind = want_kind
+    tmp.ir_bank[0].ir2[idx].gen = gen
 }
 
 @cold
@@ -655,6 +827,142 @@ priv fn tr_rowid_descend_cached(mut p: Pager, spec: TreeSpec, target: i64, mut t
         out_node = n
         return slot
     }
+}
+
+/// Record a validated leaf interval into `TreeWork`'s rowid leaf memo.
+@inline
+priv fn tr_rl_note(p: Pager, spec: TreeSpec, leaf: PageId, slot: u32, lo: i64, hi: i64, mut tmp: TreeWork) {
+    if !tr_cache_writes(p) || tmp.lc_gen == 0u32 || slot.to_u64() >= p.pool.frames.len() { return }
+    let .Some(f) = p.pool.frames[slot] else { return }
+    if f.tag.page.raw != leaf.raw { return }
+    tmp.rl_root = spec.root.raw
+    tmp.rl_page = leaf.raw
+    tmp.rl_slot = slot
+    tmp.rl_inc = f.incarnation.raw
+    tmp.rl_content = f.content.raw
+    tmp.rl_lo = lo
+    tmp.rl_hi = hi
+    tmp.rl_gen = tmp.lc_gen
+}
+
+/// Cached rowid lookup for point UPDATEs (`fd_update_row`, `fast_update_checked`)
+/// that short-circuits via `TreeWork`'s last-leaf interval memo (`rl_*`) and
+/// dense-leaf single-load decode. When the memo hits, `out.depth` is set to
+/// `NO_FRAME` (and `tmp.path` is not populated); callers that need to rebalance
+/// must re-descend via `tr_rowid_lookup`.
+priv fn tr_rowid_lookup_update(mut p: Pager, spec: TreeSpec, target: i64, mut tmp: TreeWork, mut out: RowidHit) -> Option<Ticket> needs { std.sys.Fs } fails { Error } {
+    let g = tr_table_geometry(p, spec)?
+    let u = g.usable
+    let max_local = u - 35
+    let probe = tr_probe(p)
+    if p.fast_paths { tr_lc_sync(p, mut tmp) }
+    if p.fast_paths && (probe is .Key) && tmp.rl_gen != 0u32 && tmp.rl_gen == tmp.lc_gen &&
+       tmp.rl_root == spec.root.raw && target >= tmp.rl_lo && target <= tmp.rl_hi {
+        let rs = tmp.rl_slot
+        if rs.to_u64() < p.pool.frames.len() {
+            if p.pool.frames[rs] is .Some(rf) {
+                if rf.incarnation.raw == tmp.rl_inc && rf.content.raw == tmp.rl_content && rf.tag.page.raw == tmp.rl_page {
+                    let need_touch = frame_needs_touch(rf.heat, .Seek)
+                    count_request(mut p)?
+                    if need_touch { touch_frame_slow(mut p.pool, FrameId { raw: rs }, .Seek) }
+                    let leaf = PageId { raw: tmp.rl_page }
+                    let page = slot_bytes(p.pool, FrameId { raw: rs })
+                    let n = tr_table_head(page, leaf, g, spec)?
+                    if n.kind is .TableLeaf {
+                        let (rl_hf, rl_fb) = (false, 0u32)
+                        if tmp.lc_entries.len() == LC_SLOTS {
+                            let lce = tmp.lc_entries[(leaf.raw & LC_MASK).to_u64()]
+                            if lce.gen == tmp.lc_gen && lce.page == leaf.raw && lce.slot == rs &&
+                               lce.incarnation == tmp.rl_inc && lce.content == tmp.rl_content &&
+                               lce.free_bytes != LC_NO_FREE {
+                                rl_hf = true
+                                rl_fb = lce.free_bytes & LC_FREE_MASK
+                            }
+                        }
+                        let bytes = page[0..u]
+                        let (lo_k, hi_k) = (tmp.rl_lo, tmp.rl_hi)
+                        let width = hi_k.to_u64().wrapping_sub(lo_k.to_u64())
+                        if n.count >= 2u32 && width == n.count.to_u64() - 1u64 && max_local >= 127u64 {
+                            let idx = target.to_u64().wrapping_sub(lo_k.to_u64())
+                            let off = std.bytes.load_u16_be(bytes, n.first.to_u64() + (idx << 1u64)).to_u64()
+                            if off >= n.content.to_u64() && off + 4u64 <= u {
+                                let wb = std.bytes.load_u32_be(bytes, off)
+                                if wb - 0x0100_0000u32 < 0x7f00_0000u32 && (wb & 0x0080_8080u32) != 0x0080_8080u32 {
+                                    let total = (wb >> 24u32).to_u64()
+                                    let (rowid, body) = if (wb & 0x0080_8080u32) == 0x0080_8000u32 {
+                                        (decode_be_varint3(wb & 0x00ff_ffffu32), off + 4u64)
+                                    } else if (wb & 0x0080_8000u32) == 0x0080_0000u32 {
+                                        (decode_be_varint2((wb >> 8u32) & 0xffffu32), off + 3u64)
+                                    } else {
+                                        (((wb >> 16u32) & 0x7fu32).to_u64().to_i64(), off + 2u64)
+                                    }
+                                    let stop = body + total
+                                    let end = if off + 4u64 > stop { off + 4u64 } else { stop }
+                                    if end <= u && rowid == target {
+                                        out.has_overflow = false
+                                        out.has_free = rl_hf
+                                        out.free_bytes = rl_fb
+                                        out.off = body.to_u32()
+                                        out.total = total
+                                        out.begin = off.to_u32()
+                                        out.end = end.to_u32()
+                                        out.leaf = leaf
+                                        out.slot = idx.to_u32()
+                                        out.depth = NO_FRAME
+                                        out.node = n
+                                        return .Some(tr_slot_ticket(p.pool, rs)?)
+                                    }
+                                }
+                            }
+                        }
+                        let i = tr_rowid_slot(page, leaf, g, n, target, false, probe)?
+                        if i == n.count { return .None }
+                        let off = tr_cell_off(bytes, n, i, u)?
+                        let .Some((pl, cl)) = tr_land_leaf(bytes, leaf, g, n, i, off, max_local, target)? else { return .None }
+                        out.has_overflow = pl.first is .Some
+                        out.has_free = rl_hf
+                        out.free_bytes = rl_fb
+                        out.off = pl.off
+                        out.total = pl.total
+                        out.begin = cl.begin
+                        out.end = cl.end
+                        out.leaf = leaf
+                        out.slot = i
+                        out.depth = NO_FRAME
+                        out.node = n
+                        return .Some(tr_slot_ticket(p.pool, rs)?)
+                    }
+                }
+            }
+        }
+    }
+    let n = Node { kind: .TableLeaf, first: 0, count: 0, content: 0, right: .None, free_bytes: 0 }
+    let free_bytes = LC_NO_FREE
+    let landed: Option<(Payload, LocalCell)> = .None
+    let slot = tr_rowid_descend_cached(mut p, spec, target, mut tmp, mut n, mut free_bytes, mut landed)?
+    let .Some((payload, cell)) = landed else { return .None }
+    let depth = (tmp.path.len() - 1).to_u32()
+    let step = tmp.path[depth]
+    if (probe is .Key) && (n.kind is .TableLeaf) && n.count >= 2u32 {
+        let page = slot_bytes(p.pool, FrameId { raw: slot })[0..u]
+        let ok = true
+        let lo_k = tr_leaf_key(page, n.first.to_u64(), n.content.to_u64(), 0u32, mut ok)
+        let hi_k = if ok { tr_leaf_key(page, n.first.to_u64(), n.content.to_u64(), n.count - 1u32, mut ok) } else { 0i64 }
+        if ok && hi_k >= lo_k { tr_rl_note(p, spec, step.page, slot, lo_k, hi_k, mut tmp) }
+    }
+    let hf = free_bytes != LC_NO_FREE
+    out.has_overflow = payload.first is .Some
+    out.has_free = hf
+    out.free_bytes = if hf { free_bytes } else { 0u32 }
+    out.off = payload.off
+    out.total = payload.total
+    out.begin = cell.begin
+    out.end = cell.end
+    out.leaf = step.page
+    out.slot = step.child
+    out.depth = depth
+    out.node = n
+    .Some(tr_slot_ticket(p.pool, slot)?)
 }
 
 /// Cached rowid lookup into `out` for fast_update / fast_delete, returning the landing ticket.
