@@ -132,9 +132,12 @@ jobs:
           blood test --timeout=180 \
             pkg/bsqlite/layout_size_tests.blood \
             pkg/bsqlite/session/statement_proof_tests.blood \
+            pkg/bsqlite/session/sec_point_proof_tests.blood \
             pkg/bsqlite/storage/wal_protocol_proof_tests.blood \
             pkg/bsqlite/storage/codec_proof_tests.blood \
             pkg/bsqlite/query/index/dedup_proof_tests.blood \
+            pkg/bsqlite/query/fast_scan_proof_tests.blood \
+            pkg/bsqlite/write/race3_index_proof_tests.blood \
             pkg/bsqlite/fts5/update_proof_tests.blood \
             pkg/bsqlite/schema/rename_proof_tests.blood \
             pkg/sql/sqlite/stmt_cache_proof_tests.blood \
