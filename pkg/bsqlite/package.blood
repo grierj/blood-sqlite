@@ -2,7 +2,7 @@
 /// See pkg/bsqlite/README.md for file-format and access requirements.
 Package {
     name: "bsqlite"
-    version: "1.0.0"
+    version: "1.1.0"
     src: "."
     caps: [.Clock, .Fs, .Stdio]
     test_caps: [.Env, .Process, .Scheduler]

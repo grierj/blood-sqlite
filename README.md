@@ -20,14 +20,14 @@ Package {
     name: "example"
     caps: [.Clock, .Fs, .Stdio]
     deps: [
-        Dep { name: "bsqlite", source: .Git { url: "https://github.com/grierj/blood-sqlite.git", branch: "master", path: "pkg/bsqlite" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", source: .Git { url: "https://github.com/grierj/blood-sqlite.git", tag: "v1.1.0", path: "pkg/bsqlite" }, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "bsqlite.sql", source: .Git { url: "https://github.com/grierj/blood-sqlite.git", branch: "master", path: "pkg/sql/sqlite" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite.sql", source: .Git { url: "https://github.com/grierj/blood-sqlite.git", tag: "v1.1.0", path: "pkg/sql/sqlite" }, caps: [.Clock, .Fs, .Stdio] }
     ]
 }
 ```
 
-Pin a release tag or commit SHA (`tag:` / `rev:`) once cut, then run `blood pkg lock` and commit `package.lock`. The lock records the exact commit and content hashes. Use `blood pkg update` when ready to advance the dependency set.
+Run `blood pkg lock` and commit `package.lock`. The lock records the exact commit and content hashes. Use `blood pkg update` when ready to advance the dependency set.
 
 ## Development
 
