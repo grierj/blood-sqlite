@@ -2287,18 +2287,6 @@ priv fn jp_patch_in_pages(mut img: Vec<u8>, pages: [u32], pat: [u8], rep_idx: u6
     hits
 }
 
-priv fn jp_put_u16(mut b: Vec<u8>, at: u64, v: u16) {
-    b[at] = ((v >> 8) & 0xffu16).to_u8()
-    b[at + 1] = (v & 0xffu16).to_u8()
-}
-
-priv fn jp_put_u32(mut b: Vec<u8>, at: u64, v: u32) {
-    b[at] = ((v >> 24) & 0xffu32).to_u8()
-    b[at + 1] = ((v >> 16) & 0xffu32).to_u8()
-    b[at + 2] = ((v >> 8) & 0xffu32).to_u8()
-    b[at + 3] = (v & 0xffu32).to_u8()
-}
-
 priv fn jp_seed_drv(path: str, t_ddl: str) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     {
         let w = Database.open_writer(path, "")?
@@ -2322,7 +2310,7 @@ priv fn jp_grow_pages(mut img: Vec<u8>, n_pages: u32) {
     let want: u64 = n_pages.to_u64() * 4096
     assert img.len() <= want
     while img.len() < want { img.push(0u8) }
-    jp_put_u32(mut img, 28, n_pages)
+    img.put_u32_be(28, n_pages)
 }
 
 priv fn jp_put_interior(mut img: Vec<u8>, pgno: u32, cells: [(u32, u8)], right: u32) {
@@ -2333,14 +2321,14 @@ priv fn jp_put_interior(mut img: Vec<u8>, pgno: u32, cells: [(u32, u8)], right: 
         let (child, key) = cells[i]
         assert key < 0x80u8
         pos -= 5
-        jp_put_u32(mut img, base + pos, child)
+        img.put_u32_be(base + pos, child)
         img[base + pos + 4] = key
-        jp_put_u16(mut img, base + 12 + i * 2, pos.to_u16())
+        img.put_u16_be(base + 12 + i * 2, pos.to_u16())
     }
     img[base] = PAGE_INTERIOR_TABLE
-    jp_put_u16(mut img, base + 3, cells.len.to_u16())
-    jp_put_u16(mut img, base + 5, (pos & 0xffffu64).to_u16())
-    jp_put_u32(mut img, base + 8, right)
+    img.put_u16_be(base + 3, cells.len().to_u16())
+    img.put_u16_be(base + 5, (pos & 0xffffu64).to_u16())
+    img.put_u32_be(base + 8, right)
 }
 
 priv fn jp_put_leaf(mut img: Vec<u8>, pgno: u32, rows: [(u8, bool)]) {
@@ -2367,11 +2355,11 @@ priv fn jp_put_leaf(mut img: Vec<u8>, pgno: u32, rows: [(u8, bool)]) {
             img[base + pos + 3] = 0u8
             img[base + pos + 4] = 8u8
         }
-        jp_put_u16(mut img, base + 8 + i * 2, pos.to_u16())
+        img.put_u16_be(base + 8 + i * 2, pos.to_u16())
     }
     img[base] = PAGE_LEAF_TABLE
-    jp_put_u16(mut img, base + 3, rows.len.to_u16())
-    jp_put_u16(mut img, base + 5, (pos & 0xffffu64).to_u16())
+    img.put_u16_be(base + 3, rows.len().to_u16())
+    img.put_u16_be(base + 5, (pos & 0xffffu64).to_u16())
 }
 
 priv fn jp_check_err_want(mut db: Database, sql: str, params: [OwnedVal], want: Error) needs { std.sys.Fs } fails { Error } {

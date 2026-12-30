@@ -16,7 +16,7 @@ priv fn map_bs_error(e: bsqlite.Error) -> sql.Error {
         .Mismatch => .Decode,
         .IntegerOverflow => .Decode,
         .Transaction => .Transaction,
-        .Usage => .Usage,
+        .Usage | .UnseededRandom => .Usage,
         .Unsupported => .Usage,
         .Ambiguous => .Usage,
         .Truncated => .Internal,

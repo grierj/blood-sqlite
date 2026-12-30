@@ -5,12 +5,6 @@ namespace bsqlite;
 // against the same query written to force the boxed path (`(expr+0)+0`), so a wrong
 // group, a lost sample, or a bail that should not have fired shows up as bytes.
 
-priv fn gsx_fixture(b: [u8]) -> Vec<u8> {
-    let v: Vec<u8> = []
-    v.push_bytes(b)
-    v
-}
-
 priv fn gsx_run(sql: str) -> Outcome needs { std.sys.Fs } fails { Error } {
     let p: Pager = Pager.open("/gs.db")?
     defer Pager.close(move p)
@@ -32,7 +26,7 @@ priv fn gsx_sql(sql: str) -> str needs { std.sys.Fs } fails { Error } {
 
 test "filtered numeric COUNT and SUM group like sqlite" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/gs.db", gsx_fixture(FIXTURE_BASIC))?
+        std.sys.Fs.write("/gs.db", fixture(FIXTURE_BASIC))?
         assert gsx_sql("SELECT kind, count(*), sum(val) FROM nums WHERE score > 0.5 GROUP BY kind ORDER BY kind")? == "1\t1\t9223372036854775807\n3\t1\t10\n4\t1\t-4\n"
         // no filter is the same scan with the predicate proven true
         assert gsx_sql("SELECT kind, count(*), sum(val) FROM nums GROUP BY kind ORDER BY kind")? == "1\t1\t9223372036854775807\n3\t2\t10\n4\t1\t-4\n"
@@ -44,7 +38,7 @@ test "filtered numeric COUNT and SUM group like sqlite" {
 
 test "the exact scan equals the boxed aggregate over the same rows" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/gs.db", gsx_fixture(FIXTURE_BASIC))?
+        std.sys.Fs.write("/gs.db", fixture(FIXTURE_BASIC))?
         let a: str = gsx_sql("SELECT kind, count(*), sum(val) FROM nums WHERE score > 0.5 GROUP BY kind ORDER BY kind")?
         let b: str = gsx_sql("SELECT kind, count(*), sum(val) FROM nums WHERE score+0 > 0.5 GROUP BY kind+0 ORDER BY kind")?
         assert a == b
@@ -60,7 +54,7 @@ test "the exact scan equals the boxed aggregate over the same rows" {
 
 test "a text or overflowed group key falls back and still groups exactly" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/gs.db", gsx_fixture(FIXTURE_BASIC))?
+        std.sys.Fs.write("/gs.db", fixture(FIXTURE_BASIC))?
         // `t.b` holds NULLs, accented text and a 2,000-byte overflow value: one row
         // past the leaf hands the query to the boxed path.
         let a: str = gsx_sql("SELECT b, count(*) FROM t GROUP BY b ORDER BY b")?
@@ -75,7 +69,7 @@ test "a text or overflowed group key falls back and still groups exactly" {
 
 test "the fast group scan retains only its buckets and rows" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/gs.db", gsx_fixture(FIXTURE_BASIC))?
+        std.sys.Fs.write("/gs.db", fixture(FIXTURE_BASIC))?
         let res: Outcome = gsx_run("SELECT kind, count(*), sum(val) FROM nums WHERE score > 0.5 GROUP BY kind ORDER BY kind")?
         let boxed: Outcome = gsx_run("SELECT kind, count(*), sum(val) FROM nums WHERE score+0 > 0.5 GROUP BY kind+0 ORDER BY kind")?
         assert res.rows == 3
@@ -109,7 +103,7 @@ test "numeric grouping respects forced index order, samples and rowid intervals"
 
 test "arithmetic grouping retains the sampled key through aliases, ordinals, NULL and HAVING" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/gs.db", gsx_fixture(FIXTURE_BASIC))?
+        std.sys.Fs.write("/gs.db", fixture(FIXTURE_BASIC))?
         assert gsx_sql("SELECT kind%2 AS k, count(*), sum(kind) FROM nums GROUP BY k ORDER BY k")? ==
             "0\t1\t4\n1\t3\t7\n"
         assert gsx_sql("SELECT kind/2 AS k, count(*) FROM nums GROUP BY 1 HAVING count(*)>1 ORDER BY k")? ==

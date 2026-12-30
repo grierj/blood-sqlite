@@ -366,10 +366,9 @@ priv fn child_has_star(child: Query) -> bool {
 /// (`generated_virtual`, `slot < 0`, or a short-row-unsupported `dflt`).
 /// Real rowid aliases (`c.integer_pk`, cleared on `WITHOUT ROWID` and
 /// non-alias PKs by `table_columns_with_options` and `read_table_with_key`)
-/// are served from `row.rowid` (or materialized join `row.values`). Excludes
-/// `is_json_tvf_val`'s `tmp` copy (kept in `guard_col_may_fail` while
-/// `Val.JsonText` only indexes `Buf.agg`) and record-level errors
-/// (`row.values` bounds and `val_from_serial`).
+/// are served from `row.rowid` (or materialized join `row.values`), and
+/// `is_json_tvf_val` borrows `Buf.row` zero-copy via `Val.JsonText`. Excludes
+/// record-level errors (`row.values` bounds and `val_from_serial`).
 @inline
 priv fn col_spec_may_fail(c: ColSpec) -> bool {
     !c.integer_pk && (c.generated_virtual || c.slot < 0 || dflt_short_unsupported(c.dflt))
@@ -485,8 +484,7 @@ priv fn expr_may_fail_mode(q: Query, e: ExprId, cols: [ColSpec], depth: u32, par
     let node = q.exprs[e.raw]
     if expr_col_may_fail(q, node.kind, cols) is .Some(v) { return v }
     match node.kind {
-        .Lit(v) => lit_node_may_fail(node.json_lit, v),
-        .Truth(_) | .Rowid => false,
+        .Lit(_) | .Truth(_) | .Rowid => false,
         .Extension(_) => param_fails,
         _ if expr_op_is_infallible(node.kind, .Absent) || (node.kind is .Call(c) && !scalar_may_fail(q, c)) =>
             expr_any_std_child(q, node.kind, if param_fails { .MayFailParam } else { .MayFail }, depth + 1, cols, []),
@@ -972,16 +970,6 @@ priv fn bin_op_may_fail(op: u8) -> bool {
         OP_AND | OP_OR | OP_SHL | OP_SHR |
         CMP_EQ | CMP_NE | CMP_LT | CMP_LE | CMP_GT | CMP_GE | CMP_IS | CMP_IS_NOT => false,
         _ => true,
-    }
-}
-
-/// True when a `.Lit(v)` node with `json_lit` can raise a runtime error on
-/// evaluation (`.Tvf`/`.Fn` text literals append to `tmp` via `computed_json`
-/// and can raise `Error.ResourceLimit`).
-priv fn lit_node_may_fail(json_lit: JsonLit, v: Val) -> bool {
-    match json_lit {
-        .None | .FnPlain => false,
-        .Tvf | .Fn => v is .LitText,
     }
 }
 

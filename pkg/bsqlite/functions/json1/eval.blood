@@ -14,7 +14,7 @@ priv fn j_error_position(src: [u8], at: u64) -> i64
 }
 
 priv fn j_value_node(mut doc: JDoc, v: Val, buf: Buf, inf_spell: JInfSpell) -> u64 fails { Error } {
-    if v is .JsonText {
+    if is_json_text(v) {
         let src: Vec<u8> = j_arg_owned(v, buf)
         let sub: JDoc = j_parse(src.view_of())?
         return j_clone_node(mut doc, sub, sub.root)?
@@ -358,7 +358,7 @@ priv fn eval_json(q: Query, row: RowView, f: JsonFn, args: [ExprId], mut tmp: st
             return computed_json(out.view_of(), mut tmp)?
         }
         if class_rank(x) == 3 { fail Error.Sql { at: 0 } }
-        if x is .JsonText {
+        if is_json_text(x) {
             let raw: Vec<u8> = j_arg_owned(x, buf)
             if raw.len() > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
             return computed_json(raw.view_of(), mut tmp)?

@@ -740,10 +740,11 @@ priv fn start_on_owner(mut s: Session, mut st: Statement, kind: ActiveKind, maps
                 return .Row
             }
             let out = Output { buf: std.bytes.Bytes.new(), destination: .Typed }
-            if st.plan.page_access { end_read_rules(mut s) }
             errdefer { if s.reading.len() != 0 { s.reading.clear() } }
             stamp_sql_clock(mut s.pager)
-            control_in(mut s, op.clone(), false, mut out, maps)?
+            let ran = try control_in(mut s, op.clone(), false, mut out, maps)
+            if st.plan.page_access { end_read_rules(mut s) }
+            if ran is .Err(e) { fail e }
             if s.reading.len() != 0 {
                 st.reading = std.mem.replace(mut s.reading, [])
                 return resume_read_in(mut s, mut st.reading, mut st.cells)?
@@ -812,7 +813,9 @@ priv fn step_checked(mut s: Session, mut st: Statement, kind: ActiveKind, maps: 
         s.pager.stepped = false
     }
     let pre_locked = false
+    let settle_read_rules = false
     defer {
+        if settle_read_rules { end_read_rules(mut s) }
         if s.pager.phase is .Poisoned { release_tx_locks(mut s.pager) }
         else if pre_locked && !in_transaction(s.pager) { release_session_locks(mut s) }
     }
@@ -847,11 +850,20 @@ priv fn step_checked(mut s: Session, mut st: Statement, kind: ActiveKind, maps: 
         // observed and the plan is rebound against it.
         if !in_transaction(s.pager) {
             let prewrite = st.plan.writes && !(st.plan.body is .Schema)
+            let eager_begin = st.plan.body is .Command(op) && control_is_eager_begin(op)
             let eager_rb = prewrite || (st.plan.body is .Command(op) && control_needs_exclusive_start(op))
-            if prewrite && s.pager.lease.access is .SharedWriter {
+            if (prewrite || eager_begin) && s.pager.lease.access is .SharedWriter {
+                if eager_begin {
+                    ss_page_access(mut s)
+                    settle_read_rules = true
+                }
                 acquire_wal_write_lock(mut s.pager)?
                 pre_locked = true
             } else if eager_rb && is_rollback_dynamic(s.pager) && writer_access(s.pager.lease.access) && s.pager.files.main is .Some {
+                if eager_begin {
+                    ss_page_access(mut s)
+                    settle_read_rules = true
+                }
                 ensure_rollback_write_in(mut s, maps)?
                 pre_locked = true
             }

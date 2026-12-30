@@ -2,7 +2,7 @@
 namespace bsqlite.sql
 
 test "scoped fork shares Db and unsupported SQL maps to Usage" {
-    provide { std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks = std.tasks.PoolTasks, Memory } {
         sql.exec_script("CREATE TABLE a(k INT); INSERT INTO a VALUES(1)")?
         scope {
             let count = fork { sql.scalar<i64>("SELECT count(*) FROM a", [])? }
@@ -23,11 +23,11 @@ test "keyed opens preserve options and redact SipKey diagnostics" {
     let mem = MemoryOptions { hash_key: .Some(key) }
     assert mem != MemoryOptions {} && mem == mem.clone()
     assert std.text.show(mem).contains("<redacted>")
-    provide { std.sys.Clock.Fixed, MemoryWith(mem) } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, MemoryWith(mem) } {
         sql.exec_script("CREATE TABLE a(k INT); INSERT INTO a VALUES (1), (1), (2)")?
         assert sql.scalar<i64>("SELECT count(DISTINCT k) FROM a", [])? == 2
     }
-    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
         let path = "/keyed.db"
         provide { Open(path, trusted: true, hash_key: .Some(key)) } {
             sql.exec_script("CREATE TABLE a(k INT); INSERT INTO a VALUES(1)")?
@@ -49,7 +49,7 @@ test "keyed opens preserve options and redact SipKey diagnostics" {
 }
 
 test "Open sets synchronous on the initial and replacement writer" {
-    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
         let path = "/sync.db"
         provide { Open(path, .{}) } {
             assert Sqlite.pragma_i64("synchronous")? == 1
@@ -69,7 +69,7 @@ test "Open sets synchronous on the initial and replacement writer" {
 }
 
 test "DELETE preserves a rollback database and never opens WAL readers" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let path = "/rollback.db"
         seed_rollback_db(path)?
         let before = std.sys.Fs.read(path)?
@@ -108,7 +108,7 @@ priv fn assert_no_writes(id: u64) needs { sql.Db } fails { sql.Error } {
 }
 
 test "ReadOnly on the writer enforces read-only plans and releases the writer" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, Open("/fallback.db", readers: 0, busy_ms: 0) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Open("/fallback.db", readers: 0, busy_ms: 0) } {
         sql.exec_script("CREATE TABLE a(k INT)")?
         let _ = sql.Db.run(.Auto, .Exec, "INSERT INTO a VALUES(1)", [], 7)?
         let id = sql.Db.begin(.ReadOnly)?
@@ -121,7 +121,7 @@ test "ReadOnly on the writer enforces read-only plans and releases the writer" {
 
 test "two ReadOnly WAL snapshots coexist with autocommit and explicit writes" {
     if !supports_wal_readers() { return }
-    provide { std.sys.SystemFs, std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = make_wal_test_dir("snapshots")?
         defer remove_wal_test_dir(dir)
         let path = std.path.join(dir, "test.db")
@@ -157,7 +157,7 @@ test "two ReadOnly WAL snapshots coexist with autocommit and explicit writes" {
 
 test "poisoned reader transactions retire and replace their slot" {
     if !supports_wal_readers() { return }
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let path = "/reader-replace.db"
         provide { Open(path, .{}) } { sql.exec_script("CREATE TABLE a(k INT)")? }
         let p = pool_open(path, 1, 100)?
@@ -200,7 +200,7 @@ priv fn wait_for_writer(pool: Pool) -> bool {
 
 test "queued writer gets the very next turn ahead of a tight commit and begin loop" {
     if std.os.target() is .Wasm { return }
-    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
         let pool = pool_open_memory(2_000)?
         defer pool_close(move pool)
         check_writer_order(pool)?
@@ -208,7 +208,7 @@ test "queued writer gets the very next turn ahead of a tight commit and begin lo
 }
 
 test "writer timeouts cancel their queue entry and poison wakes blocked callers" {
-    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
         {
             let pool = pool_open_memory(10)?
             defer pool_close(move pool)
@@ -226,7 +226,7 @@ test "writer timeouts cancel their queue entry and poison wakes blocked callers"
     }
 }
 
-priv fn check_writer_order(pool: Pool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { sql.Error } {
+priv fn check_writer_order(pool: Pool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { sql.Error } {
     provide { PoolDb(pool) } {
         sql.exec_script("CREATE TABLE turns(k INT)")?
         let held = sql.Db.begin(.Immediate)?
@@ -249,7 +249,7 @@ priv fn check_writer_order(pool: Pool) needs { std.sys.Fs, std.sys.Clock, std.ta
     }
 }
 
-priv fn check_writer_poison(pool: Pool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { sql.Error } {
+priv fn check_writer_poison(pool: Pool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { sql.Error } {
     provide { PoolDb(pool) } {
         let held = acquire_writer(pool)?
         scope {

@@ -1382,7 +1382,12 @@ test "eval_replace, eval_trim, sqlite_version, and randomblob fast paths preserv
         assert write_test_script("SELECT trim('ééhiéé', 'é'), trim('xy', ''), typeof(trim(x'206120')), hex(trim(x'206120')), typeof(trim(x'61')), hex(trim(' ab' || char(0) || 'cd '))")? == "hi\txy\ttext\t61\ttext\t6162006364\n"
         assert write_test_script("SELECT trim('   ' || '${s70}' || '   '), trim(upper('  hi  '))")? == "${s70}\tHI\n"
         // randomblob: clamped <=0 -> 1, 7 (tail), 8 (exact), 100 (mixed), 4096 (large).
-        assert write_test_script("SELECT typeof(randomblob(7)), length(randomblob(-5)), length(randomblob(0)), length(randomblob(7)), length(randomblob(8)), length(randomblob(100)), length(randomblob(4096)), length(randomblob(length('abc') || ''))")? == "blob\t1\t1\t7\t8\t100\t4096\t3\n"
+        let rb_out: str = provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            std.sys.Stdio.Capture.clear_stdout()
+            let _ = execute_script_stdio("/db", "SELECT typeof(randomblob(7)), length(randomblob(-5)), length(randomblob(0)), length(randomblob(7)), length(randomblob(8)), length(randomblob(100)), length(randomblob(4096)), length(randomblob(length('abc') || ''))", false, "")?
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert rb_out == "blob\t1\t1\t7\t8\t100\t4096\t3\n"
     }
 }
 
@@ -1935,7 +1940,7 @@ test "overflow length still validates serial widths and the first overflow point
                 // Increase the low byte of the BLOB serial type by one byte of payload.
                 damaged[start + header - 1] += 2
             } else {
-                h_put_be32(mut damaged, start + cell.local, 0)
+                damaged.put_u32_be(start + cell.local, 0)
             }
             std.sys.Fs.write("/bad", damaged)?
             let db = Database.open("/bad")?

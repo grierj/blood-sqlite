@@ -711,39 +711,6 @@ priv fn fast_agg_cell(page: [u8], u: u64, off: u64, mut total: u64, mut raw_id: 
     true
 }
 
-/// Direct register-only decode of the first `need` (`<= 7`) 1-byte serial types
-/// from one 64-bit little-endian load at `page[body..]`. Matches `fast_pack_hdr8`
-/// (`fcount >= need`, rejecting reserved 10/11, multi-byte serials, overflowing
-/// widths, and exact-header length mismatches) with zero cache lookups or
-/// tail-dependent branch mispredictions.
-@inline(always) @overflow(wrap)
-priv fn fast_leaf_header_direct(page: [u8], u: u64, body: u64, total: u64, need: u64) -> Option<(u64, u64)> {
-    if need == 0 { return .Some((0, 0)) }
-    if need > 7 || body + 8 > u { return .None }
-    let raw = std.bytes.load_u64_le(page, body)
-    let hlen = raw & 0xffu64
-    if hlen <= need || hlen >= 0x80u64 || hlen > total { return .None }
-    let hi_mask = 0x8080_8080_8080_8000u64 >> ((7u64 - need) << 3)
-    if (raw & hi_mask) != 0u64 { return .None }
-    let types = raw >> 8
-    let offs = 0u64
-    let boff = hlen
-    let cur = types
-    let sh = 0u64
-    let k = 0u64
-    while k < need {
-        let s = (cur & 0xffu64).to_u8()
-        if (s & 0xfeu8) == 10u8 { return .None }
-        offs |= boff << sh
-        boff += fast_serial_len(s)
-        cur >>= 8
-        sh += 8
-        k += 1
-    }
-    if boff > total || (hlen == need + 1 && boff != total) { return .None }
-    .Some((types, offs))
-}
-
 @inline(always) @overflow(wrap)
 priv fn fast_leaf_header(page: [u8], body: u64, total: u64, need: u64,
                          mut hc: FastAggHdrCache, mut last: LastHdr) -> Option<(u64, u64)> {

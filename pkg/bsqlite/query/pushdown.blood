@@ -420,8 +420,8 @@ priv fn scan_args_safe(
 }
 
 /// Single-pass, budgeted check that an expression `e` cannot raise a runtime
-/// error on its own. Reuses `lit_node_may_fail` and
-/// `expr_op_is_infallible(..., .Coalesce)` (`coalesce`/`ifnull` only evaluates
+/// error on its own. Reuses `expr_op_is_infallible(..., .Coalesce)`
+/// (`coalesce`/`ifnull` only evaluates
 /// its arguments and returns the first non-NULL) and
 /// conservatively rejects all subquery-bearing nodes via `PUSH_SUB_HINTS` and
 /// binary-searched `find_sub_by_target`. Under `.Collect(tg)`, references to
@@ -439,8 +439,7 @@ priv fn scan_conj_safe(
     if find_sub_by_target(q, e) is .Some { return false }
     let next = depth + 1
     match node.kind {
-        .Lit(v) => !lit_node_may_fail(node.json_lit, v),
-        .Truth(_) | .Rowid => true,
+        .Lit(_) | .Truth(_) | .Rowid => true,
         .Name(span) => match mode {
             .Unbound => scan_name_safe(s, env, q, node, span, .None, mut st),
             .Collect(tg) => scan_name_safe(s, env, q, node, span, .Some(tg), mut st),
@@ -912,8 +911,7 @@ priv fn classify_proj_safety(
         return .ConstFallible
     }
     match node.kind {
-        .Lit(v) => if lit_node_may_fail(node.json_lit, v) { .ConstFallible } else { .Infallible },
-        .Truth(_) | .Rowid => .Infallible,
+        .Lit(_) | .Truth(_) | .Rowid => .Infallible,
         .Col(ci) if !node.from_outer => {
             if base_tref is .Some(tref) && fast_col_safe(tref, ci) { .Infallible } else { .ConstFallible }
         }

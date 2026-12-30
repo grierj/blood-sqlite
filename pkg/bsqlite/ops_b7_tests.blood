@@ -792,7 +792,43 @@ test "b7 join: expression index, virtual generated column, indexed by, and text 
     update_src_bound(CMP_LT, Val.Int(10), .Text, .Binary, b"", mut hi_b)
     assert hi_b.hi is .Some(Edge { value: .Int(10), inclusive: false })
 
+    // Single-table index narrowing must apply the same TEXT-affinity order ('10' < '2').
+    let e2 = KeyEdge { value: .Lit(.Int(2)), inclusive: false }
+    let e10 = KeyEdge { value: .Lit(.Int(10)), inclusive: false }
+    let lo_n = ColNarrow { aff: .Text }
+    apply_cmp_edge(CMP_GT, e2, .Text, .Binary, b"", .None, mut lo_n)
+    apply_cmp_edge(CMP_GT, e10, .Text, .Binary, b"", .None, mut lo_n)
+    assert lo_n.lo is .Some(KeyEdge { value: .Lit(.Int(2)), inclusive: false })
+    let lo_n2 = ColNarrow { aff: .Text }
+    apply_cmp_edge(CMP_GT, e10, .Text, .Binary, b"", .None, mut lo_n2)
+    apply_cmp_edge(CMP_GT, e2, .Text, .Binary, b"", .None, mut lo_n2)
+    assert lo_n2.lo is .Some(KeyEdge { value: .Lit(.Int(2)), inclusive: false })
+    let hi_n = ColNarrow { aff: .Text }
+    apply_cmp_edge(CMP_LT, e2, .Text, .Binary, b"", .None, mut hi_n)
+    apply_cmp_edge(CMP_LT, e10, .Text, .Binary, b"", .None, mut hi_n)
+    assert hi_n.hi is .Some(KeyEdge { value: .Lit(.Int(10)), inclusive: false })
+    let hi_n2 = ColNarrow { aff: .Text }
+    apply_cmp_edge(CMP_LT, e10, .Text, .Binary, b"", .None, mut hi_n2)
+    apply_cmp_edge(CMP_LT, e2, .Text, .Binary, b"", .None, mut hi_n2)
+    assert hi_n2.hi is .Some(KeyEdge { value: .Lit(.Int(10)), inclusive: false })
+    let tie_n = ColNarrow { aff: .Text }
+    apply_cmp_edge(CMP_GE, KeyEdge { value: .Lit(.Int(2)), inclusive: true }, .Text, .Binary, b"", .None, mut tie_n)
+    apply_cmp_edge(CMP_GT, e2, .Text, .Binary, b"", .None, mut tie_n)
+    assert tie_n.lo is .Some(KeyEdge { value: .Lit(.Int(2)), inclusive: false })
+    let real_n = ColNarrow { aff: .Text }
+    apply_cmp_edge(CMP_GT, KeyEdge { value: .Lit(.Real(10.0)), inclusive: false }, .Text, .Binary, b"", .None, mut real_n)
+    apply_cmp_edge(CMP_GT, KeyEdge { value: .Lit(.Real(2.0)), inclusive: false }, .Text, .Binary, b"", .None, mut real_n)
+    let .Some(KeyEdge { value: .Lit(.Real(rv)), inclusive: false }) = real_n.lo else { fail Error.Corrupt }
+    assert rv == 2.0
+    let int_n = ColNarrow { aff: .Integer }
+    apply_cmp_edge(CMP_GT, e2, .Integer, .Binary, b"", .None, mut int_n)
+    apply_cmp_edge(CMP_GT, e10, .Integer, .Binary, b"", .None, mut int_n)
+    assert int_n.lo is .Some(KeyEdge { value: .Lit(.Int(10)), inclusive: false })
+
     provide { std.sys.MemFs } {
+        let _ = b7_sql("CREATE TABLE tb(s TEXT); CREATE INDEX ix_tb ON tb(s); INSERT INTO tb VALUES ('1'),('10'),('15'),('2'),('20'),('3');")?
+        assert b7_sql("SELECT s FROM tb WHERE s > 2 AND s > 10 ORDER BY s")? == "20\n3\n"
+        assert b7_sql("SELECT s FROM tb WHERE s < 2 AND s < 10 ORDER BY s")? == "1\n"
         // (a) Expression indexes (lower(c), a + 1) on >= 64 rows must be skipped.
         let ddl: str = "CREATE TABLE ei_l(id INTEGER PRIMARY KEY, a INTEGER, c TEXT);"
         ddl.push("CREATE TABLE ei_r(id INTEGER PRIMARY KEY, a INTEGER, c TEXT);")

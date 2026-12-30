@@ -260,7 +260,7 @@ priv fn probe_open_err(
     path: str,
     busy_ms: u64,
     fault: ProbeFault,
-) -> (Option<sql.Error>, ProbeState) needs { std.sys.Fs, std.sys.Clock } {
+) -> (Option<sql.Error>, ProbeState) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     provide { OpenProbe.Memory(fault, 0) } {
         let res: Result<(), sql.Error> = try {
             provide { Fs.Probe } {
@@ -279,7 +279,7 @@ priv fn probe_writer_until_err(
     busy_ms: u64,
     deadline: u64,
     fault: ProbeFault,
-) -> (Option<sql.Error>, ProbeState) needs { std.sys.Fs } {
+) -> (Option<sql.Error>, ProbeState) needs { std.sys.Fs, std.sys.Random } {
     provide { OpenProbe.Memory(fault, 0) } {
         let err: Option<sql.Error> = provide { Fs.Probe } {
             let attempt = try open_and_configure_writer_until(
@@ -322,7 +322,7 @@ priv fn assert_reader_busy_timeouts(
         }
     }
     for conn in move checked {
-        return_or_close(ch, move conn)
+        if !return_or_close(ch, move conn) { all_match = false }
     }
     assert all_match
 }
@@ -360,7 +360,7 @@ priv fn hold_exclusive_tx(
 priv fn assert_exclusive_tx_release(
     path: str,
     outcome: TxOutcome,
-) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { bsqlite.Error } {
     seed_rollback_db(path)?
     let locked = std.sync.WaitFlag.new()
     let done = std.sync.WaitFlag.new()
@@ -472,7 +472,7 @@ test "bsqlite.sql open deadline, remaining ms, and backoff schedule match guard_
 }
 
 test "bsqlite.sql.Open enforces zero and expired deadlines without retrying or leaking" {
-    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
         seed_rollback_db("/zero.db")?
         std.sys.Fs.make_dir_all("/zero_scratch")?
 
@@ -584,7 +584,7 @@ test "bsqlite.sql.Open enforces zero and expired deadlines without retrying or l
 test "bsqlite.sql.Open retries exact faults, avoids rollback reopen, and applies busy_timeout" {
     if std.os.target() is .Wasm { return }
 
-    provide { std.sys.Clock.Test, std.sys.MemFs } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs } {
         std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
         seed_rollback_db("/release.db")?
         provide { OpenProbe.Memory(.LockBusy { from_db_open: 0, count: 3 }, 0) } {
@@ -608,7 +608,7 @@ test "bsqlite.sql.Open retries exact faults, avoids rollback reopen, and applies
         }
     }
 
-    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
         provide { OpenProbe.Memory(.WalCreateExists(2), 0) } {
             provide { Fs.Probe } {
                 provide { Open("/new_parent/fresh.db", busy_ms: 5_000) } {
@@ -743,7 +743,7 @@ test "bsqlite.sql.Open retries exact faults, avoids rollback reopen, and applies
 test "bsqlite.sql.Open real-time timeout smoke checks and shared writer-reader budget" {
     if std.os.target() is .Wasm { return }
 
-    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
         seed_rollback_db("/rt_timeout.db")?
         {
             let holder = bsqlite.Database.open_rw("/rt_timeout.db")?
@@ -825,7 +825,7 @@ test "bsqlite.sql.Open real-time timeout smoke checks and shared writer-reader b
 test "bsqlite.sql.Open waits for rollback-mode EXCLUSIVE tx rollback and commit before deadline" {
     if std.os.target() is .Wasm { return }
 
-    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
         assert_exclusive_tx_release("/rb_rollback.db", .Rollback)?
         assert_exclusive_tx_release("/rb_commit.db", .Commit)?
     }
@@ -833,7 +833,7 @@ test "bsqlite.sql.Open waits for rollback-mode EXCLUSIVE tx rollback and commit 
     provide {
         std.sys.SystemFs,
         std.sys.SystemEnv,
-        std.sys.Clock.Fixed,
+        std.sys.Clock.Fixed, std.sys.Random.Fixed,
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         let dir = std.r#test.TempDir.with_prefix("sql-sqlite-open-busy")?
@@ -845,7 +845,7 @@ test "bsqlite.sql.Open waits for rollback-mode EXCLUSIVE tx rollback and commit 
 }
 
 test "bsqlite.sql.Open does not retry non-Busy errors or caller body failures" {
-    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
         seed_rollback_db("/err.db")?
 
         let (e_eio, s_eio) = probe_open_err("/err.db", 5_000, .LockErrno(std.os.EIO))
@@ -904,7 +904,7 @@ test "bsqlite.sql.Open does not retry non-Busy errors or caller body failures" {
 
 test "begin_with_foreign_keys handles early begin failure and restore failure by replacing or poisoning" {
     // Early begin failure (closed active channel after BEGIN IMMEDIATE) rolls back and restores ON.
-    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty } {
         let ap = pool_open_memory(100)?
         defer pool_close(move ap)
         let taken = lock_active(ap)?
@@ -930,7 +930,7 @@ test "begin_with_foreign_keys handles early begin failure and restore failure by
     // (including prior == .Off), or poisons the pool (and rejects active WAL readers) when
     // replacement also fails.
     if !supports_wal_readers() { return }
-    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
         let keep = bsqlite.Database.open_rw("/fk_restore.db")?
         defer bsqlite.Database.close(move keep)
         let _ = keep.exec("PRAGMA journal_mode = WAL; CREATE TABLE t(n INT); INSERT INTO t VALUES (1);")?

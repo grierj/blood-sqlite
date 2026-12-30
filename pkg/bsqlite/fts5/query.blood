@@ -339,7 +339,7 @@ priv fn fts_val_to_rowid_key(v: Val, buf: Buf) -> Option<FtsRowidKey> {
         .Null => .Some(.Null),
         .Int(n) => .Some(.Int(n)),
         .Real(f) => .Some(if std.f64.is_nan(f) { .Null } else { .Real(f) }),
-        .Text | .LitText | .AggText | .JsonText => {
+        .Text | .LitText | .AggText | .JsonText | .LitJsonText | .AggJsonText => {
             let bytes = val_bytes(v, buf)
             if bytes.len > FTS_MAX_ROWID_TEXT_BYTES { return .None }
             match parse_numeric(bytes, true) {

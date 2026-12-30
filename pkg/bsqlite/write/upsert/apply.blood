@@ -87,7 +87,7 @@ priv fn upsert_tuple(mut p: Pager, cat: Catalog, sub: Subquery, move stored: Out
     }
     let rel = relation()
     let opts = ChildRun { describe_only, no_values_merge: sub.after_with }
-    exec_child_query(mut p, cat, move child, .Some(move stored), .ScalarValue, opts, cat.schema.hash_key, mut rel)?
+    exec_child_query(mut p, cat, move child, bindings, .Some(move stored), .ScalarValue, opts, cat.schema.hash_key, mut rel)?
     row_entry_from_relation(sub, mut rel)?
 }
 

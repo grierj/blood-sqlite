@@ -57,7 +57,7 @@ priv const EXPR_HINT_LIFTED_IN: u8 = 128
 
 /// JSON subtype provenance for a materialized `.Lit` node:
 /// - `Tvf`: TVF `.value` column or a scalar subquery preserving its subtype.
-/// - `Fn`: pinned non-deterministic guard evaluating to `JsonText` with subtype capability.
+/// - `Fn`: pinned non-deterministic guard evaluating to JSON-subtype text with subtype capability.
 /// - `FnPlain`: pinned guard with subtype capability that yielded a non-JSON value on this row.
 @derive(Copy, Eq)
 priv enum JsonLit { None, Tvf, Fn, FnPlain }

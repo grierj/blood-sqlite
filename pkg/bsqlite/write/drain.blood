@@ -5,21 +5,34 @@ priv struct ResultDrain {
     priv changes: i64 = 0, priv total_changes: i64 = 0, priv aborted_total: i64 = 0, priv last_insert_rowid: i64 = 0,
 }
 
-/// Check the exact encoded length, including serial types, *before*
-/// forming a buffered DML record. Repeated indexed columns count again.
-priv fn record_budget(vals: [OwnedVal], id: i64, slots: [Field]) fails { Error } {
+/// Whether the exact encoded record (including header and serial varints) fits
+/// within `limit` bytes, stopping early once `serials` or `body` cannot fit.
+/// Repeated indexed columns count again.
+priv fn record_fits(vals: [OwnedVal], id: i64, slots: [Field], limit: u64) -> bool fails { Error } {
     let n = if slots.len == 0 { vals.len } else { slots.len }
     let serials = 0u64
     let body = 0u64
     for i in 0..n {
         let code = tr_code(vals, id, tr_field(vals, slots, i)?)?
-        serials += varint_len(code)
-        body += serial_len(code)?
-        if body > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+        let sl = varint_len(code)
+        let bl = serial_len(code)?
+        if sl > limit - serials { return false }
+        serials += sl
+        if bl > limit - body { return false }
+        body += bl
+        // Header length is always at least serials + 1.
+        if body >= limit - serials { return false }
     }
+    if serials >= limit || serials > std.u64.MAX - 9 { return false }
     let h = serials + 1
     while varint_len(h) + serials != h { h += 1 }
-    if h + body > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
+    h <= limit && body <= limit - h
+}
+
+/// Check the exact encoded length, including serial types, *before*
+/// forming a buffered DML record. Repeated indexed columns count again.
+priv fn record_budget(vals: [OwnedVal], id: i64, slots: [Field]) fails { Error } {
+    if !record_fits(vals, id, slots, MAX_BUFFERED_RECORD)? { fail Error.ResourceLimit }
 }
 
 priv fn buffer_record(vals: [OwnedVal], mut bytes: std.bytes.Bytes) fails { Error } {

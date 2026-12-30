@@ -320,12 +320,12 @@ priv fn bl_grow_right_edge(mut p: Pager, spec: TreeSpec, edge: RightEdge, id: i6
     let n = tr_head(bytes, parent.page, p.pool.geometry, spec)?
     if !(n.kind is .TableBranch) || n.right != .Some(edge.page) || parent.child != n.count { fail Error.Corrupt }
     tmp.divider.clear()
-    push_be32(mut tmp.divider, edge.page.raw)
+    tmp.divider.push_u32_be(edge.page.raw)
     put_varint(mut tmp.divider, fence.to_u64())
     // Append the divider and redirect the right child in one patch.
     if plan_node(bytes, parent.page, p.pool.geometry, spec, n, .Insert(n.count), tmp.divider.view_of(), mut tmp.out)? {
         let src = tmp.out.bytes.len().to_u32()
-        push_be32(mut tmp.out.bytes, page.raw)
+        tmp.out.bytes.push_u32_be(page.raw)
         tmp.out.ops.push(Op.Copy((page_header_off(parent.page.raw) + 8).to_u32(), src, 4))
         let permit = permit_page(p, parent.page, .Existing)?
         let w = writable(mut p, move permit)?

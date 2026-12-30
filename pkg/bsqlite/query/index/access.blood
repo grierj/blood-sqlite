@@ -243,7 +243,11 @@ priv fn choose_index_with(
     }
     let src: Source = q.sources[0]
     let forced: bool = src.hint is .Force
-    let order_only = q.filter is .None && q.limit is .Some && !q.order.is_empty()
+    let max_only = disj is .None && !forced && q.filter is .None &&
+        single_max_target(q, t) is .Some(.Col)
+    let order_only = disj is .None && !forced && q.filter is .None &&
+        ((!q.order.is_empty() && q.limit is .Some) || max_only) &&
+        !q.has_per_row_sub && !has_win_syntax(q)
     if src.hint is .Table || (!forced && q.filter is .None && !order_only) { return (.None, .None) }
     let best: Option<IndexPlan> = .None
     let best_score: u64 = 0
@@ -288,12 +292,16 @@ priv fn choose_index_with(
         }
         if forced { return (.Some(plan), move best_disj) }
         let cap = if t.without_rowid { std.u64.MAX } else { MAX_INDEX_IDS }
-        let ordered = !q.order.is_empty() && q.limit is .Some && plan.all_stripped && !has_second_phase(plan) &&
+        let order_eligible = (!q.order.is_empty() && q.limit is .Some) ||
+            (max_only && ix.layout.keys.len() == ix.layout.arity)
+        let ordered = order_eligible && plan.all_stripped && !has_second_phase(plan) &&
             match_keys_order_limit(q, t, ix.layout.keys.view_of(), plan.access, cap) is .Some
         if plan.access is .All && !ordered { continue }
         let score = access_score(plan.access, false, ix.unique, ix.layout.keys.len()) +
             (if ordered { 8u64 } else { 0u64 }) + (if is_partial { 1u64 } else { 0u64 })
-        if score > best_score {
+        let narrower = max_only && score == best_score &&
+            (best is .Some(prev) && ix.layout.arity < prev.arity)
+        if score > best_score || narrower {
             best_score = score
             best = .Some(plan)
         }

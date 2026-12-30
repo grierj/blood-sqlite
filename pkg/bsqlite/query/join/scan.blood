@@ -1568,18 +1568,30 @@ priv fn join_outer(
     }
 }
 
-priv fn next_outer_est(outer_est: u64, inner_est: u64, step: JoinStep, is_left: bool) -> u64 {
-    let joined: u64 = match step {
-        .ProbeRowid(_, _, _) => outer_est,
-        .ProbeIndex(ip, _) => {
-            if ip.unique_single { outer_est }
-            else { std.num.min(outer_est.saturating_mul(2), std.num.max(outer_est, inner_est)) }
-        }
-        .ProbeInt(_, _) | .ProbeInt2(_, _) | .Probe(_, _) => {
-            std.num.min(outer_est.saturating_mul(2), std.num.max(outer_est, inner_est))
-        }
-        .Walk(_) | .WalkRows(_, _) | .Tvf(_, _, _) => outer_est.saturating_mul(std.num.max(1u64, inner_est)),
+@derive(Copy)
+priv enum JoinFan { Unique, Equi, Walk }
+
+@inline
+priv fn est_join_rows(outer_est: u64, inner_est: u64, fan: JoinFan) -> u64 {
+    match fan {
+        .Unique => outer_est,
+        .Equi => std.num.min(outer_est.saturating_mul(2), std.num.max(outer_est, inner_est)),
+        .Walk => outer_est.saturating_mul(std.num.max(1u64, inner_est)),
     }
+}
+
+@inline
+priv fn step_join_fan(step: JoinStep) -> JoinFan {
+    match step {
+        .ProbeRowid(_, _, _) => .Unique,
+        .ProbeIndex(ip, _) => if ip.unique_single { .Unique } else { .Equi },
+        .ProbeInt(_, _) | .ProbeInt2(_, _) | .Probe(_, _) => .Equi,
+        .Walk(_) | .WalkRows(_, _) | .Tvf(_, _, _) => .Walk,
+    }
+}
+
+priv fn next_outer_est(outer_est: u64, inner_est: u64, step: JoinStep, is_left: bool) -> u64 {
+    let joined: u64 = est_join_rows(outer_est, inner_est, step_join_fan(step))
     let out: u64 = if is_left { std.num.max(outer_est, joined) } else { joined }
     std.num.min(MAX_EST_ROWS, std.num.max(1u64, out))
 }
@@ -1867,11 +1879,24 @@ priv fn choose_first_inner(q: Query, t: TableRef, schema: Schema, env: Scope, id
     .None
 }
 
-priv fn plan_inner(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut env: Scope, ids: [u64], starts: [u64], widths: [u64], scans: [SourceScan], mut ests: Vec<SourceEstimate>, base_plan: Plan, mut conjuncts: Vec<Conjunct>, mut retained: u64, mut tuple: Tuple, mut tmp: std.bytes.Bytes) -> InnerPlan needs { std.sys.Fs } fails { Error } {
-    plan_inner_with(mut p, q, t, schema, mut env, ids, starts, widths, scans, mut ests, base_plan, mut conjuncts, .Defer, mut retained, mut tuple, mut tmp)?
+priv fn restore_outer_tables(schema: Schema, mut env: Scope, ids: [u64], orig_outer: [Option<u64>], saved_retained: u64) {
+    for s in 0..ids.len {
+        if orig_outer[s] is .Some(tidx) && env.tables[ids[s]].outer is .None {
+            let table: Table = schema.tables[tidx]
+            let rel: Relation = table_description(table, !table.without_rowid)
+            rel.outer = .Some(tidx)
+            env.tables[ids[s]] = move rel
+        }
+    }
+    env.retained = saved_retained
 }
 
-priv fn plan_inner_with(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut env: Scope, ids: [u64], starts: [u64], widths: [u64], scans: [SourceScan], mut ests: Vec<SourceEstimate>, base_plan: Plan, mut conjuncts: Vec<Conjunct>, tail_where: TailWhere, mut retained: u64, mut tuple: Tuple, mut tmp: std.bytes.Bytes) -> InnerPlan needs { std.sys.Fs } fails { Error } {
+priv fn plan_inner(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut env: Scope, ids: [u64], starts: [u64], widths: [u64], scans: [SourceScan], mut ests: Vec<SourceEstimate>, base_plan: Plan, mut conjuncts: Vec<Conjunct>, mut retained: u64, mut tuple: Tuple, mut tmp: std.bytes.Bytes) -> InnerPlan needs { std.sys.Fs } fails { Error } {
+    let order_mode: OrderMode = .AllowOverride
+    plan_inner_with(mut p, q, t, schema, mut env, ids, starts, widths, scans, mut ests, base_plan, mut conjuncts, .Defer, mut order_mode, mut retained, mut tuple, mut tmp)?
+}
+
+priv fn plan_inner_with(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut env: Scope, ids: [u64], starts: [u64], widths: [u64], scans: [SourceScan], mut ests: Vec<SourceEstimate>, base_plan: Plan, mut conjuncts: Vec<Conjunct>, tail_where: TailWhere, mut order_mode: OrderMode, mut retained: u64, mut tuple: Tuple, mut tmp: std.bytes.Bytes) -> InnerPlan needs { std.sys.Fs } fails { Error } {
     let n: u64 = ids.len
     let plan: Plan = base_plan
     let single_ids_by_src: Vec<Vec<u64>> = Vec.with_capacity(n)
@@ -1945,11 +1970,20 @@ priv fn plan_inner_with(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut
     }
     let forced_first: Option<u64> = choose_first_inner(q, t, schema, env, ids, starts, ests.view_of(), conjuncts.view_of())
     let need_probe_zero: bool = false
-    if forced_first is .Some(first) && first > 0 && env.tables[ids[0]].outer is .Some {
-        if order_probes_source_zero(q, t, schema, env, ids, starts, ests.view_of(), conjuncts.view_of(), first)? {
-            need_probe_zero = true
-        } else {
-            forced_first = .Some(0)
+    if env.tables[ids[0]].outer is .Some {
+        if forced_first is .Some(first) && first > 0 {
+            if estimate_inner_order(q, t, schema, env, ids, starts, ests.view_of(), conjuncts.view_of(), first, .ProbeZeroOnly)?.probes_zero {
+                need_probe_zero = true
+            } else {
+                forced_first = .Some(0)
+            }
+        }
+    } else if order_mode is .AllowOverride {
+        if choose_first_by_retention(q, t, schema, env, ids, starts, ests.view_of(), conjuncts.view_of(), forced_first)? is .Some(pick) {
+            // Mark before `plan_inner_order` so `plan_and_run_relations` retries
+            // `.Baseline` on either planning- or execution-time `ResourceLimit`.
+            forced_first = .Some(pick)
+            order_mode = .Overrode
         }
     }
     if need_probe_zero {
@@ -1970,19 +2004,13 @@ priv fn plan_inner_with(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut
         }
         // Restore any intermediate state mutated before source 0 lost its probe,
         // then replan with source 0 streamed first.
+        restore_outer_tables(schema, mut env, ids, orig_outer.view_of(), saved_env_retained)
         for s in 0..n {
-            if orig_outer[s] is .Some(tidx) && env.tables[ids[s]].outer is .None {
-                let table: Table = schema.tables[tidx]
-                let rel: Relation = table_description(table, !table.without_rowid)
-                rel.outer = .Some(tidx)
-                env.tables[ids[s]] = move rel
-            }
             ests[s].est_rows = saved_est_rows[s]
             if kept[s].active {
                 kept[s].rows = std.mem.replace(mut saved_kept[s], [])
             }
         }
-        env.retained = saved_env_retained
         retained = saved_retained
         forced_first = .Some(0)
     }

@@ -171,6 +171,10 @@ priv struct SourceEstimate {
     priv table_rows: u64,
     priv est_rows: u64,
     priv selective: bool,
+    /// Conservative upper bound on total table rows (exact for leaf roots,
+    /// `(children + 1) * (usable / 2)` for balanced depth-2 B-trees including
+    /// `WITHOUT ROWID` root cells, `std.u64.MAX` when deeper or unknown).
+    priv row_cap: u64 = std.u64.MAX,
 }
 
 priv enum JoinStep {
@@ -360,9 +364,10 @@ priv fn source_projection(q: Query, table: Table, width: u64, demand: [bool], ne
     }
 }
 
-/// Estimates the row count of a table b-tree from at most two cached pool reads.
-/// Leaf roots return their exact cell count.
-priv fn estimate_table_rows(mut p: Pager, root: u32) -> u64 needs { std.sys.Fs } fails { Error } {
+/// Estimates `(est_rows, row_cap)` for a table b-tree from at most two cached
+/// pool reads. Leaf roots return the exact cell count for both; balanced depth-2
+/// trees cap by the 2-byte cell-pointer limit across the root and its leaves.
+priv fn estimate_table_rows(mut p: Pager, root: u32) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
     let u: u64 = usable(p)
     let (is_leaf, count, child): (bool, u64, u32) = {
         let t: Ticket = fetch(mut p, PageId { raw: root }, .Current, .Seek)?
@@ -382,18 +387,18 @@ priv fn estimate_table_rows(mut p: Pager, root: u32) -> u64 needs { std.sys.Fs }
             fail Error.Corrupt
         }
     }
-    if is_leaf { return count }
+    if is_leaf { return (count, count) }
     let children: u64 = count + 1
-    if child < 2 || child.to_u64() > page_count(p) { return std.num.min(MAX_EST_ROWS, children * 64) }
+    if child < 2 || child.to_u64() > page_count(p) { return (std.num.min(MAX_EST_ROWS, children * 64), std.u64.MAX) }
     let ct: Ticket = fetch(mut p, PageId { raw: child }, .Current, .Seek)?
     let cpage: [u8] = page_view(p, ct)?[0..u]
     let ch: PageLayout = page_layout(cpage, 0)?
-    let est: u64 = if ch.kind == PAGE_LEAF_TABLE || ch.kind == PAGE_LEAF_INDEX {
-        children.saturating_mul(std.num.max(1u64, ch.count))
+    let (est, cap): (u64, u64) = if ch.kind == PAGE_LEAF_TABLE || ch.kind == PAGE_LEAF_INDEX {
+        (children.saturating_mul(std.num.max(1u64, ch.count)), children.saturating_add(1).saturating_mul(u / 2))
     } else {
-        children.saturating_mul(ch.count + 1).saturating_mul(64)
+        (children.saturating_mul(ch.count + 1).saturating_mul(64), std.u64.MAX)
     }
-    std.num.min(MAX_EST_ROWS, std.num.max(1u64, est))
+    (std.num.min(MAX_EST_ROWS, std.num.max(1u64, est)), cap)
 }
 
 priv fn equi_key_from(q: Query, t: TableRef, op: ExprBin, a: u32, b: u32, left: u32, right: u32, start: u64, e: ExprId) -> Option<JoinKey> {
@@ -775,8 +780,7 @@ priv fn collect_sources(q: Query, t: TableRef, n: u64, e: ExprId, mut srcs: Vec<
 
 priv fn collect_join_refs(q: Query, t: TableRef, n: u64, columns: bool, e: ExprId, mut srcs: Vec<u64>) -> bool {
     match q.exprs[e.raw].kind {
-        .Lit(v) => !lit_node_may_fail(q.exprs[e.raw].json_lit, v),
-        .Truth(_) => true,
+        .Lit(_) | .Truth(_) => true,
         .Col(ci) => add_join_ref(t, n, ci, columns, mut srcs),
         .CmpCol(x) => add_join_ref(t, n, x.col, columns, mut srcs),
         .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) => collect_join_refs(q, t, n, columns, x, mut srcs),
@@ -1028,27 +1032,18 @@ priv fn pair_at_level(q: Query, t: TableRef, a: ExprId, b: ExprId, lvl: u64) -> 
         (lvl == 0 || expr_has_src_ge(q, t, a, lvl, 0) || expr_has_src_ge(q, t, b, lvl, 0))
 }
 
-@inline
-priv fn guard_col_may_fail(ci: u32, cols: [ColSpec]) -> bool {
-    col_index_may_fail(cols, ci) || (ci != ROWID_COL && cols[ci].is_json_tvf_val)
-}
-
 /// True when `e` may raise a runtime error if evaluated after an earlier skipped
-/// same-prefix guard. Shares `col_index_may_fail`, `lit_node_may_fail`, and
-/// `expr_op_is_infallible` with `expr_may_fail_mode(q, e, cols, depth, true)`,
-/// adding explicit bounds checks, rejecting JSON-subtype-producing TVF columns
-/// (which append to `tmp` via `computed_json` and can raise `Error.ResourceLimit`
-/// while `Val.JsonText` only indexes `Buf.agg`), and allowing 1-argument
-/// `json_valid(x)` (whose strict parser maps `Error.Sql` and
-/// `Error.ResourceLimit` to `0`) to delegate to `x`.
+/// same-prefix guard. Shares `col_index_may_fail` and `expr_op_is_infallible`
+/// with `expr_may_fail_mode(q, e, cols, depth, true)`, adding explicit bounds
+/// checks and allowing 1-argument `json_valid(x)` (whose strict parser maps
+/// `Error.Sql` and `Error.ResourceLimit` to `0`) to delegate to `x`.
 priv fn guard_expr_may_fail(q: Query, e: ExprId, cols: [ColSpec], depth: u32) -> bool {
     if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
     let node = q.exprs[e.raw]
     match node.kind {
-        .Lit(v) => lit_node_may_fail(node.json_lit, v),
-        .Col(ci) => guard_col_may_fail(ci, cols),
-        .CmpCol(cc) => guard_col_may_fail(cc.col, cols),
-        .Truth(_) | .Rowid => false,
+        .Lit(_) | .Truth(_) | .Rowid => false,
+        .Col(ci) => col_index_may_fail(cols, ci),
+        .CmpCol(cc) => col_index_may_fail(cols, cc.col),
         _ if expr_op_is_infallible(node.kind, .JsonValid1) =>
             expr_any_std_child(q, node.kind, .GuardMayFail, depth + 1, cols, []),
         _ => true,
@@ -1352,21 +1347,14 @@ priv struct SrcColBound {
 priv fn cmp_src_bound(lit: Val, prev: Val, aff: Affinity, coll: Collation, lits: [u8]) -> Option<Ordering> {
     let buf: Buf = Buf { row: b"", lits, agg: b"" }
     if aff is .Text && is_num(lit) && is_num(prev) {
-        let ab: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
-        let bb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
-        push_val(lit, buf, mut ab)
-        push_val(prev, buf, mut bb)
-        return .Some(compare_text(ab.view_of(), bb.view_of(), coll))
+        return .Some(cmp_text_nums(lit, prev, coll, buf))
     }
     compare(lit, aff, prev, .None, coll, buf)
 }
 
 priv fn tighter_edge(edge: Edge, cur: Option<Edge>, want: Ordering, aff: Affinity, coll: Collation, lits: [u8]) -> bool {
     let .Some(prev) = cur else { return true }
-    match cmp_src_bound(edge.value, prev.value, aff, coll, lits) {
-        .Some(ord) => (ord == want) || (ord is .Equal && !edge.inclusive && prev.inclusive),
-        .None => false,
-    }
+    edge_is_tighter(cmp_src_bound(edge.value, prev.value, aff, coll, lits), want, edge.inclusive, prev.inclusive)
 }
 
 priv fn update_src_bound(op: u8, lit: Val, aff: Affinity, coll: Collation, lits: [u8], mut b: SrcColBound) {
@@ -1547,11 +1535,13 @@ priv fn plan_src_access(mut p: Pager, q: Query, t: TableRef, schema: Schema, tab
     if range.lo == range.hi {
         return SourceEstimate { access: .RowidPoint(range.lo), table_rows: 1, est_rows: 1, selective: true }
     }
-    let table_rows: u64 = estimate_table_rows(mut p, table.root)?
+    let (table_rows, row_cap): (u64, u64) = estimate_table_rows(mut p, table.root)?
     if table_rows == 0 {
-        return SourceEstimate { access: .Empty, table_rows: 0, est_rows: 0, selective: true }
+        return SourceEstimate { access: .Empty, table_rows: 0, est_rows: 0, selective: true, row_cap: 0 }
     }
-    plan_src_access_with_rows(q, t, schema, table_idx, table, hint, start, exprs, range, table_rows, [], false)
+    let est = plan_src_access_with_rows(q, t, schema, table_idx, table, hint, start, exprs, range, table_rows, [], false)
+    est.row_cap = row_cap
+    est
 }
 
 priv fn index_access_est(table_rows: u64, shape: BoundShape, role: IndexRole, int_span: Option<u64>) -> (u64, bool) {
@@ -1733,8 +1723,7 @@ priv fn build_filter_split(
         let node = q.exprs[i]
         if expr_op_is_infallible(node.kind, .Absent) { continue }
         match node.kind {
-            .Lit(v) => if lit_node_may_fail(node.json_lit, v) { return .None },
-            .Truth => (),
+            .Lit | .Truth => (),
             .Col(ci) => {
                 if !mark_source_column(table, start, width, ci, mut f_demand) { return .None }
             }

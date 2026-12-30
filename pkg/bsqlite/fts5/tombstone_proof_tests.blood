@@ -1,0 +1,451 @@
+/// Formal state-machine conformance proof for the bounded direct-mapped FTS5
+/// tombstone page cache (`FtsTombCache`, #12474).
+namespace bsqlite
+
+@derive(Copy, Eq, Hash)
+priv enum TombSlot0 { Empty, Pg0, PgCol }
+
+@derive(Copy, Eq, Hash)
+priv enum TombSlot1 { Empty, Pg1 }
+
+@derive(Copy, Eq, Hash)
+priv struct TombState {
+    priv allocated: bool = false,
+    priv slot0: TombSlot0 = .Empty,
+    priv slot1: TombSlot1 = .Empty,
+    priv cache_retained: u64 = 0,
+    priv caller_retained: u64 = 100,
+    priv last_action: TombAction = .Release,
+    priv last_got: bool = false,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum TombAction {
+    LookupPg0Hit,
+    LookupPg0Miss,
+    LookupPgColHit,
+    LookupPg1Hit,
+    LookupMissingSlot0,
+    LookupTightSlot1,
+    Release,
+}
+
+@derive(Copy)
+priv enum TombFault {
+    None,
+    SkipEvictRefund,
+    LeakOnFault,
+    StaleSlotHit,
+}
+
+@derive(Copy)
+priv struct TombSpec {
+    priv slot_bytes: u64,
+    priv pg0_bytes: u64,
+    priv pg_col_bytes: u64,
+    priv pg1_bytes: u64,
+    priv base_retained: u64 = 100,
+    priv fault: TombFault = .None,
+}
+
+priv fn tomb_slot0_bytes(m: TombSpec, s0: TombSlot0) -> u64 {
+    match s0 {
+        .Empty => 0,
+        .Pg0 => m.pg0_bytes,
+        .PgCol => m.pg_col_bytes,
+    }
+}
+
+priv fn tomb_slot1_bytes(m: TombSpec, s1: TombSlot1) -> u64 {
+    match s1 {
+        .Empty => 0,
+        .Pg1 => m.pg1_bytes,
+    }
+}
+
+priv fn tomb_expected_retained(m: TombSpec, s: TombState) -> u64 {
+    if !s.allocated { return 0 }
+    m.slot_bytes + tomb_slot0_bytes(m, s.slot0) + tomb_slot1_bytes(m, s.slot1)
+}
+
+priv fn tomb_oracle_deleted(a: TombAction) -> Option<bool> {
+    match a {
+        .LookupPg0Hit => .Some(true),
+        .LookupPg0Miss => .Some(false),
+        .LookupPgColHit => .Some(true),
+        .LookupPg1Hit => .Some(true),
+        .LookupMissingSlot0 | .LookupTightSlot1 | .Release => .None,
+    }
+}
+
+priv fn tomb_page_has_key(slot0: TombSlot0, a: TombAction) -> bool {
+    match (slot0, a) {
+        (.Pg0, .LookupPg0Hit) => true,
+        (.PgCol, .LookupPgColHit) => true,
+        _ => false,
+    }
+}
+
+impl verify.Model<TombState, TombAction> for TombSpec {
+    fn init(m: Self, mut out: Vec<TombState>) {
+        out.push(TombState { caller_retained: m.base_retained })
+    }
+
+    fn actions(_m: Self, s: TombState, mut out: Vec<TombAction>) {
+        out.push(.LookupPg0Hit)
+        out.push(.LookupPg0Miss)
+        out.push(.LookupPgColHit)
+        out.push(.LookupPg1Hit)
+        out.push(.LookupMissingSlot0)
+        out.push(.LookupTightSlot1)
+        if s.allocated { out.push(.Release) }
+    }
+
+    fn step(m: Self, s: TombState, a: TombAction) -> Option<TombState> {
+        let n = s
+        n.last_action = a
+        n.last_got = false
+        if !n.allocated && !(a is .Release) {
+            n.allocated = true
+            n.cache_retained += m.slot_bytes
+            n.caller_retained += m.slot_bytes
+        }
+        match a {
+            .LookupPg0Hit | .LookupPg0Miss => {
+                if !(n.slot0 is .Pg0) {
+                    if m.fault is .StaleSlotHit && n.slot0 is .PgCol {
+                        n.last_got = tomb_page_has_key(n.slot0, a)
+                        return .Some(n)
+                    }
+                    let old = tomb_slot0_bytes(m, n.slot0)
+                    if !(m.fault is .SkipEvictRefund) {
+                        n.cache_retained = n.cache_retained.saturating_sub(old)
+                        n.caller_retained = n.caller_retained.saturating_sub(old)
+                    }
+                    n.slot0 = .Pg0
+                    n.cache_retained += m.pg0_bytes
+                    n.caller_retained += m.pg0_bytes
+                }
+                n.last_got = tomb_page_has_key(n.slot0, a)
+            }
+            .LookupPgColHit => {
+                if !(n.slot0 is .PgCol) {
+                    if m.fault is .StaleSlotHit && n.slot0 is .Pg0 {
+                        n.last_got = tomb_page_has_key(n.slot0, a)
+                        return .Some(n)
+                    }
+                    let old = tomb_slot0_bytes(m, n.slot0)
+                    if !(m.fault is .SkipEvictRefund) {
+                        n.cache_retained = n.cache_retained.saturating_sub(old)
+                        n.caller_retained = n.caller_retained.saturating_sub(old)
+                    }
+                    n.slot0 = .PgCol
+                    n.cache_retained += m.pg_col_bytes
+                    n.caller_retained += m.pg_col_bytes
+                }
+                n.last_got = tomb_page_has_key(n.slot0, a)
+            }
+            .LookupPg1Hit => {
+                if !(n.slot1 is .Pg1) {
+                    n.slot1 = .Pg1
+                    n.cache_retained += m.pg1_bytes
+                    n.caller_retained += m.pg1_bytes
+                }
+                n.last_got = true
+            }
+            .LookupMissingSlot0 => {
+                let old = tomb_slot0_bytes(m, n.slot0)
+                n.slot0 = .Empty
+                if !(m.fault is .LeakOnFault) {
+                    n.cache_retained = n.cache_retained.saturating_sub(old)
+                    n.caller_retained = n.caller_retained.saturating_sub(old)
+                }
+            }
+            .LookupTightSlot1 => {
+                let old = tomb_slot1_bytes(m, n.slot1)
+                n.slot1 = .Empty
+                if !(m.fault is .LeakOnFault) {
+                    n.cache_retained = n.cache_retained.saturating_sub(old)
+                    n.caller_retained = n.caller_retained.saturating_sub(old)
+                }
+            }
+            .Release => {
+                n.caller_retained = n.caller_retained.saturating_sub(n.cache_retained)
+                n.cache_retained = 0
+                n.allocated = false
+                n.slot0 = .Empty
+                n.slot1 = .Empty
+            }
+        }
+        .Some(n)
+    }
+
+    fn check(m: Self, s: TombState, mut broken: Vec<verify.FailureId>) {
+        if tomb_oracle_deleted(s.last_action) is .Some(want) && s.last_got != want {
+            broken.push(verify.FailureId.invariant("tomb_cache", .Custom("oracle")))
+        }
+        let want = tomb_expected_retained(m, s)
+        if s.cache_retained != want {
+            broken.push(verify.FailureId.invariant("tomb_cache", .Custom("cache_retained")))
+        }
+        if s.caller_retained != m.base_retained + want {
+            broken.push(verify.FailureId.invariant("tomb_cache", .Custom("caller_retained")))
+        }
+    }
+}
+
+impl verify.Named<TombAction> for TombSpec {
+    fn action_name(_m: Self, a: TombAction) -> str {
+        match a {
+            .LookupPg0Hit => "lookup pg0 hit",
+            .LookupPg0Miss => "lookup pg0 miss",
+            .LookupPgColHit => "lookup pg_col hit",
+            .LookupPg1Hit => "lookup pg1 hit",
+            .LookupMissingSlot0 => "lookup missing slot0",
+            .LookupTightSlot1 => "lookup tight slot1",
+            .Release => "release",
+        }
+    }
+}
+
+priv const TOMB_PROOF_N_PG: u64 = 40_000
+priv const TOMB_PROOF_SEGID: u64 = 77
+priv const TOMB_PROOF_BASE: u64 = 100
+priv const TOMB_PROOF_PG0_BYTES: u64 = 8 + 32 * 4
+priv const TOMB_PROOF_PGCOL_BYTES: u64 = 8 + 48 * 4
+priv const TOMB_PROOF_PG1_BYTES: u64 = 8 + 32 * 4
+priv const TOMB_PROOF_PGBIG_BYTES: u64 = 8 + 64 * 4
+
+priv struct TombSut {
+    priv path: Vec<TombAction> = [],
+    priv seen: TombState = TombState { caller_retained: TOMB_PROOF_BASE },
+    priv prefixes: Map<Vec<TombAction>, TombState> = Map.new(),
+}
+
+priv fn replay_tomb_cache(path: [TombAction]) -> TombState needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_writer("/fts_tomb_proof.db", "/")?
+    defer Database.close(move db)
+    let _ = db.exec(
+        "CREATE VIRTUAL TABLE cd USING fts5(body, content='', contentless_delete=1);
+         INSERT INTO cd(rowid, body) VALUES (1, 'seed');
+         BEGIN IMMEDIATE;",
+    )?
+    let .Some(cat) = db.session.catalog else { fail .Corrupt }
+    let .Some(fi) = cat.schema.fts_index("cd") else { fail .Corrupt }
+    let sh = fts_open_shadows_cat(cat, cat.schema.fts[fi])?
+    let dec = decode_new()
+
+    let cap = FTS_TOMB_MAX_PAGES
+    let pg0 = Vec.filled(TOMB_PROOF_PG0_BYTES, 0u8)
+    pg0[0] = 4u8
+    if fts_tomb_add_to_page(mut pg0, false, TOMB_PROOF_N_PG, TOMB_PROOF_N_PG)? != 0u8 { fail .Corrupt }
+    let pg_col = Vec.filled(TOMB_PROOF_PGCOL_BYTES, 0u8)
+    pg_col[0] = 4u8
+    if fts_tomb_add_to_page(mut pg_col, false, TOMB_PROOF_N_PG, cap)? != 0u8 { fail .Corrupt }
+    let pg1 = Vec.filled(TOMB_PROOF_PG1_BYTES, 0u8)
+    pg1[0] = 4u8
+    if fts_tomb_add_to_page(mut pg1, false, TOMB_PROOF_N_PG, 1u64)? != 0u8 { fail .Corrupt }
+    let pg_big = Vec.filled(TOMB_PROOF_PGBIG_BYTES, 0u8)
+    pg_big[0] = 4u8
+    fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(TOMB_PROOF_SEGID, 0), pg0.view_of(), mut db.session.tree)?
+    fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(TOMB_PROOF_SEGID, cap), pg_col.view_of(), mut db.session.tree)?
+    fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(TOMB_PROOF_SEGID, 1), pg1.view_of(), mut db.session.tree)?
+    fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(TOMB_PROOF_SEGID, cap + 1), pg_big.view_of(), mut db.session.tree)?
+
+    let seg = FtsSeg { segid: TOMB_PROOF_SEGID, pgno_first: 1, pgno_last: 1, n_pg_tombstone: TOMB_PROOF_N_PG }
+    let tc = fts_tomb_cache_new(seg)
+    let ret: u64 = TOMB_PROOF_BASE
+    let last_action = TombAction.Release
+    let last_got = false
+    for a in path {
+        last_action = a
+        last_got = false
+        match a {
+            .LookupPg0Hit => {
+                last_got = fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, TOMB_PROOF_N_PG.to_i64(), mut ret, mut dec)?
+            }
+            .LookupPg0Miss => {
+                last_got = fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, (TOMB_PROOF_N_PG * 2).to_i64(), mut ret, mut dec)?
+            }
+            .LookupPgColHit => {
+                last_got = fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, cap.to_i64(), mut ret, mut dec)?
+            }
+            .LookupPg1Hit => {
+                last_got = fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, 1, mut ret, mut dec)?
+            }
+            .LookupMissingSlot0 => {
+                if !((try fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, (cap * 2).to_i64(), mut ret, mut dec)) is .Err(.Corrupt)) {
+                    fail .Corrupt
+                }
+            }
+            .LookupTightSlot1 => {
+                let before_had_pg1 = tc.slots.len() > 1 && (tc.slots[1] is .Some)
+                if tc.slots.len() == 0 {
+                    // Allocate slots first under normal budget so the tight probe specifically exercises slot-1 OOM.
+                    let _ = fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, (TOMB_PROOF_N_PG * 2).to_i64(), mut ret, mut dec)?
+                    // Evict slot 0 back to empty via missing lookup so slot 0 matches model state.
+                    let _ = try fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, (cap * 2).to_i64(), mut ret, mut dec)
+                }
+                let tight = MAX_RETAINED
+                if !((try fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, (cap + 1).to_i64(), mut tight, mut dec)) is .Err(.ResourceLimit)) {
+                    fail .Corrupt
+                }
+                let want_tight = if before_had_pg1 { MAX_RETAINED - TOMB_PROOF_PG1_BYTES } else { MAX_RETAINED }
+                if tight != want_tight { fail .Corrupt }
+                if before_had_pg1 { ret = ret.saturating_sub(TOMB_PROOF_PG1_BYTES) }
+            }
+            .Release => fts_tomb_cache_release(mut tc, mut ret),
+        }
+    }
+    let allocated = tc.slots.len() > 0
+    if allocated && tc.slots.len() != cap { fail .Corrupt }
+    let slot0: TombSlot0 = if !allocated { .Empty } else {
+        match tc.slots[0] {
+            .None => .Empty,
+            .Some(entry) if entry.ipg == 0 => .Pg0,
+            .Some(entry) if entry.ipg == cap => .PgCol,
+            .Some(_) => fail .Corrupt,
+        }
+    }
+    let slot1: TombSlot1 = if !allocated { .Empty } else {
+        match tc.slots[1] {
+            .None => .Empty,
+            .Some(entry) if entry.ipg == 1 => .Pg1,
+            .Some(_) => fail .Corrupt,
+        }
+    }
+    let _ = db.exec("ROLLBACK;")?
+    TombState {
+        allocated,
+        slot0,
+        slot1,
+        cache_retained: tc.retained,
+        caller_retained: ret,
+        last_action,
+        last_got,
+    }
+}
+
+impl verify.Sut<TombState, TombAction> for TombSut {
+    fn reset(mut sut: Self) {
+        sut.path.clear()
+        sut.seen = TombState { caller_retained: TOMB_PROOF_BASE }
+    }
+
+    fn observe(sut: Self) -> TombState { sut.seen }
+
+    fn apply(mut sut: Self, a: TombAction) fails { verify.Refused } {
+        sut.path.push(a)
+        if sut.prefixes.lookup(sut.path) is .Some(seen) {
+            sut.seen = seen
+            return
+        }
+        provide { std.sys.MemFs } {
+            sut.seen = replay_tomb_cache(sut.path.view_of()) catch { _ => fail verify.Refused {} }
+            sut.prefixes.insert(sut.path.clone(), sut.seen)
+        }
+    }
+}
+
+test "FtsTombCache proves bounded slot eviction, fault refunds, and oracle conformance" {
+    let probe_slots: Vec<Option<FtsTombSlot>> = Vec.with_capacity(FTS_TOMB_MAX_PAGES)
+    let slot_bytes = vec_alloc_bytes(probe_slots.cap(), std.mem.size_of<Option<FtsTombSlot>>())
+    let base_spec = TombSpec {
+        slot_bytes,
+        pg0_bytes: TOMB_PROOF_PG0_BYTES,
+        pg_col_bytes: TOMB_PROOF_PGCOL_BYTES,
+        pg1_bytes: TOMB_PROOF_PG1_BYTES,
+        base_retained: TOMB_PROOF_BASE,
+    }
+    let sp = verify.spec<TombSpec, TombState, TombAction>(base_spec)
+    let g = sp.explore(.{ deadlock: false })
+
+    // Mutation checks prove the spec catches forgotten eviction refunds, fault leaks, and stale slot hits.
+    verify.assert_all_break([
+        verify.breaks(
+            "skip evict refund",
+            verify.spec<TombSpec, TombState, TombAction>(TombSpec { fault: .SkipEvictRefund, ..base_spec }).try_explore(.{ deadlock: false }).verdict,
+            kind: .Some(.Custom("cache_retained")),
+        ),
+        verify.breaks(
+            "leak on fault",
+            verify.spec<TombSpec, TombState, TombAction>(TombSpec { fault: .LeakOnFault, ..base_spec }).try_explore(.{ deadlock: false }).verdict,
+            kind: .Some(.Custom("cache_retained")),
+        ),
+        verify.breaks(
+            "stale slot hit",
+            verify.spec<TombSpec, TombState, TombAction>(TombSpec { fault: .StaleSlotHit, ..base_spec }).try_explore(.{ deadlock: false }).verdict,
+            kind: .Some(.Custom("oracle")),
+        ),
+    ])
+
+    // Exhaustive conformance against the real FtsTombCache implementation.
+    let sut = TombSut {}
+    sp.conform(g, mut sut, .{})
+    assert sut.prefixes.len() == g.generated_edges()
+}
+
+test "FtsTombCache honors small page counts, collision-free cap, and 31-bit read limit" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/fts_tomb_bounds.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec(
+            "CREATE VIRTUAL TABLE cd USING fts5(body, content='', contentless_delete=1);
+             INSERT INTO cd(rowid, body) VALUES (1, 'seed');
+             BEGIN IMMEDIATE;",
+        )?
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let .Some(fi) = cat.schema.fts_index("cd") else { fail Error.Corrupt }
+        let sh = fts_open_shadows_cat(cat, cat.schema.fts[fi])?
+        let dec = decode_new()
+        let elem = std.mem.size_of<Option<FtsTombSlot>>()
+
+        // Small n_pg allocates only n_pg slots (collision-free up to FTS_TOMB_MAX_PAGES).
+        let pg_small = Vec.filled(8 + 32 * 4, 0u8)
+        pg_small[0] = 4u8
+        fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(78, 2), pg_small.view_of(), mut db.session.tree)?
+        let tc_small = fts_tomb_cache_new(FtsSeg { segid: 78, pgno_first: 1, pgno_last: 1, n_pg_tombstone: 3 })
+        let r_small: u64 = 0
+        assert !fts_tomb_is_deleted(mut db.session.pager, sh, mut tc_small, 2, mut r_small, mut dec)?
+        assert tc_small.slots.len() == 3
+
+        let p127_0 = Vec.filled(8 + 32 * 4, 0u8)
+        p127_0[0] = 4u8
+        assert fts_tomb_add_to_page(mut p127_0, false, 127, 127u64)? == 0u8
+        let p127_64 = Vec.filled(8 + 32 * 4, 0u8)
+        p127_64[0] = 4u8
+        assert fts_tomb_add_to_page(mut p127_64, false, 127, 64u64)? == 0u8
+        fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(76, 0), p127_0.view_of(), mut db.session.tree)?
+        fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(76, 64), p127_64.view_of(), mut db.session.tree)?
+        let tc127 = fts_tomb_cache_new(FtsSeg { segid: 76, pgno_first: 1, pgno_last: 1, n_pg_tombstone: 127 })
+        let r127: u64 = 0
+        assert fts_tomb_is_deleted(mut db.session.pager, sh, mut tc127, 127, mut r127, mut dec)?
+        assert fts_tomb_is_deleted(mut db.session.pager, sh, mut tc127, 64, mut r127, mut dec)?
+        assert tc127.slots.len() == 127
+        assert tc127.slots[0] is .Some && tc127.slots[64] is .Some
+        assert tc127.retained == vec_alloc_bytes(tc127.slots.cap(), elem) + p127_0.len() + p127_64.len()
+        assert r127 == tc127.retained
+
+        // Max 31-bit n_pg reads cleanly with capped slots; 2^31 fails Corrupt.
+        let max_pg = FTS_TOMB_MAX_READ_PAGES
+        let pg_max = Vec.filled(8 + 32 * 8, 0u8)
+        pg_max[0] = 8u8
+        assert fts_tomb_add_to_page(mut pg_max, false, max_pg, max_pg - 1)? == 0u8
+        fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(79, max_pg - 1), pg_max.view_of(), mut db.session.tree)?
+        let tc_max = fts_tomb_cache_new(FtsSeg { segid: 79, pgno_first: 1, pgno_last: 1, n_pg_tombstone: max_pg })
+        let r_max: u64 = 0
+        assert fts_tomb_is_deleted(mut db.session.pager, sh, mut tc_max, (max_pg - 1).to_i64(), mut r_max, mut dec)?
+        assert tc_max.slots.len() == FTS_TOMB_MAX_PAGES
+
+        // Cold slot-table allocation failure leaves cache empty and caller retained unchanged.
+        let tc_cold = fts_tomb_cache_new(FtsSeg { segid: 78, pgno_first: 1, pgno_last: 1, n_pg_tombstone: 3 })
+        let r_cold = MAX_RETAINED
+        assert (try fts_tomb_is_deleted(mut db.session.pager, sh, mut tc_cold, 2, mut r_cold, mut dec)) is .Err(.ResourceLimit)
+        assert tc_cold.slots.len() == 0 && tc_cold.retained == 0 && r_cold == MAX_RETAINED
+
+        let tc_bad = fts_tomb_cache_new(FtsSeg { segid: 79, pgno_first: 1, pgno_last: 1, n_pg_tombstone: max_pg + 1 })
+        let r_bad: u64 = 0
+        assert (try fts_tomb_is_deleted(mut db.session.pager, sh, mut tc_bad, 1, mut r_bad, mut dec)) is .Err(.Corrupt)
+        let _ = db.exec("ROLLBACK;")?
+    }
+}

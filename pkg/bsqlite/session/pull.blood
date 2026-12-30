@@ -258,6 +258,10 @@ priv fn start_read(mut s: Session, prog: Program, values: [OwnedVal], fragments:
     // hand: a private expression arena while binding resolves names and
     // specializes comparisons. The parsed plan never sees execution values.
     let q = src.clone()
+    if q.bounds.len() > 0 {
+        stamp_sql_clock(mut s.pager)
+        q.sql = live_sql(s.pager)
+    }
     resolve_operands(mut q, values)?
     let env = Scope { tables: [], retained: 0, statements: 0, params: values, pass: .Execute(fragments), hash_key: s.hash_key }
     let rel = relation()
@@ -311,10 +315,12 @@ priv fn start_join(mut s: Session, mut jp: JoinPlan, values: [OwnedVal], mut rea
         }
     }
     defer { restore_join_plan(mut jp) }
-    if jp.query.operands.len() > 0 || jp.query.bounds.len() > 0 {
-        resolve_operands(mut jp.query, values)?
-    }
     stamp_sql_clock(mut s.pager)
+    let live: SqlState = live_sql(s.pager)
+    jp.query.sql = live
+    if jp.query.operands.len() > 0 || jp.query.bounds.len() > 0 {
+        resolve_operands_unfolded(mut jp.query, values)?
+    }
     if jp.query.bad_limit is .Some(at) { fail Error.Sql { at } }
     if jp.query.limit == .Some(0) {
         if !(s.pager.stepped && s.pager.lease.access is .Reader) { watch_lease(s.pager)? }
@@ -322,8 +328,6 @@ priv fn start_join(mut s: Session, mut jp: JoinPlan, values: [OwnedVal], mut rea
         ss_page_access(mut s)
         return
     }
-    let live: SqlState = live_sql(s.pager)
-    jp.query.sql = live
     jp.tuple.sql = live
     jp.tuple.steps = 0
     for i in 0..n {
@@ -543,8 +547,10 @@ priv fn start_bound_read(mut s: Session, mut bp: BoundReadPlan, values: [OwnedVa
     let table: Table = schema.tables[bp.table_idx]
     if table.root != bp.table_root || table.root.to_u64() > page_count(s.pager) { fail Error.Corrupt }
     defer { restore_bound_read(mut bp) }
+    stamp_sql_clock(mut s.pager)
+    bp.query.sql = live_sql(s.pager)
     if bp.query.operands.len() > 0 || bp.query.bounds.len() > 0 {
-        resolve_operands(mut bp.query, values)?
+        resolve_operands_unfolded(mut bp.query, values)?
     }
     let t = table_ref_of(table)
     for (i, original) in bp.param_cmps {
@@ -552,8 +558,6 @@ priv fn start_bound_read(mut s: Session, mut bp: BoundReadPlan, values: [OwnedVa
             bp.query.exprs[i].kind = folded
         }
     }
-    stamp_sql_clock(mut s.pager)
-    bp.query.sql = live_sql(s.pager)
     if bp.query.bad_limit is .Some(at) { fail Error.Sql { at } }
     if bp.query.limit == .Some(0) {
         if !(s.pager.stepped && s.pager.lease.access is .Reader) { watch_lease(s.pager)? }
@@ -568,7 +572,7 @@ priv fn start_bound_read(mut s: Session, mut bp: BoundReadPlan, values: [OwnedVa
     // As in run_bound, prove the order with the bound LIMIT. The physical
     // probe owns the adaptive budget and retry policy for all other indexes.
     let index_order: Option<Direction> = .None
-    if !bp.query.order.is_empty() && index is .Some(ix) && ix.tail is .Rowid &&
+    if !bp.query.has_agg && !bp.query.order.is_empty() && index is .Some(ix) && ix.tail is .Rowid &&
         !query_uses_generated(t, bp.query) &&
         trim_index_order(schema, bp.query, t, ix, MAX_INDEX_IDS) is .Some((_, reverse)) {
         index_order = .Some(if reverse { .Desc } else { .Asc })

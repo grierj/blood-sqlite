@@ -15,9 +15,8 @@ priv struct Cli {
     @cli.Command(positional: true, value_name: "SQL", help: "SQL script (default: standard input)") priv sql: Option<str>,
 }
 
-/// Writes an informational page (help, version, completions) to stdout. `cli.report` would
-/// swallow a failed write, and a page that never landed must not look like success: a broken
-/// pipe is the reader hanging up, a quiet success, and any other write failure is an I/O error.
+/// Writes an informational page (help, version, completions) to stdout via `cli.report`,
+/// rejecting flags combined with other arguments.
 priv fn info(words: Vec<str>, move u: cli.Usage) -> u8 needs { std.sys.Stdio } {
     // The shared parser short-circuits at -h or -V even inside a cluster.
     // Here an informational action is the entire command, never a prefix.
@@ -29,12 +28,7 @@ priv fn info(words: Vec<str>, move u: cli.Usage) -> u8 needs { std.sys.Stdio } {
         .Error => false,
     }
     if !standalone { return cli.report(cli.refuse("error: use help, version or completions on its own")) }
-    try {
-        let _ = std.sys.Stdio.write_out_or_broken_pipe(u.message)?
-        0
-    } catch {
-        std.sys.IoError { .. } => 1,
-    }
+    cli.report(move u)
 }
 
 /// The refusal of a boolean flag named twice, rendered from the one `Spec` like every other
@@ -76,7 +70,7 @@ priv fn script_text(operand: Option<str>) -> Option<str> needs { std.sys.Stdio }
 /// it and a hung-up reader is `BrokenPipe` (a quiet success). Only an answer past 64 KiB
 /// spills to the temp directory; a failed script writes nothing to stdout. Unusable input
 /// is exit 2 here, at the CLI boundary; every engine failure is exit 1.
-priv fn run(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+priv fn run(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let .Some(sql) = script_text(c.sql)? else {
         std.sys.Stdio.eprintln("bsqlite: ${bsqlite.error_text(bsqlite.Error.Usage)}")
         return 2
@@ -105,7 +99,7 @@ priv fn run(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sy
     0
 }
 
-pub fn exec_words(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+pub fn exec_words(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let c: Cli = try { cli.parse_versioned<Cli>("bsqlite", VERSION, words)? } catch {
         u => return match u.kind {
             .Version | .Help { .. } | .Completion { .. } => info(words, move u),
@@ -129,7 +123,7 @@ priv fn report_failure(e: bsqlite.Error) -> u8 needs { std.sys.Stdio } {
     1u8
 }
 
-pub fn exec_raw_words(raw_args: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+pub fn exec_raw_words(raw_args: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let words: Vec<str> = try { cli.decode_words(raw_args)? } catch {
         err => return cli.report(cli.refuse("error: ${err.message()}")),
     }
@@ -137,7 +131,7 @@ pub fn exec_raw_words(raw_args: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
         std.sys.Process.ignore_sigpipe()
         let raw_args: Vec<std.bytes.Bytes> = std.os.args_bytes()
         exec_raw_words(raw_args.view_of())

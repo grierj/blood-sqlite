@@ -71,13 +71,7 @@ priv fn ne_ptrs(page: std.bytes.Bytes, h: u64, width: u64) -> Vec<u64> fails { E
 
 priv fn ne_ptrs_are(page: std.bytes.Bytes, h: u64, want: [u64]) -> bool fails { Error } {
     let got = ne_ptrs(page, h, 8)?
-    ne_same(got.view_of(), want)
-}
-
-priv fn ne_same(a: [u64], b: [u64]) -> bool {
-    if a.len != b.len { return false }
-    for i in 0..a.len { if a[i] != b[i] { return false } }
-    true
+    std.slice.eq(got.view_of(), want)
 }
 
 priv fn ne_four() -> std.bytes.Bytes fails { Error } {
@@ -215,7 +209,7 @@ test "node edit branch cells carry their child link in and out" {
     let free = ne_node(page, 2, g, spec)?.free_bytes
     let key = tt_key(15, 15, 20)?
     let cell = std.bytes.Bytes.new()
-    push_be32(mut cell, 12)
+    cell.push_u32_be(12)
     cell_body(.IndexLeaf, .None, key.view_of(), .None, 512, mut body)?
     cell.push_bytes(body.view_of())
     assert ne_edit(mut page, 2, g, spec, .Insert(2), cell.view_of())?

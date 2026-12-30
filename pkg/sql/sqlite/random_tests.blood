@@ -1,0 +1,217 @@
+/// Tests for `bsqlite.sql` per-connection `std.sys.Random` seeding.
+namespace bsqlite.sql
+
+priv layer SeqRandom(counter: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let id = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(counter, { a =>
+            std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.AcqRel)
+        })
+        let out: Vec<u8> = Vec.with_capacity<u8>(n)
+        for i in 0u64..n {
+            let b: u64 = if i < 8u64 { (id >> (i * 8u64)) & 0xffu64 } else { (i ^ id) & 0xffu64 }
+            out.push(b.to_u8())
+        }
+        out
+    }
+}
+
+priv layer FailRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
+priv layer ShortRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        Vec.filled(16u64, 0x55u8)
+    }
+}
+
+priv fn read_counter(c: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(c, { a =>
+        std.sync.Atomic.load(a, std.sync.Ordering.Acquire)
+    })
+}
+
+test "Memory, MemoryWith, and OpenBytes draw distinct seeds and support random defaults" {
+    let ctr = std.sync.Shared.new_atomic<u64>(1u64)
+    defer std.sync.Shared.release_atomic<u64>(move ctr)
+    provide { std.sys.Clock.Fixed, SeqRandom(ctr) } {
+        let m1: str = provide { Memory } {
+            sql.scalar<str>("SELECT lower(hex(randomblob(16)))", [])?
+        }
+        let m2: str = provide { MemoryWith(.{}) } {
+            sql.scalar<str>("SELECT lower(hex(randomblob(16)))", [])?
+        }
+        let (m3, img): (str, Vec<u8>) = provide { OpenBytes([], .{}) } {
+            let tok = sql.scalar<str>("SELECT lower(hex(randomblob(16)))", [])?
+            sql.exec_script("CREATE TABLE t(id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))), v INT)")?
+            let _ = sql.exec("INSERT INTO t(v) VALUES (1), (2), (3)", [])?
+            assert sql.scalar<i64>("SELECT count(DISTINCT id) FROM t", [])? == 3
+            (tok, Sqlite.export_bytes()?)
+        }
+        let m4: str = provide { OpenBytes(move img, .{}) } {
+            assert sql.scalar<i64>("SELECT count(*) FROM t", [])? == 3
+            let _ = sql.exec("INSERT INTO t(v) VALUES (4)", [])?
+            assert sql.scalar<i64>("SELECT count(DISTINCT id) FROM t", [])? == 4
+            sql.scalar<str>("SELECT lower(hex(randomblob(16)))", [])?
+        }
+        assert m1 != m2
+        assert m1 != m3
+        assert m2 != m3
+        assert m3 != m4
+        assert read_counter(ctr) == 5u64
+    }
+}
+
+test "sql.sqlite layers fail with Connection when std.sys.Random fails or returns short bytes" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, FailRandom } {
+        assert (try { provide { Memory } { () } }) is .Err(.Connection)
+        assert (try { provide { OpenBytes([], .{}) } { () } }) is .Err(.Connection)
+        assert (try { provide { Open("/fail.db", .{}) } { () } }) is .Err(.Connection)
+    }
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, ShortRandom } {
+        assert (try { provide { Memory } { () } }) is .Err(.Connection)
+        assert (try { provide { OpenBytes([], .{}) } { () } }) is .Err(.Connection)
+        assert (try { provide { Open("/short.db", .{}) } { () } }) is .Err(.Connection)
+    }
+}
+
+test "sql.sqlite.Open seeds writer, WAL readers, and reopened connections independently" {
+    if !supports_wal_readers() { return }
+    let ctr = std.sync.Shared.new_atomic<u64>(10u64)
+    defer std.sync.Shared.release_atomic<u64>(move ctr)
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, SeqRandom(ctr) } {
+        let dir = std.r#test.TempDir.with_prefix("sql-sqlite-rand")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(std.r#test.TempDir.path(dir), "rand.db")
+
+        provide { Open(db_path, .{}) } {
+            sql.exec_script("CREATE TABLE t(x INT); INSERT INTO t VALUES (1)")?
+        }
+        let before_pool = read_counter(ctr)
+        let pool = pool_open(db_path, 2u64, DEFAULT_BUSY_TIMEOUT_MS)?
+        defer pool_close(move pool)
+        assert pool_reader_count(pool) == 2u64
+        // 1 writer + 2 WAL readers = 3 independent 32-byte draws.
+        assert read_counter(ctr) == before_pool + 3u64
+
+        // Reopening a reader and a writer each draws a fresh 32-byte seed.
+        let r1 = match move std.sync.Channel.try_recv<Conn>(pool.readers) {
+            .Ok(c) => move c,
+            .Err(_) => fail sql.Error.Internal,
+        }
+        let r1_res = try r1.body[0u64].db.query("SELECT lower(hex(randomblob(16)))")
+        release_reader(pool, move r1, true)
+        let r1_tok = match r1_res?.rows[0].vals[0] {
+            .Text(b) => std.text.from_utf8_slice(b.view_of()) ?? "",
+            _ => "",
+        }
+        assert read_counter(ctr) == before_pool + 4u64
+
+        let w1 = acquire_writer(pool)?
+        let w1_res = try w1.body[0u64].db.query("SELECT lower(hex(randomblob(16)))")
+        release_writer(pool, move w1, true)
+        let w1_tok = match w1_res?.rows[0].vals[0] {
+            .Text(b) => std.text.from_utf8_slice(b.view_of()) ?? "",
+            _ => "",
+        }
+        assert read_counter(ctr) == before_pool + 5u64
+        assert r1_tok.len() == 32u64
+        assert w1_tok.len() == 32u64
+        assert r1_tok != w1_tok
+
+        let w2 = acquire_writer(pool)?
+        let w2_res = try w2.body[0u64].db.query("SELECT lower(hex(randomblob(16)))")
+        release_writer(pool, move w2, false)
+        let w2_tok = match w2_res?.rows[0].vals[0] {
+            .Text(b) => std.text.from_utf8_slice(b.view_of()) ?? "",
+            _ => "",
+        }
+        assert w2_tok.len() == 32u64
+        assert w2_tok != w1_tok
+        assert w2_tok != r1_tok
+
+        // Both remaining readers (second initial + reopened) have distinct streams too.
+        let ra = match move std.sync.Channel.try_recv<Conn>(pool.readers) {
+            .Ok(c) => move c,
+            .Err(_) => fail sql.Error.Internal,
+        }
+        let ra_res = try ra.body[0u64].db.query("SELECT lower(hex(randomblob(16)))")
+        release_reader(pool, move ra, false)
+        let ra_tok = match ra_res?.rows[0].vals[0] {
+            .Text(b) => std.text.from_utf8_slice(b.view_of()) ?? "",
+            _ => "",
+        }
+        let rb = match move std.sync.Channel.try_recv<Conn>(pool.readers) {
+            .Ok(c) => move c,
+            .Err(_) => fail sql.Error.Internal,
+        }
+        let rb_res = try rb.body[0u64].db.query("SELECT lower(hex(randomblob(16)))")
+        release_reader(pool, move rb, false)
+        let rb_tok = match rb_res?.rows[0].vals[0] {
+            .Text(b) => std.text.from_utf8_slice(b.view_of()) ?? "",
+            _ => "",
+        }
+        assert ra_tok.len() == 32u64
+        assert rb_tok.len() == 32u64
+        assert ra_tok != r1_tok
+        assert rb_tok != r1_tok
+        assert ra_tok != rb_tok
+        assert ra_tok != w1_tok
+        assert rb_tok != w1_tok
+        assert ra_tok != w2_tok
+        assert rb_tok != w2_tok
+    }
+}
+
+priv layer FailAfterRandom(counter: std.sync.Shared<std.sync.Atomic<u64>>, ok_calls: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let id = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(counter, { a =>
+            std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.AcqRel)
+        })
+        if id >= ok_calls { fail std.os.Errno { code: std.os.EIO } }
+        Vec.filled(n, ((id + 1u64) & 0xffu64).to_u8())
+    }
+}
+
+test "sql.sqlite.Open falls back to seeded writer on reader seed failure and drops failed reader reopen" {
+    if !supports_wal_readers() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("sql-sqlite-rand-rf")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(std.r#test.TempDir.path(dir), "rf.db")
+
+        provide { std.sys.Random.Fixed, Open(db_path, .{}) } {
+            sql.exec_script("CREATE TABLE t(x INT); INSERT INTO t VALUES (7)")?
+        }
+
+        // Initial open: writer (0) and reader 1 (1) succeed, reader 2 (2) fails -> 0 readers, writer stays seeded.
+        let c1 = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move c1)
+        provide { FailAfterRandom(c1, 2u64) } {
+            let p1 = pool_open(db_path, 2u64, DEFAULT_BUSY_TIMEOUT_MS)?
+            defer pool_close(move p1)
+            assert pool_reader_count(p1) == 0u64
+            let w = acquire_writer(p1)?
+            let wr = try w.body[0u64].db.query("SELECT length(randomblob(16))")
+            release_writer(p1, move w, false)
+            assert wr?.rows[0].vals[0] is .Int(16)
+        }
+
+        // Reopen: writer (0) + 2 readers (1, 2) succeed; replacing a poisoned reader (3) fails -> slot dropped (2 -> 1).
+        let c2 = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic<u64>(move c2)
+        provide { FailAfterRandom(c2, 3u64) } {
+            let p2 = pool_open(db_path, 2u64, DEFAULT_BUSY_TIMEOUT_MS)?
+            defer pool_close(move p2)
+            assert pool_reader_count(p2) == 2u64
+            let r = match move std.sync.Channel.try_recv<Conn>(p2.readers) {
+                .Ok(c) => move c,
+                .Err(_) => fail sql.Error.Internal,
+            }
+            release_reader(p2, move r, true)
+            assert pool_reader_count(p2) == 1u64
+        }
+    }
+}

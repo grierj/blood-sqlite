@@ -8,7 +8,23 @@
 namespace bsqlite
 
 priv const FTS_TOMB_MINSLOT: u64 = 32
+/// Write-side rehash cap and direct-mapped read-cache slot cap per open segment cursor.
+/// Page counts up to this limit stay collision-free; larger counts evict and refund in place.
 priv const FTS_TOMB_MAX_PAGES: u64 = 16_384
+/// Maximum valid FTS5 `nPgTombstone` (31-bit signed count; fits in the 37-bit rowid page field).
+priv const FTS_TOMB_MAX_READ_PAGES: u64 = 0x7fff_ffffu64
+
+/// Preflight worst-case backing capacity for `Vec.with_capacity(n)`, allocate it, and charge
+/// its actual backing capacity to `used`.
+priv fn alloc_vec_charged<T>(n: u64, mut used: u64) -> (Vec<T>, u64) fails { Error } {
+    let elem = std.mem.size_of<T>()
+    let check = used
+    charge_vec_grow(mut check, 0, 0, n, elem)?
+    let out: Vec<T> = Vec.with_capacity(n)
+    let actual = vec_cap_delta(0, out.cap(), elem)
+    charge(mut used, actual)?
+    (out, actual)
+}
 
 @inline
 priv fn fts_tomb_rowid(segid: u64, ipg: u64) -> i64 {
@@ -47,46 +63,61 @@ priv fn fts_tomb_page_has(page: [u8], n_pg: u64, key: u64) -> bool fails { Error
     fail Error.Corrupt
 }
 
-/// Cached lazy-loaded tombstone hash pages for a single FTS5 segment.
+priv struct FtsTombSlot {
+    priv ipg: u64,
+    priv bytes: Vec<u8>,
+}
+
+/// Bounded direct-mapped cache of lazy-loaded tombstone hash pages for a single FTS5 segment.
 priv struct FtsTombCache {
     segid: u64,
     n_pg: u64,
-    pages: Vec<Option<Vec<u8>>>,
+    slots: Vec<Option<FtsTombSlot>>,
     retained: u64 = 0,
 }
 
 priv fn fts_tomb_cache_new(seg: FtsSeg) -> FtsTombCache {
-    FtsTombCache { segid: seg.segid, n_pg: seg.n_pg_tombstone, pages: [] }
+    FtsTombCache { segid: seg.segid, n_pg: seg.n_pg_tombstone, slots: [] }
 }
 
 priv fn fts_tomb_is_deleted(mut p: Pager, sh: FtsShadows, mut tc: FtsTombCache, rowid: i64, mut retained: u64, mut d: Decode) -> bool needs { std.sys.Fs } fails { Error } {
     if tc.n_pg == 0 { return false }
-    if tc.n_pg > FTS_TOMB_MAX_PAGES { fail Error.ResourceLimit }
-    if tc.pages.len() == 0 {
-        let slots_bytes = tc.n_pg * 32u64
-        charge(mut retained, slots_bytes)?
-        if retained > MAX_RETAINED { fail Error.ResourceLimit }
+    if tc.n_pg > FTS_TOMB_MAX_READ_PAGES { fail Error.Corrupt }
+    if tc.slots.len() == 0 {
+        let n_slots = std.num.min(tc.n_pg, FTS_TOMB_MAX_PAGES)
+        let (slots, slots_bytes) = alloc_vec_charged<Option<FtsTombSlot>>(n_slots, mut retained)?
         tc.retained += slots_bytes
-        tc.pages = Vec.filled(tc.n_pg, .None)
+        for _ in 0..n_slots { slots.push(.None) }
+        tc.slots = move slots
     }
     let key = rowid.to_u64()
     let ipg = key % tc.n_pg
-    if tc.pages[ipg] is .None {
+    let idx = ipg % tc.slots.len()
+    let hit = match tc.slots[idx] {
+        .Some(entry) => entry.ipg == ipg,
+        .None => false,
+    }
+    if !hit {
+        // Evict before loading so the displaced page is dropped and refunded first.
+        if std.mem.replace(mut tc.slots[idx], .None) is .Some(old) {
+            let old_len = old.bytes.len()
+            retained = retained.saturating_sub(old_len)
+            tc.retained = tc.retained.saturating_sub(old_len)
+        }
         let .Some(raw) = fts_get_blob(mut p, sh.data, fts_tomb_rowid(tc.segid, ipg), mut d)? else { fail Error.Corrupt }
         let _ = fts_tomb_page_shape(raw.view_of())?
         let raw_len = raw.len()
         charge(mut retained, raw_len)?
-        if retained > MAX_RETAINED { fail Error.ResourceLimit }
         tc.retained += raw_len
-        tc.pages[ipg] = .Some(move raw)
+        tc.slots[idx] = .Some(FtsTombSlot { ipg, bytes: move raw })
     }
-    let .Some(page) = tc.pages[ipg] else { return false }
-    fts_tomb_page_has(page.view_of(), tc.n_pg, key)?
+    let .Some(entry) = tc.slots[idx] else { return false }
+    fts_tomb_page_has(entry.bytes.view_of(), tc.n_pg, key)?
 }
 
 priv fn fts_tomb_cache_release(mut tc: FtsTombCache, mut retained: u64) {
-    tc.pages = []
-    if retained >= tc.retained { retained -= tc.retained } else { retained = 0 }
+    tc.slots = []
+    retained = retained.saturating_sub(tc.retained)
     tc.retained = 0
 }
 

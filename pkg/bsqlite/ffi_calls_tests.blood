@@ -73,13 +73,13 @@ priv fn w9_col_type(st: u64, col: u32) -> u32 fails { Error } {
 }
 
 priv fn w9_mix(h: u64, x: i64) -> u64 {
-    (h ^ x.to_u64()).wrapping_mul(0x100_0000_01b3u64)
+    (h ^ x.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
 }
 
 priv fn w9_scan_digest(st: u64, lo: i64, hi: i64) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
     assert abi_bind_int64(st, 1, lo) == ABI_OK
     assert abi_bind_int64(st, 2, hi) == ABI_OK
-    let h = 0xcbf2_9ce4_8422_2325u64
+    let h = std.hash.FNV_BASIS
     let n = 0u64
     loop {
         let rc = call_child(st, .Step)
@@ -421,7 +421,7 @@ priv fn w9_run_parity(fast: bool) -> u64 needs { std.sys.Fs } fails { Error } {
     assert api_exec(db, b"UPDATE h8 SET c2 = x'0102' WHERE id = 100;") == ABI_OK
 
     assert api_exec(db, b"BEGIN;") == ABI_OK
-    let acc = 0xcbf2_9ce4_8422_2325u64
+    let acc = std.hash.FNV_BASIS
     let q1 = api_prepare(db, b"SELECT id, c2 FROM h8 WHERE id BETWEEN ?1 AND ?2")?
     let (n1, h1) = w9_scan_digest(q1, 1, 180)?
     assert n1 == 180

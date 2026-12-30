@@ -236,7 +236,7 @@ test "bulk rowid clear rejects repeated child and overflow links before the firs
     }
 }
 
-test "plain rowid replace and bulk delete preserve integer counts through commit and rollback" {
+test "plain rowid replace and bulk delete preserve rows and skip unindexed histograms through commit and rollback" {
     provide { std.sys.MemFs } {
         let db = Database.open_writer("/counts", "")?
         defer Database.close(move db)
@@ -248,23 +248,26 @@ test "plain rowid replace and bulk delete preserve integer counts through commit
         let u = TableId { raw: 1 }
         let x = ColumnId { raw: 1 }
         assert fd_try_one(mut db, "INSERT OR REPLACE INTO t VALUES(?,?)", [.Int(1), .Int(30)])?
-        assert class_bound(db.session.facts, t, x, 10) == .Some(1)
-        assert class_bound(db.session.facts, t, x, 30) == .Some(1)
+        assert class_bound(db.session.facts, t, x, 10) is .None
+        assert class_bound(db.session.facts, t, x, 30) is .None
+        assert connection_int(mut db, "SELECT count(*) FROM t WHERE x = 10")? == 1
+        assert connection_int(mut db, "SELECT count(*) FROM t WHERE x = 30")? == 1
         let _ = db.exec("DELETE FROM t WHERE id >= 3")?
         assert db.changes() == 3
-        assert class_bound(db.session.facts, t, x, 20) == .Some(0)
-        assert class_bound(db.session.facts, t, x, 40) == .Some(0)
+        assert connection_int(mut db, "SELECT count(*) FROM t")? == 2
         let _ = db.exec("DELETE FROM t")?
         assert db.changes() == 2
-        assert class_bound(db.session.facts, t, x, 10) == .Some(0)
-        assert class_bound(db.session.facts, t, x, 30) == .Some(0)
-        assert class_bound(db.session.facts, u, x, 7) == .Some(1)
+        assert connection_int(mut db, "SELECT count(*) FROM t")? == 0
+        assert connection_int(mut db, "SELECT count(*) FROM u WHERE x = 7")? == 1
+        assert class_bound(db.session.facts, u, x, 7) is .None
         let _ = db.exec("ROLLBACK")?
-        assert class_bound(db.session.facts, t, x, 10) == .Some(2)
-        assert class_bound(db.session.facts, u, x, 7) == .Some(0)
+        assert connection_int(mut db, "SELECT count(*) FROM t WHERE x = 10")? == 2
+        assert connection_int(mut db, "SELECT count(*) FROM u")? == 0
         let _ = db.exec("BEGIN; INSERT INTO u VALUES(1,8); DELETE FROM t; COMMIT")?
-        assert class_bound(db.session.facts, u, x, 8) == .Some(1)
-        assert class_bound(db.session.facts, t, x, 10) == .Some(0)
+        assert connection_int(mut db, "SELECT count(*) FROM u WHERE x = 8")? == 1
+        assert connection_int(mut db, "SELECT count(*) FROM t")? == 0
+        assert class_bound(db.session.facts, u, x, 8) is .None
+        assert class_bound(db.session.facts, t, x, 10) is .None
         assert fd_ok(mut db)?
     }
 }

@@ -605,8 +605,8 @@ test "sec_point untrusted stale/dangling index rejection vs trusted covering tab
         let d_img = std.sys.Fs.read("/sp_dang.db")?
         // Empty the table root leaf (set cell count to 0) while leaving ix_dk pointing to rowid 1.
         let t_off = (d_root.to_u64() - 1) * 512
-        h_put_be16(mut d_img, t_off + 3, 0u16)
-        h_put_be16(mut d_img, t_off + 5, 512u16)
+        d_img.put_u16_be(t_off + 3, 0u16)
+        d_img.put_u16_be(t_off + 5, 512u16)
         std.sys.Fs.write("/sp_dang.db", d_img)?
         {
             let ro = Database.open("/sp_dang.db")?

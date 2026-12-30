@@ -1371,6 +1371,7 @@ test "trigger direct insert excludes volatile calls from kind 2" {
             {
                 let db = Database.open_writer(path, "")?
                 defer Database.close(move db)
+                db.set_random_seed([0x11u8; 32])?
                 db.session.pager.fast_paths = run == 0
                 let _ = db.exec("CREATE TABLE s(x);
                     CREATE TABLE d(v);
@@ -1386,6 +1387,7 @@ test "trigger direct insert excludes volatile calls from kind 2" {
             {
                 let db = Database.open_writer(rpath, "")?
                 defer Database.close(move db)
+                db.set_random_seed([0x12u8; 32])?
                 db.session.pager.fast_paths = run == 0
                 let _ = db.exec("CREATE TABLE s(x);
                     CREATE TABLE d(v);

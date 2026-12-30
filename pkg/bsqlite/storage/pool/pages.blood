@@ -33,6 +33,7 @@ priv fn resize_pool(mut p: Pager, frames: u64) needs { std.sys.Fs } fails { Erro
         p.pool.frames.truncate(frames)
         p.pool.slabs.truncate(frames)
         if p.pool.hand.to_u64() >= frames { p.pool.hand = 0 }
+        if p.pool.free_hint.to_u64() >= frames { p.pool.free_hint = 0 }
     }
     p.pool.ceiling = frames.to_u32()
     if p.pool.recent.len() != 0 { reset_ghosts(mut p.pool) }
@@ -402,12 +403,6 @@ priv fn fill_resolved(mut p: Pager, tag: Tag, at: VisibilityAt, hint: ReadHint) 
         }
     }
     fail Error.Corrupt
-}
-
-priv fn fill(mut p: Pager, tag: Tag, hint: ReadHint) -> Ticket needs { std.sys.Fs } fails { Error } {
-    let src = resolve(mut p, tag.page, .Current)?
-    if tag_for(p, tag.page, src)? != tag || resident(p.pool, tag) is .Some { fail Error.Corrupt }
-    fill_resolved(mut p, tag, .Current, hint)?
 }
 
 priv fn proof_ready(p: Pager) -> bool {

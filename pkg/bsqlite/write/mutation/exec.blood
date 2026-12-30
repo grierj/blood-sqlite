@@ -150,6 +150,7 @@ priv fn mu_source(mut p: Pager, cat: Catalog, query: Query, arity: u64, input: D
     // hand: clone until the SELECT runner separates binding from execution.
     let q = query.clone()
     if input is .Prepared(values, fragments) {
+        q.sql = live_sql(p)
         resolve_operands(mut q, values)?
         env.params = values
         env.pass = .Execute(fragments)
@@ -332,6 +333,10 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
         }
     }
     let edge: Option<RightEdge> = .None
+    // Lower bound on the table's current maximum rowid while `simple` holds
+    // (no triggers, FKs, or secondaries, so inserts and OR REPLACE never lower it).
+    let known_max: Option<i64> = .None
+    let overflow_paused = false
     let image = std.bytes.Bytes.new()
     let gtmp = std.bytes.Bytes.new()
     errdefer { if edge is .Some { facts.current = .Unavailable } }
@@ -343,9 +348,7 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
         if !insert_fields(mut p, plan, src, input, mut next, mut at, mut e, mut work.targets, mut row, mut vals)? { break }
         rows_seen += 1
         let last_tuple = if plan.input is .Select { false } else if src is .Prepared { at == plan.tuples.fields.len() } else { next.kind == TK_END }
-        if simple && !replace && edge is .None && (!last_tuple || work.affected != 0) {
-            edge = .Some(tr_right(mut p, primary, mut image, mut tmp)?)
-        }
+        let open_edge = !last_tuple || work.affected != 0
         let hidden: OwnedVal = .Null
         let row_bytes: u64 = 0
         vals.reverse()
@@ -362,6 +365,13 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
         }
         let automatic = !t.without_rowid && hidden is .Null
         let defer_id = automatic && can_defer_upsert_id && p.fast_paths
+        // Open before rowid assignment only for automatic rowids so sequential
+        // local rows reuse tail.last + 1; explicit rowids (and automatic rows
+        // after an overflow) wait until known_max and record_fits pass below.
+        if simple && !replace && edge is .None && open_edge && automatic && !overflow_paused &&
+            known_max != .Some(std.i64.MAX) {
+            edge = .Some(open_right_edge(mut p, primary, mut image, mut tmp, mut known_max)?)
+        }
         if !t.without_rowid {
             row.id = match hidden {
                 .Int(id) => id
@@ -416,15 +426,36 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
         // With no secondary trees, a key beyond the current maximum
         // proves every uniqueness obligation. Keep constraints and deltas
         // identical; any disorder or overflow goes through ordinary DML.
-        if edge is .Some(tail) && !(tail.last is .Some(last) && row.id <= last) && mu_accepts(mut p, t, rules, row, live_sql(p))? == 0 {
-            encode_record_into(row, primary.slots.view_of(), mut work.val_buf)?
-            let payload = work.val_buf.bytes.view_of()
-            if payload.len <= p.pool.geometry.usable - 35 {
-                edge = tr_append(mut p, primary, tail, row.id, payload, mut image, mut tmp)?
-                mu_note_insert(mut p, t, table, row, mut facts, mut work)
-                if edge is .None { mu_advance(mut facts, cat.epoch, tail.revision, p.mutation) }
-                if last_tuple { break }
-                continue
+        if simple && !replace && (edge is .Some || open_edge) && !(known_max is .Some(mx) && row.id <= mx) {
+            if record_fits(row.vals.view_of(), row.id, primary.slots.view_of(), p.pool.geometry.usable - 35)? {
+                overflow_paused = false
+                if edge is .None {
+                    edge = .Some(open_right_edge(mut p, primary, mut image, mut tmp, mut known_max)?)
+                }
+                if edge is .Some(tail) && !(tail.last is .Some(last) && row.id <= last) {
+                    // Evaluate NOT NULL/STRICT/CHECK once before encoding so
+                    // nondeterministic CHECKs are never retried and rejected
+                    // rows do not populate work.val_buf.
+                    let rej = mu_accepts(mut p, t, rules, row, live_sql(p))?
+                    if rej != 0 {
+                        if row_policy(plan.policy) == .Ignore {
+                            p.err_ext = 0
+                            if last_tuple { break }
+                            continue
+                        }
+                        fail_constraint(mut p, rej)?
+                    }
+                    encode_record_into(row, primary.slots.view_of(), mut work.val_buf)?
+                    let payload = work.val_buf.bytes.view_of()
+                    edge = tr_append(mut p, primary, tail, row.id, payload, mut image, mut tmp)?
+                    note_known_max(mut known_max, row.id)
+                    mu_note_insert(mut p, t, table, row, mut facts, mut work)
+                    if edge is .None { mu_advance(mut facts, cat.epoch, tail.revision, p.mutation) }
+                    if last_tuple { break }
+                    continue
+                }
+            } else {
+                overflow_paused = true
             }
         }
         if edge is .Some(done) {
@@ -444,8 +475,13 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
         } else {
             // Retain the row buffer even for out-of-order and overflow
             // SELECT input that could not append at the right edge.
+            let prev_affected = work.affected
+            let submitted_id = row.id
             let change = RowChange.Insert(move row)
             mu_submit(mut p, cat, table, .All, row_policy(plan.policy), returning, change, mut facts, mut work, mut tmp, header, mut out)?
+            if simple && work.affected > prev_affected {
+                note_known_max(mut known_max, submitted_id)
+            }
             if plan.input is .Select {
                 let .Insert(reuse) = move change else { fail Error.Corrupt }
                 row = move reuse
@@ -460,6 +496,19 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
         mu_advance(mut facts, cat.epoch, done.revision, p.mutation)
     }
     rows_seen == 1
+}
+
+priv fn note_known_max(mut known_max: Option<i64>, id: i64) {
+    if !(known_max is .Some(mx) && mx >= id) { known_max = .Some(id) }
+}
+
+priv fn open_right_edge(
+    mut p: Pager, primary: TreeSpec, mut image: std.bytes.Bytes,
+    mut tmp: TreeWork, mut known_max: Option<i64>,
+) -> RightEdge needs { std.sys.Fs } fails { Error } {
+    let opened = tr_right(mut p, primary, mut image, mut tmp)?
+    if opened.last is .Some(last) { note_known_max(mut known_max, last) }
+    opened
 }
 
 /// A prepared single-row INSERT whose checks all run before the first byte
@@ -1394,6 +1443,7 @@ priv fn execute_dml(mut p: Pager, cat: Catalog, prog: Program, sql: [u8], src: D
             if src is .Prepared(values, _) && prog.parameter_count != 0 {
                 let t = target_meta(cat, state.cache.views.view_of(), m.target)?
                 let q = m.query.clone()
+                q.sql = live_sql(p)
                 if m.deferred {
                     resolve_operands(mut q, values)?
                     for subquery in mut q.subqueries {

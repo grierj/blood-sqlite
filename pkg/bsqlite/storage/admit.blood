@@ -1006,6 +1006,13 @@ priv fn missing_value(d: Dflt) -> MissingValue {
     }
 }
 
+/// Class histograms are only consulted to bound or verify secondary-index
+/// lookups, so tables with no secondary tree track none.
+@inline
+priv fn tracks_table_classes(rules: Rules) -> bool {
+    rules.secondaries.len() != 0
+}
+
 @inline
 priv fn tracks_class_column(c: ColSpec, slot: u64) -> bool {
     c.affinity is .Integer && c.slot == slot.to_i64()
@@ -1014,12 +1021,13 @@ priv fn tracks_class_column(c: ColSpec, slot: u64) -> bool {
 /// Collect the up to `CLASS_LIMIT` tracked integer columns of `spec` without
 /// allocating `AdmitSink` vectors or 32 KiB histogram buffers. Scans every slot so
 /// a trailing `.Rowid` fails `Corrupt`, matching `primary_sink`.
-priv fn primary_class_columns(spec: TreeSpec, t: Table, mut out: Vec<ColumnId>) fails { Error } {
+priv fn primary_class_columns(spec: TreeSpec, t: Table, rules: Rules, mut out: Vec<ColumnId>) fails { Error } {
     out.clear()
+    let track = tracks_table_classes(rules)
     for i in 0..spec.slots.len() {
         match spec.slots[i] {
             .Column(col) => {
-                if out.len() < CLASS_LIMIT && tracks_class_column(t.cols[col.raw], i) {
+                if track && out.len() < CLASS_LIMIT && tracks_class_column(t.cols[col.raw], i) {
                     out.push(col)
                 }
             }
@@ -1035,6 +1043,7 @@ priv fn primary_class_columns(spec: TreeSpec, t: Table, mut out: Vec<ColumnId>) 
 priv fn primary_sink(spec: TreeSpec, t: Table, rules: Rules) -> AdmitSink fails { Error } {
     let sink = admit_sink()
     let strict = rules.strict.len() != 0
+    let track = tracks_table_classes(rules)
     for i in 0..spec.slots.len() {
         match spec.slots[i] {
             .Column(col) => {
@@ -1046,7 +1055,7 @@ priv fn primary_sink(spec: TreeSpec, t: Table, rules: Rules) -> AdmitSink fails 
                     sink.defaults.push(strict_default(class, missing, c.dflt))
                 } else { sink.defaults.push(missing) }
                 if rules.required[col.raw] { require_slot(mut sink, i) }
-                if sink.plans.len() < CLASS_LIMIT && tracks_class_column(c, i) {
+                if track && sink.plans.len() < CLASS_LIMIT && tracks_class_column(c, i) {
                     sink.plans.push(AdmitPlan {
                         column: col, slot: i, missing, active: true, counts: Vec.filled(CLASS_BUCKETS, 0u16),
                         value: empty_sample(),
@@ -1438,6 +1447,7 @@ priv fn record_classes(mut p: Pager, cat: Catalog, table: TableId, mut out: Vec<
     let rules = cat.tables[table.raw]
     let spec = cat.trees[rules.primary.raw]
     let sink = primary_sink(spec, t, rules)?
+    if sink.plans.len() == 0 { return }
     let c = open_cursor(p, spec, .Current, .Asc)
     let r = record_proof()
     let buf = std.bytes.Bytes.new()
@@ -1470,6 +1480,44 @@ priv fn extend_classes(mut p: Pager, mut facts: Evidence, start: u64, next: Cata
     for i in start..next.tables.len() {
         record_classes(mut p, next, TableId { raw: i.to_u32() }, mut classes)?
     }
+    facts.current = .Active(move classes)
+}
+
+/// Adding the first secondary index on `table`: seed empty tables as zeroed
+/// `.Ready` in one root read, and leave populated tables `.Unavailable` without
+/// rescanning the primary tree (DML certifies the index on demand).
+priv fn seed_table_classes_from_root(
+    mut p: Pager, primary: TreeSpec, table: TableId, req_cols: [ColumnId], mut out: Vec<Classes>,
+) needs { std.sys.Fs } fails { Error } {
+    // Adding the first secondary index: seed empty tables as zeroed `.Ready` histograms
+    // in one root read, and leave populated tables `.Unavailable` so `CREATE INDEX`
+    // does not rescan the primary tree (DML certifies the index on demand).
+    let root = tr_node(mut p, primary, .Current, primary.root)?
+    let empty = tr_leaf(root.kind) && root.count == 0
+    for col in req_cols {
+        let st: ClassCounts = if empty { .Ready(Vec.filled(CLASS_BUCKETS, 0u16)) } else { .Unavailable }
+        out.push(Classes { table, column: col, state: st })
+    }
+}
+
+priv fn seed_first_index_classes(
+    mut p: Pager, mut facts: Evidence, next: Catalog, table: TableId,
+) needs { std.sys.Fs } fails { Error } {
+    if facts.current is .Unavailable { return }
+    let rules = next.tables[table.raw]
+    let t = next.schema.tables[table.raw]
+    let primary = next.trees[rules.primary.raw]
+    let req_cols: Vec<ColumnId> = Vec.with_capacity<ColumnId>(CLASS_LIMIT)
+    primary_class_columns(primary, t, rules, mut req_cols)?
+    if req_cols.len() == 0 { return }
+    let current = std.mem.replace(mut facts.current, .Unavailable)
+    let classes = match move current {
+        .Unavailable => return,
+        .Active(held) => move held,
+        .Same => facts.committed.clone(),
+        .Delta(delta) => materialize_class_deltas(facts.committed.view_of(), delta),
+    }
+    seed_table_classes_from_root(mut p, primary, table, req_cols.view_of(), mut classes)?
     facts.current = .Active(move classes)
 }
 
@@ -1523,7 +1571,12 @@ priv fn preserve_classes_with_key(
             let old = TableId { raw: oi.to_u32() }
             if same_table(before, old, after, table) {
                 let rules = after.tables[table.raw]
-                primary_class_columns(after.trees[rules.primary.raw], t, mut req_cols)?
+                let primary = after.trees[rules.primary.raw]
+                primary_class_columns(primary, t, rules, mut req_cols)?
+                if !tracks_table_classes(before.tables[old.raw]) && req_cols.len() != 0 {
+                    seed_table_classes_from_root(mut p, primary, table, req_cols.view_of(), mut out)?
+                    continue
+                }
                 matched.clear()
                 for col in req_cols {
                     let want = admit_class_key(old, col)

@@ -84,6 +84,7 @@ priv fn table_def_for_with_key(t: Table, hash_key: std.crypto.SipKey) -> Option<
         Error.Constraint => .None,
         Error.Mismatch => .None,
         Error.Transaction => .None,
+        Error.UnseededRandom => .None,
     }
 }
 
@@ -142,6 +143,7 @@ priv fn view_type_overrides(schema: Schema, view: CommonTable, count: u64) -> Ve
         Error.Constraint => return [],
         Error.Mismatch => return [],
         Error.Transaction => return [],
+        Error.UnseededRandom => return [],
     }
     if q.arms.len() != 0 || q.sources.len() != 1 { return [] }
     let src = q.sources[0]

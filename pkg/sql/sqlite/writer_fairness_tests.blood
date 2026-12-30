@@ -61,7 +61,7 @@ priv fn acquire_writer_error(pool: Pool) -> Option<sql.Error> needs { std.sys.Fs
     }
 }
 
-priv fn acquire_and_release_writer(pool: Pool) -> bool needs { std.sys.Fs } {
+priv fn acquire_and_release_writer(pool: Pool) -> bool needs { std.sys.Fs, std.sys.Random } {
     match move (try acquire_writer(pool)) {
         .Ok(conn) => {
             release_writer(pool, move conn, false)
@@ -123,7 +123,7 @@ priv fn query_item_count_batch() -> i64 needs { sql.Db } fails { sql.Error } {
 priv fn log_count_in_tx(
     pool: Pool,
     tx_id: u64,
-) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let out = pool_run(pool, .In(tx_id), .Query, "SELECT count(*) FROM log", [], 0)?
     match out {
         .Rows { rows } => decode_scalar_i64_rows(rows)?,
@@ -202,7 +202,7 @@ priv fn hold_writer_mutex_for_ms(
 @timeout(ms: 15_000)
 test "queued writers are handed off in strict FIFO order and do not starve" {
     if std.os.target() is .Wasm { return }
-    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
         let pool = pool_open_memory(5_000)?
         defer pool_close(move pool)
         pool_exec_script(pool, "CREATE TABLE log(id INTEGER PRIMARY KEY AUTOINCREMENT, val INT)")?
@@ -274,7 +274,7 @@ test "queued writers are handed off in strict FIFO order and do not starve" {
         assert writer_reserved_for(pool) is .None
     }
 
-    provide { std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks = std.tasks.PoolTasks } {
         provide { MemoryWith(busy_ms: 5_000) } {
             sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, worker INT NOT NULL)")?
             let total_busy: u64 = 0
@@ -301,7 +301,7 @@ test "queued writers are handed off in strict FIFO order and do not starve" {
 @timeout(ms: 10_000)
 test "zero busy_ms does not block on held mutex and timed checkout shares one deadline" {
     if std.os.target() is .Wasm { return }
-    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
         // 1. Zero-budget caller returns Busy immediately while another task holds `pool.writer`,
         //    and still reports Transaction when the pool is already poisoned.
         let zero_pool = pool_open_memory(0)?
@@ -364,7 +364,7 @@ test "zero busy_ms does not block on held mutex and timed checkout shares one de
 @timeout(ms: 10_000)
 test "cancelling parked waiter wakes promptly, forwards, or reverts lone reservation" {
     if std.os.target() is .Wasm { return }
-    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
         let pool = pool_open_memory(5_000)?
         defer pool_close(move pool)
         pool_exec_script(pool, "CREATE TABLE t(x INT)")?
@@ -440,7 +440,7 @@ test "cancelling parked waiter wakes promptly, forwards, or reverts lone reserva
 @timeout(ms: 10_000)
 test "closed waiter signal without scope_cancelled fails Connection and forwards" {
     if std.os.target() is .Wasm { return }
-    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Fs.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
         let pool = pool_open_memory(5_000)?
         defer pool_close(move pool)
 
@@ -496,7 +496,7 @@ test "closed waiter signal without scope_cancelled fails Connection and forwards
 
 priv fn verify_wal_reader_batch_under_waiter(
     pool: Pool,
-) -> (i64, Option<sql.Error>, i64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+) -> (i64, Option<sql.Error>, i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { sql.Error }
 {
     provide { PoolDb(pool) } {
@@ -539,7 +539,7 @@ test "query-only batch completes on WAL reader while writer is held and waiter i
     provide {
         std.sys.SystemFs,
         std.sys.SystemEnv,
-        std.sys.Clock.Fixed,
+        std.sys.Clock.Fixed, std.sys.Random.Fixed,
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         if !supports_wal_readers() {
@@ -558,5 +558,161 @@ test "query-only batch completes on WAL reader while writer is held and waiter i
         assert snapshot_count == 1
         assert waiter_error is .None
         assert final_count == 3
+    }
+}
+
+priv fn acquire_sole_reader(pool: Pool) -> Conn needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    match move try_acquire_reader(pool)? {
+        .Some(conn) => move conn,
+        .None => fail .Internal,
+    }
+}
+
+@timeout(ms: 15_000)
+test "mark_poisoned closes reader channel and wakes parked reader waiter promptly" {
+    if !supports_wal_readers() { return }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Fixed, std.sys.Random.Fixed,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("sql-sqlite-rdr-poison")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(std.r#test.TempDir.path(dir), "poison.db")
+
+        let pool = pool_open(db_path, 1, 30_000)?
+        defer pool_close(move pool)
+        assert pool_reader_count(pool) == 1
+        let held = acquire_sole_reader(pool)?
+        defer release_reader(pool, move held, false)
+
+        let started = std.sync.Channel.new<u8>(1)
+        defer std.sync.Channel.release<u8>(move started)
+        let done = std.sync.Channel.new<u8>(1)
+        defer std.sync.Channel.release<u8>(move done)
+        let waiter_err: Option<sql.Error> = .None
+        let readers_closed = false
+        let finished_promptly = false
+        scope {
+            let token = std.tasks.scope_token()
+            let waiter = fork {
+                let _ = std.sync.Channel.try_send<u8>(started, 1)
+                let err = err_of(try pool_run(pool, .Auto, .Query, "SELECT 1", [], 0))
+                let _ = std.sync.Channel.try_send<u8>(done, 1)
+                err
+            }
+            assert std.sync.Channel.recv_timeout<u8>(started, 5_000 * NS_PER_MS) is .Ok
+            // Channel exposes no waiter count; give the waiter a moment to enter recv_timeout.
+            sleep_flag_ms(50)
+            mark_poisoned(pool)
+            readers_closed = std.sync.Channel.is_closed<Conn>(pool.readers)
+            finished_promptly =
+                std.sync.Channel.recv_timeout<u8>(done, 5_000 * NS_PER_MS) is .Ok
+            if !finished_promptly { token.cancel() }
+            waiter_err = waiter.join_ok()
+        }
+        assert readers_closed
+        assert finished_promptly
+        assert waiter_err == .Some(.Transaction)
+    }
+}
+
+@timeout(ms: 15_000)
+test "scope cancellation with sole reader held fails Connection without using idle writer" {
+    if !supports_wal_readers() { return }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Fixed, std.sys.Random.Fixed,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("sql-sqlite-rdr-cancel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(std.r#test.TempDir.path(dir), "cancel.db")
+
+        let pool = pool_open(db_path, 1, 30_000)?
+        defer pool_close(move pool)
+        assert pool_reader_count(pool) == 1
+        let held = acquire_sole_reader(pool)?
+        defer release_reader(pool, move held, false)
+        assert writer_is_idle(pool)
+
+        // Pre-wait cancellation fails before parking or falling back to the idle writer.
+        let pre_err: Option<sql.Error> = .None
+        scope {
+            let token = std.tasks.scope_token()
+            token.cancel()
+            let waiter = fork {
+                err_of(try pool_run(pool, .Auto, .Query, "SELECT 1", [], 0))
+            }
+            pre_err = waiter.join_ok()
+        }
+        assert pre_err == .Some(.Connection)
+
+        // Cancellation while parked wakes recv_timeout with Closed and must not use the writer.
+        let started = std.sync.Channel.new<u8>(1)
+        defer std.sync.Channel.release<u8>(move started)
+        let parked_err: Option<sql.Error> = .None
+        let cancel_start_ns: u64 = 0
+        scope {
+            let token = std.tasks.scope_token()
+            let waiter = fork {
+                let _ = std.sync.Channel.try_send<u8>(started, 1)
+                err_of(try pool_run(pool, .Auto, .Query, "SELECT 1", [], 0))
+            }
+            assert std.sync.Channel.recv_timeout<u8>(started, 5_000 * NS_PER_MS) is .Ok
+            sleep_flag_ms(50)
+            cancel_start_ns = std.perf.now_ns()
+            token.cancel()
+            parked_err = waiter.join_ok()
+        }
+        assert std.perf.now_ns().saturating_sub(cancel_start_ns) < 5_000 * NS_PER_MS
+        assert parked_err == .Some(.Connection)
+        assert !std.sync.Channel.is_closed<Conn>(pool.readers)
+        assert writer_is_idle(pool)
+    }
+}
+
+@timeout(ms: 10_000)
+test "release_reader on closed reader channel decrements live reader count to zero" {
+    if !supports_wal_readers() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("sql-sqlite-rdr-drop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(std.r#test.TempDir.path(dir), "drop.db")
+
+        let pool = pool_open(db_path, 1, 5_000)?
+        defer pool_close(move pool)
+        assert pool_reader_count(pool) == 1
+        let conn = acquire_sole_reader(pool)?
+        std.sync.Channel.close<Conn>(pool.readers)
+        assert !is_poisoned(pool)
+        release_reader(pool, move conn, false)
+        assert pool_reader_count(pool) == 0
+    }
+}
+
+@timeout(ms: 10_000)
+test "pool_close drains idle WAL reader before active writer so -wal is retired" {
+    if !supports_wal_readers() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("sql-sqlite-close-wal")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(std.r#test.TempDir.path(dir), "close.db")
+        let wal_path = "${db_path}-wal"
+
+        {
+            let pool = pool_open(db_path, 1, 5_000)?
+            defer pool_close(move pool)
+            assert pool_reader_count(pool) == 1
+            pool_exec_script(pool, "CREATE TABLE t(x INT); INSERT INTO t(x) VALUES (1);")?
+            // Touch the idle reader so it attaches to the WAL before shutdown.
+            let _ = pool_run(pool, .Auto, .Query, "SELECT count(*) FROM t", [], 0)?
+            let tx_id = pool_begin(pool, .Immediate)?
+            let _ = pool_run(pool, .In(tx_id), .Exec, "INSERT INTO t(x) VALUES (2)", [], 0)?
+            assert (try std.sys.Fs.stat(wal_path)) is .Ok
+        }
+        assert (try std.sys.Fs.stat(wal_path)) is .Err
     }
 }

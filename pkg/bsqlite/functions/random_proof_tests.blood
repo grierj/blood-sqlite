@@ -1,0 +1,310 @@
+/// Formal state-machine conformance proof for seeded ChaCha20 SQL `random()` /
+/// `randomblob()` across prepare, step, reset, reseed, short-circuit subqueries,
+/// and buffered inner-join evaluation.
+namespace bsqlite
+
+@derive(Copy, Eq, Hash)
+priv enum RngSeedSlot { Unseeded, SeedA, SeedB }
+
+@derive(Copy, Eq, Hash)
+priv struct RngLifeState {
+    priv seed: RngSeedSlot = .Unseeded,
+    priv nonce: u64 = 0,
+    priv last_ok: bool = true,
+    priv last_unseeded_err: bool = false,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum RngLifeAction {
+    SetSeedA,
+    SetSeedB,
+    DirectRandom,
+    DirectBlob,
+    StepLimitStmt,
+    SkippedShortCircuit,
+    ReachedShortCircuit,
+    JoinRandom,
+}
+
+@derive(Copy)
+priv enum RngLifeFault {
+    None,
+    ReseedKeepsNonce,
+    SkippedAdvancesNonce,
+    JoinDoubleDraw,
+}
+
+@derive(Copy)
+priv struct RngLifeSpec {
+    priv max_nonce: u64 = 4,
+    priv fault: RngLifeFault = .None,
+}
+
+priv fn rng_seed_bytes(slot: RngSeedSlot) -> [u8; 32] {
+    match slot {
+        .SeedA => [0x11u8; 32],
+        .SeedB => [0x22u8; 32],
+        .Unseeded => [0u8; 32],
+    }
+}
+
+priv fn rng_expected_i64(slot: RngSeedSlot, nonce: u64) -> i64 {
+    let blk = rt_expected_block(rng_seed_bytes(slot), nonce, 0u32)
+    std.bytes.load_u64_le(blk, 0).to_i64()
+}
+
+priv fn rng_expected_blob16(slot: RngSeedSlot, nonce: u64) -> Vec<u8> {
+    let blk = rt_expected_block(rng_seed_bytes(slot), nonce, 0u32)
+    let out: Vec<u8> = Vec.with_capacity(16)
+    out.push_bytes(blk[0..16])
+    out
+}
+
+impl verify.Model<RngLifeState, RngLifeAction> for RngLifeSpec {
+    fn init(_m: Self, mut out: Vec<RngLifeState>) {
+        out.push(RngLifeState {})
+    }
+
+    fn actions(m: Self, s: RngLifeState, mut out: Vec<RngLifeAction>) {
+        out.push(.SetSeedA)
+        out.push(.SetSeedB)
+        out.push(.SkippedShortCircuit)
+        if s.seed is .Unseeded || s.nonce < m.max_nonce {
+            out.push(.DirectRandom)
+            out.push(.DirectBlob)
+            out.push(.StepLimitStmt)
+            out.push(.ReachedShortCircuit)
+            out.push(.JoinRandom)
+        }
+    }
+
+    fn step(m: Self, s: RngLifeState, a: RngLifeAction) -> Option<RngLifeState> {
+        let n = s
+        n.last_ok = true
+        n.last_unseeded_err = false
+        match a {
+            .SetSeedA => {
+                n.seed = .SeedA
+                if !(m.fault is .ReseedKeepsNonce) { n.nonce = 0 }
+            }
+            .SetSeedB => {
+                n.seed = .SeedB
+                if !(m.fault is .ReseedKeepsNonce) { n.nonce = 0 }
+            }
+            .SkippedShortCircuit => {
+                if m.fault is .SkippedAdvancesNonce && !(n.seed is .Unseeded) {
+                    n.nonce += 1
+                }
+            }
+            .DirectRandom | .DirectBlob | .StepLimitStmt | .ReachedShortCircuit => {
+                if n.seed is .Unseeded {
+                    n.last_unseeded_err = true
+                } else {
+                    n.nonce += 1
+                }
+            }
+            .JoinRandom => {
+                if n.seed is .Unseeded {
+                    n.last_unseeded_err = true
+                } else {
+                    n.nonce += if m.fault is .JoinDoubleDraw { 2 } else { 1 }
+                }
+            }
+        }
+        .Some(n)
+    }
+
+    fn check(m: Self, s: RngLifeState, mut broken: Vec<verify.FailureId>) {
+        if !s.last_ok {
+            broken.push(verify.FailureId.invariant("rng_life", .Custom("oracle")))
+        }
+        if s.seed is .Unseeded && s.nonce != 0 {
+            broken.push(verify.FailureId.invariant("rng_life", .Custom("unseeded_nonce")))
+        }
+        if s.last_unseeded_err && !(s.seed is .Unseeded) {
+            broken.push(verify.FailureId.invariant("rng_life", .Custom("unexpected_unseeded")))
+        }
+        if !(s.seed is .Unseeded) && s.nonce > m.max_nonce {
+            broken.push(verify.FailureId.invariant("rng_life", .Custom("nonce_drift")))
+        }
+    }
+}
+
+impl verify.Named<RngLifeAction> for RngLifeSpec {
+    fn action_name(_m: Self, a: RngLifeAction) -> str {
+        match a {
+            .SetSeedA => "seed A",
+            .SetSeedB => "seed B",
+            .DirectRandom => "direct random()",
+            .DirectBlob => "direct randomblob(16)",
+            .StepLimitStmt => "step prepared LIMIT random",
+            .SkippedShortCircuit => "skipped short-circuit subquery",
+            .ReachedShortCircuit => "reached short-circuit subquery",
+            .JoinRandom => "inner join random()",
+        }
+    }
+}
+
+priv struct RngLifeSut {
+    priv path: Vec<RngLifeAction> = [],
+    priv seen: RngLifeState = RngLifeState {},
+    priv prefixes: Map<Vec<RngLifeAction>, RngLifeState> = Map.new(),
+}
+
+priv fn replay_rng_life(path: [RngLifeAction]) -> RngLifeState needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_memory_rw()?
+    defer Database.close(move db)
+    let _ = db.exec(
+        "CREATE TABLE t(x INT PRIMARY KEY);
+         INSERT INTO t VALUES (1), (2);
+         CREATE TABLE u(x INT PRIMARY KEY);
+         INSERT INTO u VALUES (1);",
+    )?
+    // Prepared BEFORE seeding; reused across unseeded/seeded/reseed transitions.
+    let st_lim = db.prepare("SELECT x FROM t ORDER BY x LIMIT (random() & 1) + 1")?
+    let seed = RngSeedSlot.Unseeded
+    let nonce = 0u64
+    let last_ok = true
+    let last_unseeded_err = false
+
+    let run = try {
+        for a in path {
+            last_ok = true
+            last_unseeded_err = false
+            match a {
+                .SetSeedA => {
+                    db.set_random_seed(rng_seed_bytes(.SeedA))?
+                    seed = .SeedA
+                    nonce = 0
+                }
+                .SetSeedB => {
+                    db.set_random_seed(rng_seed_bytes(.SeedB))?
+                    seed = .SeedB
+                    nonce = 0
+                }
+                .SkippedShortCircuit => {
+                    // First tuple element disagrees (1 != 2), so (SELECT random()) must NOT run.
+                    let rs = db.query("SELECT (1, 2) = (2, (SELECT random()))")?
+                    if !(rs.rows.len() == 1 && rs.rows[0].vals[0] is .Int(0)) {
+                        last_ok = false
+                    }
+                }
+                .ReachedShortCircuit => {
+                    let res = try db.query("SELECT (1, 1) = (1, (SELECT random()))")
+                    match res {
+                        .Err(.UnseededRandom) => last_unseeded_err = true,
+                        .Ok(rs) => {
+                            let want_eq: i64 = if rng_expected_i64(seed, nonce) == 1i64 { 1 } else { 0 }
+                            if !(rs.rows.len() == 1 && (rs.rows[0].vals[0] is .Int(got) && got == want_eq)) {
+                                last_ok = false
+                            }
+                            nonce += 1
+                        }
+                        .Err(e) => fail e,
+                    }
+                }
+                .DirectRandom => {
+                    let res = try db.query("SELECT random()")
+                    match res {
+                        .Err(.UnseededRandom) => last_unseeded_err = true,
+                        .Ok(rs) => {
+                            let want = rng_expected_i64(seed, nonce)
+                            if !(rs.rows.len() == 1 && (rs.rows[0].vals[0] is .Int(got) && got == want)) {
+                                last_ok = false
+                            }
+                            nonce += 1
+                        }
+                        .Err(e) => fail e,
+                    }
+                }
+                .DirectBlob => {
+                    let res = try db.query("SELECT randomblob(16)")
+                    match res {
+                        .Err(.UnseededRandom) => last_unseeded_err = true,
+                        .Ok(rs) => {
+                            let want = rng_expected_blob16(seed, nonce)
+                            if !(rs.rows.len() == 1 && (rs.rows[0].vals[0] is .Blob(got) && got == want)) {
+                                last_ok = false
+                            }
+                            nonce += 1
+                        }
+                        .Err(e) => fail e,
+                    }
+                }
+                .StepLimitStmt => {
+                    let res = try rt_step_count(mut st_lim, mut db)
+                    let _ = try st_lim.reset(mut db)
+                    match res {
+                        .Err(.UnseededRandom) => last_unseeded_err = true,
+                        .Ok(cnt) => {
+                            let want = (rng_expected_i64(seed, nonce).to_u64() & 1u64) + 1u64
+                            if cnt != want { last_ok = false }
+                            nonce += 1
+                        }
+                        .Err(e) => fail e,
+                    }
+                }
+                .JoinRandom => {
+                    let res = try db.query("SELECT random() FROM t JOIN u ON t.x = u.x")
+                    match res {
+                        .Err(.UnseededRandom) => last_unseeded_err = true,
+                        .Ok(rs) => {
+                            let want = rng_expected_i64(seed, nonce)
+                            if !(rs.rows.len() == 1 && (rs.rows[0].vals[0] is .Int(got) && got == want)) {
+                                last_ok = false
+                            }
+                            nonce += 1
+                        }
+                        .Err(e) => fail e,
+                    }
+                }
+            }
+        }
+    }
+    let fin = try checked_finish(move st_lim, mut db)
+    run?; fin?
+    RngLifeState { seed, nonce, last_ok, last_unseeded_err }
+}
+
+impl verify.Sut<RngLifeState, RngLifeAction> for RngLifeSut {
+    fn reset(mut sut: Self) {
+        sut.path.clear()
+        sut.seen = RngLifeState {}
+    }
+
+    fn observe(sut: Self) -> RngLifeState { sut.seen }
+
+    fn apply(mut sut: Self, a: RngLifeAction) fails { verify.Refused } {
+        sut.path.push(a)
+        if sut.prefixes.lookup(sut.path) is .Some(seen) {
+            sut.seen = seen
+            return
+        }
+        provide { std.sys.MemFs } {
+            sut.seen = replay_rng_life(sut.path.view_of()) catch { _ => fail verify.Refused {} }
+            sut.prefixes.insert(sut.path.clone(), sut.seen)
+        }
+    }
+}
+
+test "seeded ChaCha20 RNG proves statement lifecycle, reseed, and short-circuit conformance" {
+    let base = RngLifeSpec { max_nonce: 3 }
+    let sp = verify.spec<RngLifeSpec, RngLifeState, RngLifeAction>(base)
+    let g = sp.explore(.{ deadlock: false })
+
+    // Verify SUT conformance against the real Database + prepared LIMIT + short-circuit + join paths.
+    let sut = RngLifeSut {}
+    sp.conform(g, mut sut, .{})
+    assert sut.prefixes.len() == g.generated_edges()
+
+    // Mutation checks prove the spec detects nonce drift on skipped subqueries and join double-draws.
+    let m_skip = verify.spec<RngLifeSpec, RngLifeState, RngLifeAction>(RngLifeSpec { max_nonce: 3, fault: .SkippedAdvancesNonce })
+    let m_join = verify.spec<RngLifeSpec, RngLifeState, RngLifeAction>(RngLifeSpec { max_nonce: 3, fault: .JoinDoubleDraw })
+    let m_reseed = verify.spec<RngLifeSpec, RngLifeState, RngLifeAction>(RngLifeSpec { max_nonce: 3, fault: .ReseedKeepsNonce })
+    let bad_sut = RngLifeSut {}
+    verify.assert_all_break([
+        verify.breaks("skipped subquery advances nonce", m_skip.try_explore(.{ deadlock: false }).verdict, kind: .Some(.Custom("nonce_drift"))),
+        verify.breaks("join double draw", m_join.try_explore(.{ deadlock: false }).verdict, kind: .Some(.Custom("nonce_drift"))),
+        verify.breaks("reseed keeps nonce", m_reseed.try_conform(m_reseed.explore(.{ deadlock: false }), mut bad_sut, .{}), .{}),
+    ])
+}

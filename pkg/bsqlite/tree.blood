@@ -238,10 +238,6 @@ priv fn put_varint(mut out: std.bytes.Bytes, v: u64) {
     out.push_bytes(buf[0..n])
 }
 
-priv fn push_be32(mut out: std.bytes.Bytes, v: u32) {
-    out.push_u32_be(v)
-}
-
 /// The narrowest serial type for an integer, with the constants 8 and 9 for 0 and 1.
 @inline(always) @overflow(wrap)
 priv fn serial_int(i: i64) -> u64 {

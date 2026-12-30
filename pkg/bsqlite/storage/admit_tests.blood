@@ -336,25 +336,29 @@ test "admit matches read projection for interleaved indexes and distinct collati
 test "admit captures a split INTEGER and a split serial header without retaining the BLOB" {
     provide { std.sys.MemFs } {
         for which in 0..2 {
-            let b = std.bytes.Bytes.from_vec(numbered_pages(3)?)
+            let b = std.bytes.Bytes.from_vec(numbered_pages(4)?)
             let n = if which == 0 { 2u32 } else { 40u32 }
             let x = if which == 0 { 0x1122334455667788i64 } else { 49i64 }
             if which == 0 {
                 // The first four bytes of k are local; the last four
                 // start at offset 4 of the overflow page.
-                b.copy_from_slice(100, b"\x0d\x00\x00\x00\x01\x01\xb1\x00\x01\xb1", 0, 10)
+                b.copy_from_slice(100, b"\x0d\x00\x00\x00\x02\x01\x89\x00\x01\xb1\x01\x89", 0, 12)
+                b.copy_from_slice(393, b"&\x02\x06\x17\x11\x0f\x01;indexixx\x04CREATE INDEX ix ON x(k)", 0, 40)
                 b.copy_from_slice(433, b"M\x01\x07\x17\x0f\x0f\x01\x81\x09tablexx\x02CREATE TABLE x(id INTEGER PRIMARY KEY,b BLOB,k INTEGER,z BLOB)\x0d\x00\x00\x00\x01\x01\xcf\x00\x01\xcf", 0, 89)
                 b.copy_from_slice(975, b"\x84&\x01\x06\x00L\x06\x87|", 0, 9)
                 b.copy_from_slice(1016, b"\x11\x223D\x00\x00\x00\x03\x00\x00\x00\x00Ufw\x88", 0, 16)
             } else {
                 // The last serial is itself on overflow. Its INTEGER
                 // follows all 502 bytes of the unprojected first value.
-                b.copy_from_slice(100, b"\x0d\x00\x00\x00\x01\x01C\x00\x01C", 0, 10)
+                b.copy_from_slice(100, b"\x0d\x00\x00\x00\x02\x01\x1b\x00\x01C\x01\x1b", 0, 12)
+                b.copy_from_slice(283, b"&\x02\x06\x17\x11\x0f\x01;indexixt\x04CREATE INDEX ix ON t(k)", 0, 40)
                 b.copy_from_slice(323, b"\x81:\x01\x07\x17\x0f\x0f\x01\x82ctablett\x02CREATE TABLE t(v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13,v14,v15,v16,v17,v18,v19,v20,v21,v22,v23,v24,v25,v26,v27,v28,v29,v30,v31,v32,v33,v34,v35,v36,v37,v38,v39,k INT)\x0d\x00\x00\x00\x01\x01\xd2\x00\x01\xd2", 0, 199)
                 b.copy_from_slice(978, b"\x84\x22\x01+\x87x", 0, 6)
                 b.copy_from_slice(1023, b"\x03\x00\x00\x00\x00\x00\x00\x00\x01", 0, 9)
                 b.copy_from_slice(1534, b"1", 0, 1)
             }
+            // Empty leaf index page 4 so the table carries a secondary tree and tracks k.
+            b.copy_from_slice(1536, b"\x0a\x00\x00\x00\x00\x02\x00\x00", 0, 8)
             std.sys.Fs.write("/pieces", std.bytes.Bytes.into_vec(move b))?
             let p = test_pager("/pieces", 4)?
             defer Pager.close(move p)
@@ -363,7 +367,7 @@ test "admit captures a split INTEGER and a split serial header without retaining
             let col = ColumnId { raw: n }
             assert class_bound(facts, TableId { raw: 0 }, col, x) == .Some(1)
             assert class_bound(facts, TableId { raw: 0 }, col, 0) == .Some(0)
-            assert admission_counts(p)?.3 == 3
+            assert admission_counts(p)?.3 == 4
         }
     }
 }
@@ -502,7 +506,7 @@ test "admit decodes every integer width and sign on the small-record path and ke
 
 test "packed table runs recheck each key and serial, count distinct values and stop at a shape change" {
     provide { std.sys.MemFs } {
-        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY,k INT,v TEXT); INSERT INTO t VALUES(20000,300,'aaaaaa'),(20002,301,'bbbbbb'),(20003,300,'cccccc'),(20004,302,'dddddd'),(20005,-5,'eeeee')"
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY,k INT,v TEXT); CREATE INDEX ix ON t(k); INSERT INTO t VALUES(20000,300,'aaaaaa'),(20002,301,'bbbbbb'),(20003,300,'cccccc'),(20004,302,'dddddd'),(20005,-5,'eeeee')"
         assert write_test_script(sql)? == ""
         assert write_test_script("SELECT count(*),sum(k) FROM t")? == "5\t1198\n"
         let p = test_pager("/db", 4)?
@@ -532,7 +536,7 @@ test "packed table runs recheck each key and serial, count distinct values and s
 
 test "class collection rejects reader catalogs and mismatched rules" {
     provide { std.sys.MemFs } {
-        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY,k INT NOT NULL,v TEXT); CREATE TABLE s(id INT PRIMARY KEY,n INT) STRICT; INSERT INTO t VALUES(1,10,'a'); INSERT INTO s VALUES(2,20)"
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY,k INT NOT NULL,v TEXT); CREATE INDEX ix_t ON t(k); CREATE TABLE s(id INT PRIMARY KEY,n INT) STRICT; INSERT INTO t VALUES(1,10,'a'); INSERT INTO s VALUES(2,20)"
         assert write_test_script(sql)? == ""
         let p = test_pager("/db", 4)?
         defer Pager.close(move p)
@@ -578,7 +582,7 @@ priv fn cached_multi_proof(page: [u8], body: u64, size: u64, o0: u64, o1: u64) -
 
 test "packed table runs cache alternating shapes across two integer plans and rowid widths" {
     provide { std.sys.MemFs } {
-        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); INSERT INTO t VALUES(1,0,1,70000),(2,10,300,70000),(127,-5,-129,70000),(128,70000,-70000,70000),(129,NULL,1000000000,70000),(16383,0,1,70000),(16384,10,300,70000),(16385,70000,-70000,70000),(20000,NULL,1000000000,70000),(20001,-5,-129,70000)"
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); CREATE INDEX ix_t ON t(a); INSERT INTO t VALUES(1,0,1,70000),(2,10,300,70000),(127,-5,-129,70000),(128,70000,-70000,70000),(129,NULL,1000000000,70000),(16383,0,1,70000),(16384,10,300,70000),(16385,70000,-70000,70000),(20000,NULL,1000000000,70000),(20001,-5,-129,70000)"
         assert write_test_script(sql)? == ""
         let p = test_pager("/db", 4)?
         let facts = empty_evidence()
@@ -623,7 +627,7 @@ test "packed table runs cache alternating shapes across two integer plans and ro
 
 test "packed table runs bail atomically before double-counting plan 0 on plan 1 transition" {
     provide { std.sys.MemFs } {
-        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); INSERT INTO t VALUES(1,10,20,1),(2,10,300,2),(3,300,20,3),(4,300,7,4),(5,20,300,5),(6,20,7,6),(100,4242,'txt',1),(101,4243,1.5,2),(102,4242,7,3)"
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); CREATE INDEX ix_t ON t(a); INSERT INTO t VALUES(1,10,20,1),(2,10,300,2),(3,300,20,3),(4,300,7,4),(5,20,300,5),(6,20,7,6),(100,4242,'txt',1),(101,4243,1.5,2),(102,4242,7,3)"
         assert write_test_script(sql)? == ""
         let p = test_pager("/db", 4)?
         let facts = empty_evidence()
@@ -638,7 +642,7 @@ test "packed table runs bail atomically before double-counting plan 0 on plan 1 
         Pager.close(move p)
     }
     provide { std.sys.MemFs } {
-        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); INSERT INTO t VALUES(1,10,20,1),(2,10,300,2),(3,300,20,3),(4,4242,'txt',4),(5,4243,7,5)"
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); CREATE INDEX ix_t ON t(a); INSERT INTO t VALUES(1,10,20,1),(2,10,300,2),(3,300,20,3),(4,4242,'txt',4),(5,4243,7,5)"
         assert write_test_script(sql)? == ""
         let p = test_pager("/db", 4)?
         let facts = empty_evidence()
@@ -653,7 +657,7 @@ test "packed table runs bail atomically before double-counting plan 0 on plan 1 
         Pager.close(move p)
     }
     provide { std.sys.MemFs } {
-        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); INSERT INTO t VALUES(1,10,20,1),(2,10,300,2),(3,300,20,3),(4,4244,'txt',4)"
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); CREATE INDEX ix_t ON t(a); INSERT INTO t VALUES(1,10,20,1),(2,10,300,2),(3,300,20,3),(4,4244,'txt',4)"
         assert write_test_script(sql)? == ""
         let p = test_pager("/db", 4)?
         let facts = empty_evidence()
@@ -666,7 +670,7 @@ test "packed table runs bail atomically before double-counting plan 0 on plan 1 
         Pager.close(move p)
     }
     provide { std.sys.MemFs } {
-        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); INSERT INTO t VALUES(1,10,20,1),(2,10,300,2),(3,300,20,3),(4,4242,'txt',4),(5,4244,'txt',5),(6,4244,7,6)"
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); CREATE INDEX ix_t ON t(a); INSERT INTO t VALUES(1,10,20,1),(2,10,300,2),(3,300,20,3),(4,4242,'txt',4),(5,4244,'txt',5),(6,4244,7,6)"
         assert write_test_script(sql)? == ""
         let p = test_pager("/db", 4)?
         let facts = empty_evidence()
@@ -800,7 +804,7 @@ test "packed table runs isolate NOT NULL corruption on alternating zero-width in
 
 test "packed table runs restore cached plan offsets when short shape changes after a packed run" {
     provide { std.sys.MemFs } {
-        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); INSERT INTO t VALUES(1,10,111,70000),(2,300,222,70000),(3,12,113,70000),(2097152,11,112,70000)"
+        let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, v INT); CREATE INDEX ix_t ON t(a); INSERT INTO t VALUES(1,10,111,70000),(2,300,222,70000),(3,12,113,70000),(2097152,11,112,70000)"
         assert write_test_script(sql)? == ""
         let p = test_pager("/db", 4)?
         let facts = empty_evidence()
@@ -905,7 +909,7 @@ test "signed ClassDelta records add/sub, cancels at capacity, guards bounds, and
 
     // Carry signed changes through DDL without mutating the committed base.
     provide { std.sys.MemFs } {
-        assert write_test_script("CREATE TABLE p(id INTEGER PRIMARY KEY, a INT, b INT); INSERT INTO p VALUES(1, 10, 20), (2, 10, 20)")? == ""
+        assert write_test_script("CREATE TABLE p(id INTEGER PRIMARY KEY, a INT, b INT); CREATE INDEX ix_p ON p(a); INSERT INTO p VALUES(1, 10, 20), (2, 10, 20)")? == ""
         let p = test_pager("/db", 4)?
         defer Pager.close(move p)
         let pf = empty_evidence()
@@ -970,7 +974,7 @@ test "preserve_classes, apply_class_delta_one, commit_class_work and admit_stat_
     provide { std.sys.MemFs } {
         let db = Database.open_writer("/pres.db", "/")?
         defer Database.close(move db)
-        let _ = db.exec("CREATE TABLE t0(k INT, v INT); INSERT INTO t0 VALUES (1, 10), (2, 20);")?
+        let _ = db.exec("CREATE TABLE t0(k INT, v INT); CREATE INDEX ix_t0 ON t0(k); INSERT INTO t0 VALUES (1, 10), (2, 20);")?
         let before = ss_writer_catalog_with_key(mut db.session.pager, db.session.hash_key)?
         let facts = empty_evidence()
         let p = acquire("/pres.db", .Exclusive, "/")?

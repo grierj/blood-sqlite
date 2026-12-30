@@ -4,30 +4,12 @@ priv fn isp_query_tsv(mut db: Database, sql: str) -> (str, Plan) needs { std.sys
     isp_params_tsv(mut db, sql, [])?
 }
 
-priv fn isp_index_root(path: str, name: str) -> u32 needs { std.sys.Fs } fails { Error } {
-    let p: Pager = Pager.open(path)?
-    defer Pager.close(move p)
-    let s: Schema = load_schema(mut p)?
-    for ix in s.indexes {
-        if name_eq(ix.name, name) { return ix.root }
-    }
-    fail Error.NotFound
-}
-
-priv fn isp_put_empty_idx_interior(mut img: Vec<u8>, pgno: u32, right_child: u32) {
+priv fn put_empty_idx_interior(mut img: Vec<u8>, pgno: u32, right_child: u32) {
     let base: u64 = (pgno.to_u64() - 1) * 512
     for i in 0u64..12u64 { img[base + i] = 0u8 }
     img[base] = PAGE_INTERIOR_INDEX
-    h_put_be16(mut img, base + 5, 512u16)
-    h_put_be32(mut img, base + 8, right_child)
-}
-
-priv fn isp_eq_i64(a: [i64], b: [i64]) -> bool {
-    if a.len != b.len { return false }
-    for i in 0..a.len {
-        if a[i] != b[i] { return false }
-    }
-    true
+    img.put_u16_be(base + 5, 512u16)
+    img.put_u32_be(base + 8, right_child)
 }
 
 priv fn isp_is_corrupt(mut db: Database, sql: str) -> bool needs { std.sys.Fs } {
@@ -322,7 +304,7 @@ test "index_rowids_rev and probe_budget: cap 0, overflow keys, tiny pool, cycles
             let (want, _) = isp_query_tsv(mut db, "SELECT id FROM tov NOT INDEXED WHERE k > 'd' ORDER BY k DESC LIMIT 3")?
             assert got == want
         }
-        let ov_root = isp_index_root("/isp_ov.db", "ix_tov")?
+        let ov_root = read_index_root("/isp_ov.db", "ix_tov")?
         {
             let p = test_pager("/isp_ov.db", 4)?
             defer Pager.close(move p)
@@ -355,7 +337,7 @@ test "index_rowids_rev and probe_budget: cap 0, overflow keys, tiny pool, cycles
                     let rev: Vec<i64> = []
                     index_rowids_rev(mut p, plan, b"ctz", cap, mut rev)?
                     let want_len = if cap < fwd.len() { cap } else { fwd.len() }
-                    assert isp_eq_i64(rev.view_of(), fwd.view_of()[0..want_len])
+                    assert std.slice.eq(rev.view_of(), fwd.view_of()[0..want_len])
                 }
             }
 
@@ -368,13 +350,13 @@ test "index_rowids_rev and probe_budget: cap 0, overflow keys, tiny pool, cycles
 
         // Cycles, bad root/page kind, and depth > MAX_BTREE_DEPTH fail closed.
         let img_cyc = numbered_pages(8)?
-        isp_put_empty_idx_interior(mut img_cyc, 2, 2)
-        isp_put_empty_idx_interior(mut img_cyc, 3, 4)
-        isp_put_empty_idx_interior(mut img_cyc, 4, 3)
+        put_empty_idx_interior(mut img_cyc, 2, 2)
+        put_empty_idx_interior(mut img_cyc, 3, 4)
+        put_empty_idx_interior(mut img_cyc, 4, 3)
         let tbl_off: u64 = 4 * 512
         for i in 0u64..8u64 { img_cyc[tbl_off + i] = 0u8 }
         img_cyc[tbl_off] = PAGE_LEAF_TABLE
-        h_put_be16(mut img_cyc, tbl_off + 5, 512u16)
+        img_cyc.put_u16_be(tbl_off + 5, 512u16)
         std.sys.Fs.write("/isp_cyc.db", img_cyc)?
         {
             let p = test_pager("/isp_cyc.db", 4)?
@@ -391,11 +373,11 @@ test "index_rowids_rev and probe_budget: cap 0, overflow keys, tiny pool, cycles
         }
 
         let img_deep = numbered_pages(40)?
-        for pg in 2u32..35u32 { isp_put_empty_idx_interior(mut img_deep, pg, pg + 1) }
+        for pg in 2u32..35u32 { put_empty_idx_interior(mut img_deep, pg, pg + 1) }
         let leaf_off: u64 = 34 * 512
         for i in 0u64..8u64 { img_deep[leaf_off + i] = 0u8 }
         img_deep[leaf_off] = PAGE_LEAF_INDEX
-        h_put_be16(mut img_deep, leaf_off + 5, 512u16)
+        img_deep.put_u16_be(leaf_off + 5, 512u16)
         std.sys.Fs.write("/isp_deep.db", img_deep)?
         {
             let p = test_pager("/isp_deep.db", 4)?
@@ -409,7 +391,7 @@ test "index_rowids_rev and probe_budget: cap 0, overflow keys, tiny pool, cycles
         // Unrelated pages do not expand a one-leaf table's budget.
         for i in 512u64..520u64 { img_mid[i] = 0u8 }
         img_mid[512] = PAGE_LEAF_TABLE
-        h_put_be16(mut img_mid, 517, 512u16)
+        img_mid.put_u16_be(517, 512u16)
         std.sys.Fs.write("/isp_mid.db", img_mid)?
         {
             let p = test_pager("/isp_mid.db", 4)?
@@ -423,7 +405,7 @@ test "index_rowids_rev and probe_budget: cap 0, overflow keys, tiny pool, cycles
             defer Database.close(move w)
             let _ = w.exec("PRAGMA page_size=512; CREATE TABLE td(id INTEGER PRIMARY KEY, a INT, b INT); CREATE INDEX ixd ON td(a, b); INSERT INTO td VALUES (1, 1, 10), (2, 1, 20);")?
         }
-        let dup_root = isp_index_root("/isp_dup.db", "ixd")?
+        let dup_root = read_index_root("/isp_dup.db", "ixd")?
         let dup_img = std.sys.Fs.read("/isp_dup.db")?
         let dup_rows: Vec<WriteRow> = [
             WriteRow { id: 1, vals: [.Int(1), .Int(10)] },
@@ -552,7 +534,7 @@ test "count(*): predicates, affinity, collation, clauses, partial index, and sta
             defer Database.close(move w)
             let _ = w.exec("PRAGMA page_size=512; CREATE TABLE cm(id INTEGER PRIMARY KEY, k INT); CREATE INDEX ixcm ON cm(k); INSERT INTO cm VALUES (1, 10), (2, 20), (3, 30);")?
         }
-        let cm_root = isp_index_root("/isp_cm.db", "ixcm")?
+        let cm_root = read_index_root("/isp_cm.db", "ixcm")?
         let cm_base = std.sys.Fs.read("/isp_cm.db")?
         let cm_short = cm_base.clone()
         let short_rows: Vec<WriteRow> = [WriteRow { id: 1, vals: [.Int(10)] }]
@@ -994,7 +976,7 @@ test "index scan exhausted probe_budget: aggregate fast-path fallback and safety
         assert pt_child != 0
         let (pt_key, _) = page_varint(pt_img.view_of(), pt_cell + 4)
         assert pt_key < 400
-        h_put_be32(mut pt_img, pt_cell, 0u32)
+        pt_img.put_u32_be(pt_cell, 0u32)
         std.sys.Fs.write("/isp_pt_bad.db", pt_img)?
         {
             let pt_db = Database.open("/isp_pt_bad.db")?
@@ -1013,7 +995,7 @@ test "index scan exhausted probe_budget: aggregate fast-path fallback and safety
             defer Database.close(move w)
             let _ = w.exec("PRAGMA page_size=512; CREATE TABLE td(id INTEGER PRIMARY KEY, score INTEGER); CREATE INDEX ixd ON td(score); INSERT INTO td VALUES (1, 10), (2, 20), (3, 30);")?
         }
-        let td_root = isp_index_root("/isp_fb_d.db", "ixd")?
+        let td_root = read_index_root("/isp_fb_d.db", "ixd")?
         let td_img = std.sys.Fs.read("/isp_fb_d.db")?
         let dang_rows: Vec<WriteRow> = [WriteRow { id: 999, vals: [.Int(10)] }]
         pack_tree(mut td_img, 512, td_root, .Index, dang_rows, [], [0, -2])?
@@ -1217,7 +1199,7 @@ test "WITHOUT ROWID ORDER BY LIMIT: prefix equality, unfiltered, OFFSET, multi-c
             defer Database.close(move w)
             let _ = w.exec("PRAGMA page_size=512; CREATE TABLE td(id INT PRIMARY KEY, a INT, b INT) WITHOUT ROWID; CREATE INDEX ixd ON td(a, b); INSERT INTO td VALUES (1, 1, 10), (2, 1, 20);")?
         }
-        let wr_dup_root = isp_index_root("/isp_wr_dup.db", "ixd")?
+        let wr_dup_root = read_index_root("/isp_wr_dup.db", "ixd")?
         let wr_dup_img = std.sys.Fs.read("/isp_wr_dup.db")?
         let wr_dup_rows: Vec<WriteRow> = [
             WriteRow { id: 0, vals: [.Int(1), .Int(10), .Int(1)] },
@@ -1247,7 +1229,7 @@ test "WITHOUT ROWID ORDER BY LIMIT: prefix equality, unfiltered, OFFSET, multi-c
             defer Database.close(move w)
             let _ = w.exec("PRAGMA page_size=512; CREATE TABLE tn(id TEXT COLLATE NOCASE PRIMARY KEY, a INT, b INT) WITHOUT ROWID; CREATE INDEX ixn ON tn(a, b); INSERT INTO tn VALUES ('abc', 1, 10), ('xyz', 1, 20);")?
         }
-        let nc_root = isp_index_root("/isp_wr_dup_nc.db", "ixn")?
+        let nc_root = read_index_root("/isp_wr_dup_nc.db", "ixn")?
         let nc_img = std.sys.Fs.read("/isp_wr_dup_nc.db")?
         let nc_rows: Vec<WriteRow> = [
             WriteRow { id: 0, vals: [.Int(1), .Int(10), .Text(std.bytes.of_str("abc"))] },
@@ -1269,7 +1251,7 @@ test "WITHOUT ROWID ORDER BY LIMIT: prefix equality, unfiltered, OFFSET, multi-c
             defer Database.close(move w)
             let _ = w.exec("PRAGMA page_size=512; CREATE TABLE ts(id INT PRIMARY KEY, a TEXT, b INT) WITHOUT ROWID; CREATE INDEX ixs ON ts(a, b); INSERT INTO ts VALUES (1, 'k002', 100), (2, 'k001', 90), (3, 'k002', 80);")?
         }
-        let st_root = isp_index_root("/isp_wr_stale.db", "ixs")?
+        let st_root = read_index_root("/isp_wr_stale.db", "ixs")?
         let st_img = std.sys.Fs.read("/isp_wr_stale.db")?
         let st_rows: Vec<WriteRow> = [
             WriteRow { id: 0, vals: [.Text(std.bytes.of_str("k001")), .Int(80), .Int(3)] },
@@ -1661,7 +1643,7 @@ test "prepared secondary-index ORDER BY id: ordering, NULL, collations, LIMIT, r
             defer Database.close(move w)
             let _ = w.exec("PRAGMA page_size = 512; CREATE TABLE tov(id INTEGER PRIMARY KEY, k INT); CREATE INDEX ix_tov ON tov(k); INSERT INTO tov VALUES (1, 7), (2, 7), (3, 7);")?
         }
-        let ooo_root = isp_index_root("/isp1282_ooo.db", "ix_tov")?
+        let ooo_root = read_index_root("/isp1282_ooo.db", "ix_tov")?
         let ooo_img = std.sys.Fs.read("/isp1282_ooo.db")?
         let ooo_rows: Vec<WriteRow> = [
             WriteRow { id: 3, vals: [.Int(7)] },
@@ -1708,7 +1690,7 @@ test "prepared secondary-index ORDER BY id: ordering, NULL, collations, LIMIT, r
                 defer Database.close(move w)
                 let _ = w.exec("PRAGMA page_size = 512; CREATE TABLE td(id INTEGER PRIMARY KEY, k INT); CREATE INDEX ix_td ON td(k); INSERT INTO td VALUES (1, 7), (2, 7), (3, 7);")?
             }
-            let droot = isp_index_root(path, "ix_td")?
+            let droot = read_index_root(path, "ix_td")?
             let dimg = std.sys.Fs.read(path)?
             let drows: Vec<WriteRow> = if case_i == 0 {
                 [WriteRow { id: 1, vals: [.Int(7)] }, WriteRow { id: 1, vals: [.Int(7)] }]
@@ -1744,7 +1726,7 @@ test "prepared secondary-index ORDER BY id: ordering, NULL, collations, LIMIT, r
             defer Database.close(move w)
             let _ = w.exec("PRAGMA page_size = 512; CREATE TABLE dg(id INTEGER PRIMARY KEY, k INT); CREATE INDEX ix_dg ON dg(k); INSERT INTO dg VALUES (1, 7), (2, 7);")?
         }
-        let g_root = isp_index_root("/isp1282_dang.db", "ix_dg")?
+        let g_root = read_index_root("/isp1282_dang.db", "ix_dg")?
         let g_img = std.sys.Fs.read("/isp1282_dang.db")?
         let g_rows: Vec<WriteRow> = [
             WriteRow { id: 99, vals: [.Int(7)] },
@@ -2321,7 +2303,7 @@ test "trimmed WITHOUT ROWID secondary scan charges TrimSeen from Vec.cap and re-
             defer Database.close(move w)
             let _ = w.exec("PRAGMA page_size=512; CREATE TABLE tb(id INT PRIMARY KEY, b INT) WITHOUT ROWID; CREATE INDEX ixb ON tb(b); INSERT INTO tb VALUES (1, 10), (2, 20);")?
         }
-        let droot = isp_index_root("/isp_trim_budget_dup.db", "ixb")?
+        let droot = read_index_root("/isp_trim_budget_dup.db", "ixb")?
         let dimg = std.sys.Fs.read("/isp_trim_budget_dup.db")?
         let drows: Vec<WriteRow> = [
             WriteRow { id: 0, vals: [.Int(10), .Int(1)] },
@@ -2386,7 +2368,7 @@ test "trimmed WITHOUT ROWID secondary scan charges TrimSeen from Vec.cap and re-
                 assert short_acc.results.rows.len() == 17
             }
         }
-        let root18 = isp_index_root("/isp_trim_budget_18.db", "ixb")?
+        let root18 = read_index_root("/isp_trim_budget_18.db", "ixb")?
         let base_img18 = std.sys.Fs.read("/isp_trim_budget_18.db")?
         let dup_cases: [(i64, i64, str); 4] = [
             (18, 1, "SELECT b FROM tb WHERE b >= 0 ORDER BY b ASC LIMIT 18"),
@@ -2583,7 +2565,7 @@ test "borrowed index probes recheck stale keys, reject missing rowids, and restr
             let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v INT);
                 CREATE INDEX kv ON t(k,v); INSERT INTO t VALUES (1,7,10),(3,8,20),(5,7,31)")?
         }
-        let root = isp_index_root("/probe.db", "kv")?
+        let root = read_index_root("/probe.db", "kv")?
         let agg = "SELECT count(*),sum(v) FROM t WHERE k=7 AND v BETWEEN 10 AND 30"
         let proj = "SELECT id,v FROM t WHERE k=7 AND v BETWEEN 10 AND 30"
         for dangling in [false, true] {
@@ -2668,7 +2650,7 @@ test "trusted covering aggregate and projection decode stored NaN as NULL" {
                 INSERT INTO t VALUES (7,1.5),(7,2.25)")?
         }
         let img = std.sys.Fs.read("/nan.db")?
-        let pages = [jp_table_root("/nan.db", "t")?, isp_index_root("/nan.db", "kx")?]
+        let pages = [jp_table_root("/nan.db", "t")?, read_index_root("/nan.db", "kx")?]
         assert jp_patch_in_pages(mut img, pages, [0x3fu8, 0xf8u8, 0, 0, 0, 0, 0, 0], 0, 0x7fu8) == 2
         std.sys.Fs.write("/nan.db", img)?
         let db = Database.open_writer_trusted("/nan.db", "")?

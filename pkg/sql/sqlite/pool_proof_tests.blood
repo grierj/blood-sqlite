@@ -46,6 +46,7 @@ priv enum PoolAction {
     Release,
     Retire,
     ProbeZero,
+    ProbeExport,
     Read,
     FinishRead,
     CancelRead,
@@ -158,6 +159,7 @@ impl verify.Model<PoolState, PoolAction> for PoolSpec {
             out.push(.PoisonPool)
         }
         if s.writer is .Idle && s.reserved == 0 {
+            out.push(.ProbeExport)
             out.push(.Checkout)
             out.push(.Begin(.Deferred))
             out.push(.Begin(.Immediate))
@@ -168,7 +170,7 @@ impl verify.Model<PoolState, PoolAction> for PoolSpec {
         }
         if !(s.writer is .Idle) {
             if s.writer is .CheckedOut { out.push(.Release) }
-            else { out.push(.Commit); out.push(.Rollback) }
+            else { out.push(.ProbeExport); out.push(.Commit); out.push(.Rollback) }
             out.push(.Retire)
         }
         for id in 1..=2 {
@@ -207,7 +209,7 @@ impl verify.Model<PoolState, PoolAction> for PoolSpec {
             }
             .Read => n.readers += 1,
             .FinishRead | .CancelRead | .RetireRead => n.readers -= 1,
-            .AttemptWrite | .ProbePoison => (),
+            .AttemptWrite | .ProbePoison | .ProbeExport => (),
             .Enqueue(id) => {
                 n.queue.push(id)
                 n.pending.push(id)
@@ -320,6 +322,7 @@ impl verify.Named<PoolAction> for PoolSpec {
             .Release => "release",
             .Retire => "retire",
             .ProbeZero => "probe zero",
+            .ProbeExport => "probe export",
             .Read => "read",
             .FinishRead => "commit reader",
             .CancelRead => "rollback reader",
@@ -493,14 +496,14 @@ priv fn resolve_waiter(
     }
 }
 
-priv fn retire_tx(p: Pool, id: u64) needs { std.sys.Fs } fails { sql.Error } {
+priv fn retire_tx(p: Pool, id: u64) needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
     let ActiveTx { conn, .. } = lock_matching_tx(p, id)?
     let reader = conn.reader
     latch_poisoned_tx(p, id, move conn)
     if reader is .None { pool_rollback(p, id)? }
 }
 
-priv fn probe_zero_wait(p: Pool, expect_idle: bool) needs { std.sys.Fs } fails { sql.Error } {
+priv fn probe_zero_wait(p: Pool, expect_idle: bool) needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
     let attempt = std.sync.Mutex.try_with<WriterState, Result<Conn, sql.Error>>(p.writer, { mut state =>
         if state.closed || is_poisoned(p) {
             .Err(writer_closed_error(p))
@@ -556,7 +559,7 @@ priv fn pool_apply(
     slots: u64,
     mut clients: PoolClients,
     a: PoolAction,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     match a {
         .Checkout => {
             clients.held.push_linear(acquire_writer(p)?)
@@ -604,6 +607,15 @@ priv fn pool_apply(
             let expect_idle = clients.tx == 0 && clients.held.is_empty_linear()
                 && clients.blocked.is_empty_linear()
             probe_zero_wait(p, expect_idle)?
+        }
+        .ProbeExport => {
+            if clients.tx != 0 {
+                if !((try pool_export_bytes(p)) is .Err(.Transaction)) {
+                    fail sql.Error.Internal
+                }
+            } else {
+                let _ = pool_export_bytes(p)?
+            }
         }
         .Read => clients.readers.push(pool_begin(p, .ReadOnly)?),
         .FinishRead | .CancelRead | .RetireRead => {
@@ -686,6 +698,12 @@ priv fn pool_apply(
                 }
             }
             if !((try pool_run(p, .Auto, .Query, "SELECT 1", [], 0)) is .Err(.Transaction)) {
+                fail sql.Error.Internal
+            }
+            if !((try pool_export_bytes(p)) is .Err(.Transaction)) {
+                fail sql.Error.Internal
+            }
+            if slots > 0 && !std.sync.Channel.is_closed<Conn>(p.readers) {
                 fail sql.Error.Internal
             }
         }
@@ -886,7 +904,7 @@ priv fn replay_pool(
     slots: u64,
     initial_fk: bool,
     path: Vec<PoolAction>,
-) -> PoolState needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) -> PoolState needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let p = if slots == 0 { pool_open_memory(100)? } else { pool_open("/proof.db", slots, 100)? }
     defer pool_close(move p)
     if pool_reader_count(p) != slots { fail sql.Error.Internal }
@@ -926,7 +944,7 @@ impl verify.Sut<PoolState, PoolAction> for PoolSut {
             sut.seen = seen
             return
         }
-        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             sut.seen = replay_pool(sut.slots, sut.initial_fk, sut.path) catch { _ => fail verify.Refused {} }
             sut.prefixes.insert(sut.path.clone(), sut.seen.clone())
         }

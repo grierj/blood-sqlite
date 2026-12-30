@@ -3,34 +3,22 @@ namespace bsqlite;
 // Leaf acceptance for bulk.blood: the frozen pure pack sink cases, then the
 // streaming builder, ordered runs, spool, sorted builds and VACUUM MAIN.
 
-priv fn bk_t16(mut b: Vec<u8>, at: u64, v: u64) {
-    b[at] = ((v >> 8) & 0xff).to_u8()
-    b[at + 1] = (v & 0xff).to_u8()
-}
-
-priv fn bk_t32(mut b: Vec<u8>, at: u64, v: u32) {
-    b[at] = (v >> 24).to_u8()
-    b[at + 1] = ((v >> 16) & 0xff).to_u8()
-    b[at + 2] = ((v >> 8) & 0xff).to_u8()
-    b[at + 3] = (v & 0xff).to_u8()
-}
-
 /// A valid page-1 header followed by `pages - 1` zero pages.
 priv fn bk_header_image(ps: u64, pages: u64) -> Vec<u8> {
     let img: Vec<u8> = Vec.filled(pages * ps, 0u8)
     for i in 0..16 { img[i] = DB_MAGIC[i] }
-    bk_t16(mut img, 16, if ps == MAX_PAGE_SIZE { 1 } else { ps })
+    img.put_u16_be(16, if ps == MAX_PAGE_SIZE { 1u16 } else { ps.to_u16() })
     img[18] = 1
     img[19] = 1
     img[20] = 0
     img[21] = 64
     img[22] = 32
     img[23] = 32
-    bk_t32(mut img, 24, 1)
-    bk_t32(mut img, 28, pages.to_u32())
-    bk_t32(mut img, 44, 4)
-    bk_t32(mut img, 56, 1)
-    bk_t32(mut img, 92, 1)
+    img.put_u32_be(24, 1)
+    img.put_u32_be(28, pages.to_u32())
+    img.put_u32_be(44, 4)
+    img.put_u32_be(56, 1)
+    img.put_u32_be(92, 1)
     img
 }
 
@@ -118,12 +106,6 @@ priv fn bk_walk_ids(image: Vec<u8>, ps: u64, pgno: u32, depth: u64, mut out: Vec
         bk_walk_ids(image, ps, child, depth + 1, mut out)?
     }
     bk_walk_ids(image, ps, page_right_child(page, hdr)?, depth + 1, mut out)?
-}
-
-priv fn bk_rec_int(payload: [u8], i: u64) -> i64 fails { Error } {
-    let rec: Rec = Rec { types: [], offs: [], body: 0 }
-    rec_fill(payload, i + 1, mut rec)?
-    match rec_val(payload, rec, i)? { .Int(n) => n, _ => -1 }
 }
 
 priv fn bk_rec_text(payload: [u8], i: u64) -> str fails { Error } {

@@ -1318,10 +1318,12 @@ priv fn filter_source(q: Query, t: TableRef, rel: Relation, start: u64, width: u
     Kept { active: true, applied: true, rows: move keep }
 }
 
+priv const MAX_JOIN_STEPS: u64 = 25_000_000
+
 @inline
 priv fn join_step(mut tuple: Tuple) fails { Error } {
     tuple.steps += 1
-    if tuple.steps > 25_000_000 { fail Error.ResourceLimit }
+    if tuple.steps > MAX_JOIN_STEPS { fail Error.ResourceLimit }
 }
 
 @inline

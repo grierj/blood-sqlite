@@ -186,7 +186,7 @@ priv fn collect_deferred_errs(mut q: Query, rel: Relation, mut row_errs: Vec<Set
 }
 
 priv fn is_deferrable_sub_err(err: Error) -> bool {
-    err is .IntegerOverflow | .Sql | .ResourceLimit
+    err is .IntegerOverflow | .Sql | .ResourceLimit | .UnseededRandom
 }
 
 priv fn bind_deferred_err(mut q: Query, target: ExprId, probe: ExprId, kind: SubqueryKind, aff: Affinity, err: Error) {
@@ -576,7 +576,7 @@ priv fn literal_text_len(v: Val) -> u64 {
         .Real(_) => 32,
         .Text { len, .. } | .LitText { len, .. } | .Blob { len, .. } |
         .LitBlob { len, .. } | .AggText { len, .. } | .AggBlob { len, .. } |
-        .JsonText { len, .. } => len.to_u64(),
+        .JsonText { len, .. } | .LitJsonText { len, .. } | .AggJsonText { len, .. } => len.to_u64(),
     }
 }
 
@@ -587,7 +587,7 @@ priv fn safe_concat_len(q: Query, e: ExprId, cols: [ColSpec], depth: u32, param_
     if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return .None }
     let node = q.exprs[e.raw]
     match node.kind {
-        .Lit(v) => if lit_node_may_fail(node.json_lit, v) { .None } else { .Some(literal_text_len(v)) },
+        .Lit(v) => .Some(literal_text_len(v)),
         .Truth(_) => .Some(1),
         .Alias(x) | .Positive(x) => safe_concat_len(q, x, cols, depth + 1, param_fails, mut budget),
         .Neg(x) => if expr_tmp_ok(q, x, cols, depth + 1, param_fails, .Bound, mut budget) { .Some(32) } else { .None },
@@ -623,8 +623,7 @@ priv fn expr_tmp_ok(q: Query, e: ExprId, cols: [ColSpec], depth: u32, param_fail
     let node = q.exprs[e.raw]
     if expr_col_may_fail(q, node.kind, cols) is .Some(v) { return !v }
     match node.kind {
-        .Lit(v) => !lit_node_may_fail(node.json_lit, v),
-        .Truth(_) | .Rowid => true,
+        .Lit(_) | .Truth(_) | .Rowid => true,
         .Alias(x) | .Positive(x) | .Neg(x) | .Not(x) =>
             expr_tmp_ok(q, x, cols, depth + 1, param_fails, scope, mut budget),
         .IsNull(x) => expr_tmp_ok(q, x.operand, cols, depth + 1, param_fails, scope, mut budget),

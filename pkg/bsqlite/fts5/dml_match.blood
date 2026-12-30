@@ -983,7 +983,7 @@ priv fn fts_intern_val(
 ) -> u64 fails { Error } {
     match v {
         .Null => fail Error.Sql { at: 0 },
-        .LitText { off, len } | .LitBlob { off, len } => {
+        .LitText { off, len } | .LitJsonText { off, len } | .LitBlob { off, len } => {
             if allow_lit_cache {
                 for entry in lit_cache {
                     if entry.0 == off && entry.1 == len { return entry.2 }
@@ -992,7 +992,7 @@ priv fn fts_intern_val(
             }
             fts_intern_query_bytes(val_bytes(v, buf), .None, mut queries, mut lit_cache, mut retained, limit)?
         }
-        .Text | .Blob | .AggText | .JsonText | .AggBlob => {
+        .Text | .JsonText | .Blob | .AggText | .AggJsonText | .AggBlob => {
             fts_intern_query_bytes(val_bytes(v, buf), .None, mut queries, mut lit_cache, mut retained, limit)?
         }
         .Int | .Real => {

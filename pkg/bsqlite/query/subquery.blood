@@ -412,7 +412,7 @@ priv fn lookup_set_index(set: Membership, v: Val, row_bytes: [u8], lits: [u8], m
     if v is .Null { return .None }
     let mark: u64 = tmp.len()
     let pos: Option<u64> = match v {
-        .AggText { off, len } | .JsonText { off, len } => {
+        .AggText { off, len } | .AggJsonText { off, len } => {
             lookup_tmp_bytes(set, off.to_u64(), len.to_u64(), true, mark, mut tmp)
         }
         .AggBlob { off, len } => {
@@ -471,7 +471,7 @@ priv fn eval_set(q: Query, row: RowView, lookup: SetTest, mut tmp: std.bytes.Byt
         let at: u64 = set_index_entry(set, i)?
         if lookup.kind is .Scalar && at < set.payload_json.len() && set.payload_json[at] && at < set.payload.len() {
             if set.payload[at] is .LitText { off, len } {
-                return computed_json(q.lits.view_of()[off.to_u64()..(off.to_u64() + len.to_u64())], mut tmp)?
+                return Val.LitJsonText { off, len }
             }
         }
     }
@@ -1122,7 +1122,12 @@ priv fn sources_truth_col(sources: [Source], s: Schema, env: Scope, outer_ctes: 
 priv fn query_uses_outer_truth(child: Query, s: Schema, mut env: Scope, ctes: [CommonTable], mask: OuterTruthCols, depth: u64, nested_only: bool, mut seen_ctes: Vec<u8>) -> bool fails { Error } {
     if depth > 16 { return true }
     let saved_frag: u64 = env.fragments.len()
-    defer { env.fragments.truncate(saved_frag) }
+    let saved_desc: bool = env.describe_only
+    env.describe_only = true
+    defer {
+        env.describe_only = saved_desc
+        env.fragments.truncate(saved_frag)
+    }
     let all_ctes: Vec<CommonTable> = []
     let has_all: bool = child.ctes.len() > 0
     if has_all {
@@ -1457,7 +1462,7 @@ priv fn order_strips_tvf_subtype(q: Query, t: TableRef) -> bool {
 }
 
 priv fn preserves_col0_json(q: Query, t: TableRef, ce: ExprId, v: Val) -> bool {
-    (v is .JsonText) && q.arms.len() == 0 && q.value_rows.len() <= 1 && q.group_by.len() == 0 &&
+    is_json_text(v) && q.arms.len() == 0 && q.value_rows.len() <= 1 && q.group_by.len() == 0 &&
         !order_strips_tvf_subtype(q, t) && !expr_can_return_subtype(q, ce, 0)
 }
 
@@ -1681,8 +1686,8 @@ priv fn pin_guard_val(mut q: Query, row: RowView, e: ExprId, v: Val, tmp: std.by
     pinned.push((e.raw, q.exprs[e.raw].kind, q.exprs[e.raw].json_lit))
     q.exprs[e.raw].kind = ExprKind.Lit(lit)
     q.exprs[e.raw].json_lit = if can_st {
-        if v is .JsonText { .Fn } else { .FnPlain }
-    } else if v is .JsonText {
+        if is_json_text(v) { .Fn } else { .FnPlain }
+    } else if is_json_text(v) {
         .Tvf
     } else {
         .None
@@ -1881,10 +1886,7 @@ priv fn sub_needed_in_expr(mut q: Query, row: RowView, e: ExprId, target: ExprId
 }
 
 priv fn query_exprs_nondet(q: Query) -> bool {
-    for node in q.exprs {
-        if node.kind is .Call(c) && c.func is .Core(.Random | .RandomBlob) { return true }
-    }
-    false
+    exprs_have_random(q.exprs.view_of())
 }
 
 priv fn pin_expr_val(mut q: Query, e: ExprId, lv: Val, mut pinned: Vec<(u32, ExprKind, JsonLit)>) {
@@ -2752,6 +2754,7 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                 env.min_outer_depth = std.u32.MAX
                 let kind = q.subqueries[si].kind
                 let child = parse_subquery(q.subqueries[si], mut env)?
+                eval_scoped_bounds(mut child, q.subqueries[si].values.view_of(), mut env)?
                 let c_charge: u64 = 0
                 defer { env.retained -= c_charge }
                 let (co, ce, cb) = charge_clone_outer_pair(mut env.retained, env.outer, env.outer_extra.view_of(), mode.depth + 1)?

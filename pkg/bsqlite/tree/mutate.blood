@@ -21,7 +21,7 @@ priv fn tr_cell_body_local(kind: NodeKind, rowid: Option<i64>, payload: [u8], lo
     out.push_bytes(payload[0..local])
     if local < payload.len {
         let .Some(f) = first else { fail Error.Corrupt }
-        push_be32(mut out, f.raw)
+        out.push_u32_be(f.raw)
     } else if first is .Some { fail Error.Corrupt }
 }
 

@@ -660,7 +660,8 @@ test "resize_pool evicts frames past a lower ceiling, keeps survivors current an
         assert p.pool.frames.len() == 16
         resize_pool(mut p, 6)?
         assert p.pool.ceiling == 6 && p.pool.frames.len() == 6 && p.pool.slabs.len() == 6
-        assert p.pool.recent.len() == 8 && p.pool.hand < 6
+        assert p.pool.recent.len() == 8
+        assert p.pool.free_hint < 6
         for t in held {
             if t.slot.raw < 6 { assert be32(page_view(p, t)?, 0)? == t.tag.page.raw }
             else { assert stale_ticket(p, t) && resident(p.pool, t.tag) is .None }
@@ -672,6 +673,15 @@ test "resize_pool evicts frames past a lower ceiling, keeps survivors current an
         resize_pool(mut p, 40)?
         for n in 2..42u32 { let _ = fetch(mut p, pg(n), .Current, .Seek)? }
         assert p.pool.frames.len() == 40 && p.pool.recent.len() == 32
+        // Advance the clock hand past the target ceiling via real eviction misses.
+        for n in 42..50u32 { let _ = fetch(mut p, pg(n), .Current, .Seek)? }
+        assert p.pool.hand >= 6
+        resize_pool(mut p, 6)?
+        assert p.pool.hand == 0
+        for n in 50..58u32 {
+            let t = fetch(mut p, pg(n), .Current, .Seek)?
+            assert be32(page_view(p, t)?, 0)? == n
+        }
         assert try { resize_pool(mut p, 3)?; false } catch { e => e is .ResourceLimit }
         p.phase = .Poisoned
         assert try { resize_pool(mut p, 8)?; false } catch { e => e is .Io }

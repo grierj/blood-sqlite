@@ -79,3 +79,135 @@ test "derived projection pruning and pushdown preserve LIMIT, collation and left
         assert connection_int(mut db, "SELECT count(*) FROM a LEFT JOIN mixed m ON a.x=m.x WHERE m.x IS NULL")? == 0
     }
 }
+
+priv fn query_first_col_texts(mut db: Database, sql: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let rows = db.query(sql)?
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        let .Some(cell) = rows.cell(i, 0) else { fail .Corrupt }
+        match cell {
+            .Text(b) => out.push(std.text.from_utf8_lossy(b.view_of())),
+            .Int(n) => out.push("$n"),
+            .Real(f) => out.push("$f"),
+            .Null => out.push("NULL"),
+            .Blob(_) => out.push("BLOB"),
+        }
+    }
+    out
+}
+
+priv fn make_fallibility_col(slot: i64, ipk: bool, virt: bool, tvf: bool, move dflt: Dflt) -> ColSpec {
+    ColSpec {
+        name: "k", decl: "TEXT", affinity: .Text, coll: .Binary,
+        pk: ipk, integer_pk: ipk, slot, dflt,
+        generated_virtual: virt, is_json_tvf_val: tvf,
+    }
+}
+
+test "JSON-subtype Val borrows row and literal buffers without appending to tmp" {
+    assert std.mem.size_of<Val>() == 16u64
+    let q = parse_select("SELECT 1")?
+    let jlit = push_lit_bytes(mut q.lits, b"{\"a\":1,\"b\": [2]}")?
+    let .LitText { off: loff, len: llen } = jlit else { fail Error.Corrupt }
+    let tvf_e = ExprId { raw: q.exprs.len().to_u32() }
+    q.exprs.push(ExprNode { kind: .Lit(jlit), json_lit: .Tvf })
+    let fn_e = ExprId { raw: q.exprs.len().to_u32() }
+    q.exprs.push(ExprNode { kind: .Lit(jlit), json_lit: .Fn })
+    let outer_e = ExprId { raw: q.exprs.len().to_u32() }
+    q.exprs.push(ExprNode { kind: .Lit(jlit), json_lit: .Tvf, from_outer: true })
+    let alias_e = ExprId { raw: q.exprs.len().to_u32() }
+    q.exprs.push(ExprNode { kind: .Alias(outer_e), hint: EXPR_HINT_SCALAR_SUB })
+
+    let cols: Vec<ColSpec> = [
+        make_fallibility_col(0, false, false, true, .None),
+        make_fallibility_col(1, false, false, false, .None),
+        make_fallibility_col(2, false, false, false, .None),
+    ]
+    let tref = TableRef { cols: cols.view_of(), rowid_alias: .None, root: 0u32 }
+    let payload = b"xx{\"a\":1,\"b\": [2]}"
+    let vals: Vec<Val> = [Val.Text { off: 2u32, len: 16u32 }, Val.Null, Val.Null]
+    let row = RowView {
+        table: tref, payload, types: [], offsets: [], rowid: 1,
+        values: vals.view_of(), aggs: [],
+    }
+    let tmp = std.bytes.Bytes.new()
+
+    // read_col, eval_leaf, eval_expr, and EXPR_HINT_SCALAR_SUB .Alias borrow without touching tmp.
+    let rv = read_col(q, row, 0u32, mut tmp)?
+    assert rv is .JsonText { off: 2u32, len: 16u32 }
+    let .LitJsonText { off: e1o, len: e1l } = eval_leaf(q, row, tvf_e, mut tmp)? else { fail Error.Corrupt }
+    assert e1o == loff
+    assert e1l == llen
+    let .LitJsonText { off: e2o, len: e2l } = eval_expr(q, row, fn_e, mut tmp)? else { fail Error.Corrupt }
+    assert e2o == loff
+    assert e2l == llen
+    assert tmp.len() == 0
+
+    let win_row = RowView {
+        table: tref, payload, types: [], offsets: [], rowid: 1,
+        values: vals.view_of(), aggs: [], wins: .Some([]),
+    }
+    assert read_col(q, win_row, 0u32, mut tmp)? is .Text { off: 2u32, len: 16u32 }
+    assert eval_expr(q, win_row, outer_e, mut tmp)? is .LitText { .. }
+    assert eval_expr(q, win_row, alias_e, mut tmp)? is .LitJsonText { .. }
+    assert tmp.len() == 0
+
+    // Classification, val_bytes, truth, owned_of, arg_text_range, and win_rebase_val across all 3 buffers.
+    let lv = Val.LitJsonText { off: loff, len: llen }
+    let av = computed_json(b"{\"a\":1,\"b\": [2]}", mut tmp)?
+    assert av is .AggJsonText { off: 0u32, len: 16u32 }
+    let tmp_after = tmp.len()
+    let buf = row.buf(q, tmp)
+    for v in [rv, lv, av] {
+        assert is_json_text(v)
+        assert is_text(v)
+        assert class_rank(v) == 2
+        assert storage_name(v) == "text"
+        assert truth(v, buf) is .False
+        assert std.bytes.eq(val_bytes(v, buf), b"{\"a\":1,\"b\": [2]}")
+        assert owned_of(v, buf) is .Text
+    }
+    assert !is_json_text(Val.Text { off: 2u32, len: 16u32 })
+    assert !is_json_text(jlit)
+    assert !is_json_text(Val.AggText { off: 0u32, len: 16u32 })
+
+    let empty_r = std.bytes.Bytes.new()
+    assert arg_text_range(rv, empty_r, 1, 4, mut tmp)? is .Text { off: 3u32, len: 3u32 }
+    let .LitText { off: ato, len: atl } = arg_text_range(lv, empty_r, 1, 4, mut tmp)? else { fail Error.Corrupt }
+    assert ato == loff + 1u32
+    assert atl == 3u32
+    assert arg_text_range(av, empty_r, 1, 4, mut tmp)? is .AggText { off: 1u32, len: 3u32 }
+    assert tmp.len() == tmp_after
+
+    let wbytes = std.bytes.Bytes.new()
+    let retained: u64 = 0
+    let wbuf = row.buf(q, tmp)
+    let .LitText { off: wro, len: wrl } = win_rebase_val(lv, wbuf, 0, mut wbytes, mut retained)? else { fail Error.Corrupt }
+    assert wro == loff
+    assert wrl == llen
+    assert wbytes.len() == 0
+    assert win_rebase_val(rv, wbuf, 0, mut wbytes, mut retained)? is .Text { off: 0u32, len: 16u32 }
+    assert win_rebase_val(av, wbuf, 0, mut wbytes, mut retained)? is .Text { off: 16u32, len: 16u32 }
+
+    // j_fast_emit_raw: compact slices stay zero-copy; non-compact slices emit AggJsonText.
+    assert j_fast_emit_raw(rv, 1, 4, true, .Json, row, q, mut tmp)? is .Some(.JsonText { off: 3u32, len: 3u32 })
+    assert j_fast_emit_raw(lv, 1, 4, true, .Json, row, q, mut tmp)? is .Some(.LitJsonText { len: 3u32, .. })
+    assert j_fast_emit_raw(av, 1, 4, true, .Json, row, q, mut tmp)? is .Some(.AggJsonText { off: 1u32, len: 3u32 })
+    assert j_fast_emit_raw(rv, 1, 4, true, .Plain, row, q, mut tmp)? is .Some(.Text { off: 3u32, len: 3u32 })
+    assert j_fast_emit_raw(lv, 1, 4, true, .Plain, row, q, mut tmp)? is .Some(.LitText { len: 3u32, .. })
+    assert tmp.len() == tmp_after
+    let cr = j_fast_emit_raw(rv, 0, 16, false, .Json, row, q, mut tmp)?
+    assert cr is .Some(.AggJsonText { len: 15u32, .. })
+    let cl = j_fast_emit_raw(lv, 0, 16, false, .Json, row, q, mut tmp)?
+    assert cl is .Some(.AggJsonText { len: 15u32, .. })
+
+    // End-to-end SQL: subtype preservation vs stripping and multi-path json_extract on row and literal JSON.
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let r1 = query_first_col_texts(mut db, "SELECT json_array(value) || '|' || json_quote(value) || '|' || json_array(substr(value, 1)) || '|' || json_array(trim(value)) || '|' || json_extract(value, '$.a', '$.b') FROM json_each('[{\"a\":1,\"b\":[2]}]')")?
+        assert r1 == ["[{\"a\":1,\"b\":[2]}]|{\"a\":1,\"b\":[2]}|[\"{\\\"a\\\":1,\\\"b\\\":[2]}\"]|[\"{\\\"a\\\":1,\\\"b\\\":[2]}\"]|[1,[2]]"]
+        let r2 = query_first_col_texts(mut db, "SELECT json_array((SELECT value FROM json_each('[{\"a\":1,\"b\":[2]}]'))) || '|' || json_extract((SELECT value FROM json_each('[{\"a\":1,\"b\":[2]}]')), '$.a', '$.b')")?
+        assert r2 == ["[{\"a\":1,\"b\":[2]}]|[1,[2]]"]
+    }
+}

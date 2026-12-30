@@ -85,18 +85,28 @@ priv struct ChildRun { priv describe_only: bool = false, priv no_values_merge: b
 priv fn prepare_child_template(sql: str, base: Option<u64>, uses: [SlotUse], values: [OwnedVal],
                                kind: SubqueryKind) -> Query fails { Error } {
     let parsed = parse_deferred_parts(sql, base, uses)?
+    let defer_rand = parsed.bounds.len() > 0 && limit_plan_has_random(parsed.bounds[0])
     if base is .Some {
-        resolve_operands(mut parsed, values)?
+        if defer_rand {
+            resolve_operands_keep_bounds(mut parsed, values)?
+        } else {
+            resolve_operands(mut parsed, values)?
+        }
     }
     if values.len > 0 {
         propagate_deferred_values(mut parsed, values)
     }
-    if kind is .Exists || kind is .ScalarValue { clamp_single_row(mut parsed) }
+    if !defer_rand && (kind is .Exists || kind is .ScalarValue) { clamp_single_row(mut parsed) }
     parsed
 }
 
-priv fn exec_child_query(mut p: Pager, cat: Catalog, move parsed: Query, outer: Option<OuterScope>,
+priv fn exec_child_query(mut p: Pager, cat: Catalog, move parsed: Query, values: [OwnedVal], outer: Option<OuterScope>,
                          kind: SubqueryKind, opts: ChildRun, hash_key: std.crypto.SipKey, mut rel: Relation) needs { std.sys.Fs } fails { Error } {
+    if parsed.bounds.len() > 0 && !opts.describe_only {
+        apply_limit_plan(mut parsed, parsed.bounds[0], values, live_sql(p))?
+        parsed.bounds.clear()
+        if kind is .Exists || kind is .ScalarValue { clamp_single_row(mut parsed) }
+    }
     parsed.outer = outer.clone()
     let env = Scope {
         tables: [], retained: 0, statements: 0, params: [],
@@ -119,7 +129,7 @@ priv fn run_cached_child(mut p: Pager, cat: Catalog, sub: Subquery, outer: Optio
                          mut rel: Relation) needs { std.sys.Fs } fails { Error } {
     ensure_child_template(sub, fetch_kind, mut tmpl)?
     let .Some(tq) = tmpl else { fail Error.Corrupt }
-    exec_child_query(mut p, cat, tq.clone(), outer, fetch_kind, opts, hash_key, mut rel)?
+    exec_child_query(mut p, cat, tq.clone(), sub.values.view_of(), outer, fetch_kind, opts, hash_key, mut rel)?
 }
 
 priv fn deferred_plain_entry_cached(mut p: Pager, cat: Catalog, sub: Subquery, outer: Option<OuterScope>,
@@ -555,7 +565,7 @@ priv fn resolve_dml_subset_with_key(mut p: Pager, cat: Catalog, t: Table, alias:
                 let entry = if is_row {
                     let rel = relation()
                     let parsed = prepare_child_template(sub.sql, sub.base, sub.uses.view_of(), sub.values.view_of(), fetch_kind)?
-                    exec_child_query(mut p, cat, move parsed, .None, fetch_kind,
+                    exec_child_query(mut p, cat, move parsed, sub.values.view_of(), .None, fetch_kind,
                         ChildRun { no_values_merge: sub.after_with }, hash_key, mut rel)?
                     row_entry_from_relation(sub, mut rel)?
                 } else {

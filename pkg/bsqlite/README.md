@@ -15,7 +15,7 @@ blood build bsqlitecli.main -o /tmp/bsqlite
 
 ## Library API
 
-Dependency: `Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }`. `Database` owns one validated snapshot and catalog with typed `?`/`?NNN` binding (1–32,766; values are bound, never interpolated):
+Dependency: `Dep { name: "bsqlite", caps: [.Clock, .Fs, .Random, .Stdio] }`. `Database` owns one validated snapshot and catalog with typed `?`/`?NNN` binding (1–32,766; values are bound, never interpolated):
 
 ```blood
 let db: bsqlite.Database = bsqlite.Database.open("/path/to/app.db")?
@@ -35,7 +35,9 @@ db.set_clock_wall_ns(std.sys.Clock.wall().ns)
 - `execute_script` and `execute_script_in` always use the stopped clock.
 - From C, `bsqlite_set_real_clock(db, 1)` turns on the current time, in UTC. `bsqlite_set_clock_ns` sets a fixed time and time-zone offset. Use that one in Wasm, where the clock otherwise stays stopped.
 
-`Database.open` stays a reader. Writers use `open_rw(path)` or `open_writer(path, scratch)`; existing files must pass writer admission. `exec` discards output, returns the final `Outcome`, stops at first error, and does not roll back at end of input (close does). `write_tsv_params` writes bound queries. After a failed publish, close and reopen; never assume the commit is absent. Typed SQL: Blood's built-in `sql` package and [pkg/sql/sqlite](../sql/sqlite/README.md); script helpers: `execute_script`, `execute_script_in`, `execute_script_stdio`, `execute_script_stdio_trusted`.
+**Seed `random()` and `randomblob()` before calling them.** New `Database` handles start unseeded and fail SQL `random()` / `randomblob()` with `Error.UnseededRandom`. Call `db.seed_random()?` (requires `std.sys.Random`) or `db.set_random_seed(seed)?` (32-byte ChaCha20 key; deterministic for tests) to seed or reseed a connection. [`bsqlite.sql`](../sql/sqlite/README.md), `execute_script_stdio`, `execute_script_stdio_trusted`, and the CLI seed connections automatically from `std.sys.Random`; `execute_script` and `execute_script_in` start unseeded.
+
+`Database.open` stays a reader. Writers use `open_rw(path)` or `open_writer(path, scratch)`; existing files must pass writer admission. `Database.export_bytes()` exports the committed database as a standalone SQLite `Vec<u8>` image in a single pass (`[]` when empty; WAL header bytes `18..19` normalized to `1, 1`; capped at 128 MiB; fails `Error.Transaction` inside a transaction and `Error.Busy` while a statement is active). `exec` discards output, returns the final `Outcome`, stops at first error, and does not roll back at end of input (close does). `write_tsv_params` writes bound queries. After a failed publish, close and reopen; never assume the commit is absent. Typed SQL: Blood's built-in `sql` package and [pkg/sql/sqlite](../sql/sqlite/README.md); script helpers: `execute_script`, `execute_script_in`, `execute_script_stdio`, `execute_script_stdio_trusted`.
 
 `Outcome.plan_index` is the name of the secondary index used by the final access path, or `.None` for a table scan. The planner can use a partial index when the query includes every conjunct of its predicate. If an automatic probe reaches its rowid budget, the planner can try up to three other indexes before scanning the table.
 

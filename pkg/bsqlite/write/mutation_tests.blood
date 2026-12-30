@@ -822,7 +822,7 @@ priv fn mt_set_p3_idx(mut db: Vec<u8>, rec_hex: str) {
 // Verbatim SQLite 3.55.0 (page_size=512):
 // CREATE TABLE t(k INT, r REAL AS(k) STORED UNIQUE); INSERT INTO t(k) VALUES(2);
 priv fn mt_stock_stored_real_db() -> Vec<u8> {
-    let db = zero_image(1536)
+    let db = Vec.filled(1536, 0u8)
     mt_patch(mut db, 0, "53514c69746520666f726d617420330002000101004020200000000200000003")
     mt_patch(mut db, 43, "0100000004")
     mt_patch(mut db, 59, "01")
@@ -837,7 +837,7 @@ priv fn mt_stock_stored_real_db() -> Vec<u8> {
 // CREATE TABLE t(k INT); INSERT INTO t VALUES(1);
 // ALTER TABLE t ADD COLUMN r REAL DEFAULT 2; CREATE UNIQUE INDEX ix ON t(r);
 priv fn mt_stock_alter_real_db() -> Vec<u8> {
-    let db = zero_image(1536)
+    let db = Vec.filled(1536, 0u8)
     mt_patch(mut db, 0, "53514c69746520666f726d617420330002000101004020200000000400000003")
     mt_patch(mut db, 43, "0300000004")
     mt_patch(mut db, 59, "01")
@@ -1009,7 +1009,7 @@ test "mutation stock SQLite 3.55.0 compact REAL index certification accepts vali
 // Verbatim SQLite 3.55.0 (page_size=512):
 // CREATE TABLE t(k INT, i INT AS(k) STORED UNIQUE); INSERT INTO t(k) VALUES(2);
 priv fn mt_stock_stored_int_db() -> Vec<u8> {
-    let db = zero_image(1536)
+    let db = Vec.filled(1536, 0u8)
     mt_patch(mut db, 0, "53514c69746520666f726d617420330002000101004020200000000200000003")
     mt_patch(mut db, 43, "0100000004")
     mt_patch(mut db, 59, "01")
@@ -1023,7 +1023,7 @@ priv fn mt_stock_stored_int_db() -> Vec<u8> {
 // Verbatim SQLite 3.55.0 (page_size=512):
 // CREATE TABLE t(k TEXT, r NUMERIC AS(k) STORED UNIQUE); INSERT INTO t(k) VALUES('-9223372036854775808.0');
 priv fn mt_stock_stored_num_min_db() -> Vec<u8> {
-    let db = zero_image(1536)
+    let db = Vec.filled(1536, 0u8)
     mt_patch(mut db, 0, "53514c69746520666f726d617420330002000101004020200000000200000003")
     mt_patch(mut db, 43, "0100000004")
     mt_patch(mut db, 59, "01")
@@ -1037,7 +1037,7 @@ priv fn mt_stock_stored_num_min_db() -> Vec<u8> {
 // Verbatim SQLite 3.55.0 (page_size=512):
 // CREATE TABLE t(k TEXT, r INTEGER AS(k) STORED UNIQUE); INSERT INTO t(k) VALUES('-9223372036854775808.0');
 priv fn mt_stock_stored_int_min_db() -> Vec<u8> {
-    let db = zero_image(1536)
+    let db = Vec.filled(1536, 0u8)
     mt_patch(mut db, 0, "53514c69746520666f726d617420330002000101004020200000000200000003")
     mt_patch(mut db, 43, "0100000004")
     mt_patch(mut db, 59, "01")
@@ -1051,7 +1051,7 @@ priv fn mt_stock_stored_int_min_db() -> Vec<u8> {
 // Verbatim SQLite 3.55.0 (page_size=512):
 // CREATE TABLE t(k INT, v INT AS(k + 1) VIRTUAL UNIQUE); INSERT INTO t(k) VALUES(2);
 priv fn mt_stock_virtual_int_db() -> Vec<u8> {
-    let db = zero_image(1536)
+    let db = Vec.filled(1536, 0u8)
     mt_patch(mut db, 0, "53514c69746520666f726d617420330002000101004020200000000200000003")
     mt_patch(mut db, 43, "0100000004")
     mt_patch(mut db, 59, "01")
@@ -1065,7 +1065,7 @@ priv fn mt_stock_virtual_int_db() -> Vec<u8> {
 // Verbatim SQLite 3.55.0 (page_size=512):
 // CREATE TABLE t(k INT, s INT AS(k) STORED, v INT AS(s + 10) VIRTUAL UNIQUE); INSERT INTO t(k) VALUES(2);
 priv fn mt_stock_stored_virtual_db() -> Vec<u8> {
-    let db = zero_image(1536)
+    let db = Vec.filled(1536, 0u8)
     mt_patch(mut db, 0, "53514c69746520666f726d617420330002000101004020200000000200000003")
     mt_patch(mut db, 43, "0100000004")
     mt_patch(mut db, 59, "01")
@@ -1200,7 +1200,7 @@ test "mutation certification preserves physical STORED columns and evaluates VIR
 // CREATE TABLE t(k TEXT, r NUMERIC AS(k) STORED, a INT, v TEXT AS(typeof(r)) VIRTUAL UNIQUE);
 // INSERT INTO t(k, a) VALUES ('-9223372036854775808.0', 0); REINDEX;
 priv fn mt_stock_stored_typeof_virtual_db() -> Vec<u8> {
-    let db = zero_image(1536)
+    let db = Vec.filled(1536, 0u8)
     mt_patch(mut db, 0, "53514c69746520666f726d617420330002000101004020200000000300000003")
     mt_patch(mut db, 43, "0100000004")
     mt_patch(mut db, 59, "01")
@@ -1217,7 +1217,7 @@ priv fn mt_stock_stored_typeof_virtual_db() -> Vec<u8> {
 // CREATE UNIQUE INDEX ix_v ON t(b) WHERE v = 'real';
 // INSERT INTO t(k, a, b) VALUES ('-9223372036854775808.0', 0, 7); REINDEX;
 priv fn mt_stock_stored_typeof_partial_db() -> Vec<u8> {
-    let db = zero_image(1536)
+    let db = Vec.filled(1536, 0u8)
     mt_patch(mut db, 0, "53514c69746520666f726d617420330002000101004020200000000400000003")
     mt_patch(mut db, 43, "0200000004")
     mt_patch(mut db, 59, "01")
@@ -1233,7 +1233,7 @@ priv fn mt_stock_stored_typeof_partial_db() -> Vec<u8> {
 // CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT, r NUMERIC AS(k) STORED, a INT, v TEXT AS(typeof(r)) VIRTUAL UNIQUE);
 // INSERT INTO t(id, k, a) VALUES (1, '-9223372036854775808.0', 0); REINDEX;
 priv fn mt_stock_stored_typeof_upsert_db() -> Vec<u8> {
-    let db = zero_image(1536)
+    let db = Vec.filled(1536, 0u8)
     mt_patch(mut db, 0, "53514c69746520666f726d617420330002000101004020200000000300000003")
     mt_patch(mut db, 43, "0100000004")
     mt_patch(mut db, 59, "01")
@@ -2066,13 +2066,25 @@ test "mutation DDL preserves table class counts across CREATE TABLE and CREATE I
             assert mt_proof(mut s, "DELETE FROM t WHERE k=10")? is .Primary
         }
 
-        // CREATE INDEX on a populated table preserves the counts proved at open.
+        // First CREATE INDEX on a populated unindexed table leaves counts unavailable
+        // (no rescan); DML still deletes accurately by certifying the index on demand.
         let _ = mt_run(dir, "CREATE TABLE p(id INTEGER PRIMARY KEY, k INT, s TEXT); INSERT INTO p VALUES(1,10,'a'),(2,20,'b'),(3,30,'c')")?
         {
             let s = write_session("$dir/db", dir)?
             defer close_session(move s)
             let _ = mt_exec(mut s, "CREATE INDEX ip ON p(k)")?
-            assert mt_proof(mut s, "DELETE FROM p WHERE k=10")? is .Bounded(_, 1)
+            assert mt_proof(mut s, "DELETE FROM p WHERE k=10")? is .Primary
+            let _ = mt_exec(mut s, "DELETE FROM p WHERE k=10")?
+            assert mt_exec(mut s, "SELECT id FROM p ORDER BY id")? == "2\n3\n"
+        }
+
+        // Adding a second index on a populated indexed table preserves counts proved at open.
+        let _ = mt_run(dir, "CREATE TABLE p2(id INTEGER PRIMARY KEY, k INT, s TEXT); CREATE INDEX ip2_s ON p2(s); INSERT INTO p2 VALUES(1,10,'a'),(2,20,'b'),(3,30,'c')")?
+        {
+            let s = write_session("$dir/db", dir)?
+            defer close_session(move s)
+            let _ = mt_exec(mut s, "CREATE INDEX ip2_k ON p2(k)")?
+            assert mt_proof(mut s, "DELETE FROM p2 WHERE k=10")? is .Bounded(_, 1)
         }
 
         // SAVEPOINT rollback of a DDL edit still drops working evidence.
@@ -2921,7 +2933,7 @@ test "mu_account avoids histogram cloning across autocommit DML, aborts, transac
         // 8. Trigger RAISE(ABORT) discards a live pending .Delta from row 1; RAISE(FAIL) commits the accepted prefix.
         let setup = Database.open_writer("/mt_1787_trig.db", "")?
         let r_setup = try {
-            let _ = setup.exec("CREATE TABLE tr(id INTEGER PRIMARY KEY, a INTEGER, v TEXT)")?
+            let _ = setup.exec("CREATE TABLE tr(id INTEGER PRIMARY KEY, a INTEGER, v TEXT); CREATE INDEX ix_tr ON tr(a)")?
             let _ = setup.exec("CREATE TRIGGER tr_abort BEFORE INSERT ON tr WHEN NEW.a = 901 BEGIN SELECT RAISE(ABORT, 'nope'); END")?
             let _ = setup.exec("CREATE TRIGGER tr_fail BEFORE INSERT ON tr WHEN NEW.a = 902 BEGIN SELECT RAISE(FAIL, 'stop'); END")?
         }
@@ -2948,7 +2960,7 @@ test "multi-table DML keeps single-row writes in .Delta and matches full admitte
         let db = Database.open_writer("/mt_1787_multitable.db", "")?
         defer Database.close(move db)
         for i in 0u64..16u64 {
-            let _ = db.exec("CREATE TABLE m_${i}(id INTEGER PRIMARY KEY, k1 INTEGER, k2 INTEGER, v TEXT)")?
+            let _ = db.exec("CREATE TABLE m_${i}(id INTEGER PRIMARY KEY, k1 INTEGER, k2 INTEGER, v TEXT); CREATE INDEX ix_m_${i} ON m_${i}(k1)")?
         }
         assert db.session.facts.committed.len() == 32u64
         // Run 200 autocommit INSERTs + 50 UPDATEs + 50 DELETEs against m_0 while 30 other
@@ -3072,6 +3084,7 @@ test "expression defaults evaluate per row with affinity, STRICT, UPSERT, REPLAC
         let db = Database.open_writer("/db-expr-dflt-all", "")?
         defer Database.close(move db)
         db.set_clock_wall_ns(1700000000 * 1_000_000_000)
+        db.set_random_seed([0x21u8; 32])?
 
         let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, sum_v INTEGER DEFAULT (1 + 2), lo TEXT DEFAULT (lower('HI')), dt TEXT DEFAULT (datetime('now')), st TEXT DEFAULT (strftime('%s', 'now')), ct TEXT DEFAULT (CURRENT_TIMESTAMP), tok TEXT DEFAULT (lower(hex(randomblob(8)))), txt_num TEXT DEFAULT (1 + 2), int_str INTEGER DEFAULT ('4' || '2'), real_num REAL DEFAULT (1 + 2), neg_v INTEGER DEFAULT (-(1 + 2)), neg_s INTEGER DEFAULT (-'5'))")?
         let _ = db.exec("INSERT INTO t(id) VALUES (1), (2)")?

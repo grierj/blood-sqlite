@@ -80,3 +80,35 @@ test "bound read restores operands on bad LIMIT and rebinds after schema and fas
         assert !(st.plan.body is .BoundRead) && jc_rows_eq(second.view_of(), third.view_of())
     }
 }
+
+test "prepared max(x) with ORDER BY preserves aggregation across empty, NULL, populated, and reset" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory([], .Exclusive)?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, x INT); CREATE INDEX tx ON t(x)")?
+        let st_plain = db.prepare("SELECT max(x) FROM t ORDER BY 1")?
+        defer test_close_statement(move st_plain, mut db)
+        let st_forced = db.prepare("SELECT max(x) FROM t INDEXED BY tx ORDER BY 1")?
+        defer test_close_statement(move st_forced, mut db)
+        let st_lim = db.prepare("SELECT max(x) FROM t ORDER BY 1 LIMIT ?1")?
+        defer test_close_statement(move st_lim, mut db)
+
+        // Empty table must yield one NULL row, never 0 rows.
+        for r in [jc_run_all(mut db, mut st_plain, [])?, jc_run_all(mut db, mut st_forced, [])?, jc_run_all(mut db, mut st_lim, [.Int(1)])?] {
+            assert r.len() == 1 && r[0][0] is .Null
+        }
+
+        // All-NULL rows must yield one NULL row.
+        let _ = db.exec("INSERT INTO t VALUES (1, NULL), (2, NULL)")?
+        for r in [jc_run_all(mut db, mut st_plain, [])?, jc_run_all(mut db, mut st_forced, [])?, jc_run_all(mut db, mut st_lim, [.Int(1)])?] {
+            assert r.len() == 1 && r[0][0] is .Null
+        }
+
+        // Populated rows must yield the maximum without streaming raw index rows or failing Unsupported.
+        let _ = db.exec("INSERT INTO t VALUES (3, 10), (4, 42), (5, 7)")?
+        for r in [jc_run_all(mut db, mut st_plain, [])?, jc_run_all(mut db, mut st_forced, [])?, jc_run_all(mut db, mut st_lim, [.Int(1)])?] {
+            assert r.len() == 1 && r[0][0] is .Int(42)
+        }
+        assert jc_run_all(mut db, mut st_lim, [.Int(0)])?.len() == 0
+    }
+}

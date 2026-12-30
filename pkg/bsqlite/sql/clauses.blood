@@ -315,8 +315,8 @@ priv fn limit_term(mut p: Parser) -> LimitTerm fails { Error } {
 @derive(Copy)
 priv enum LimitVal { Int(i64), NonInt(u64), NegZero(u64) }
 
-priv fn eval_limit_val(lq: Query, empty_t: TableRef, e: ExprId, at: u64, mut tmp: std.bytes.Bytes) -> LimitVal fails { Error } {
-    let row: RowView = RowView { table: empty_t, payload: b"", types: [], offsets: [], rowid: 0, values: [], aggs: [] }
+priv fn eval_limit_val(lq: Query, empty_t: TableRef, e: ExprId, at: u64, sql: SqlState, mut tmp: std.bytes.Bytes) -> LimitVal fails { Error } {
+    let row: RowView = RowView { table: empty_t, payload: b"", types: [], offsets: [], rowid: 0, values: [], aggs: [], sql }
     let val: Val = eval_expr(lq, row, e, mut tmp)?
     if val is .Null { fail Error.Sql { at } }
     if val is .Int(i) { return .Int(i) }
@@ -473,15 +473,28 @@ priv fn tokens_no_neg_hex(b: [u8], toks: [Token], start: u64, end: u64) -> bool 
     true
 }
 
-priv fn apply_limit_plan(mut q: Query, plan: LimitPlan, values: [OwnedVal]) fails { Error } {
+/// True when `exprs` calls SQL `random()` or `randomblob()`.
+priv fn exprs_have_random(exprs: [ExprNode]) -> bool {
+    for node in exprs {
+        if node.kind is .Call(c) && c.func is .Core(.Random | .RandomBlob) { return true }
+    }
+    false
+}
+
+priv fn limit_plan_has_random(plan: LimitPlan) -> bool {
+    exprs_have_random(plan.first.exprs.view_of()) ||
+        (plan.second is .Some(sec) && exprs_have_random(sec.exprs.view_of()))
+}
+
+priv fn apply_limit_plan(mut q: Query, plan: LimitPlan, values: [OwnedVal], sql: SqlState) fails { Error } {
     if !plan.swap {
-        match limit_eval_val(plan.first, values)? {
+        match limit_eval_val(plan.first, values, sql)? {
             .Int(count) => {
-                let offset: i64 = if count != 0 && plan.second is .Some(term) { limit_value(term, values)? } else { 0i64 }
+                let offset: i64 = if count != 0 && plan.second is .Some(term) { limit_value(term, values, sql)? } else { 0i64 }
                 set_limit(mut q, count, offset, false)
             }
             .NonInt(at) => {
-                let offset: i64 = if plan.second is .Some(term) { limit_value(term, values)? } else { 0i64 }
+                let offset: i64 = if plan.second is .Some(term) { limit_value(term, values, sql)? } else { 0i64 }
                 q.limit = .None
                 q.offset = if offset > 0 { offset.to_u64() } else { 0 }
                 q.bad_limit = .Some(at)
@@ -497,14 +510,14 @@ priv fn apply_limit_plan(mut q: Query, plan: LimitPlan, values: [OwnedVal]) fail
             }
         }
     } else {
-        let count_val: LimitVal = if plan.second is .Some(term) { limit_eval_val(term, values)? } else { .Int(0) }
+        let count_val: LimitVal = if plan.second is .Some(term) { limit_eval_val(term, values, sql)? } else { .Int(0) }
         match count_val {
             .Int(count) => {
-                let offset: i64 = if count != 0 { limit_value(plan.first, values)? } else { 0i64 }
+                let offset: i64 = if count != 0 { limit_value(plan.first, values, sql)? } else { 0i64 }
                 set_limit(mut q, offset, count, true)
             }
             .NonInt(at) => {
-                let offset: i64 = limit_value(plan.first, values)?
+                let offset: i64 = limit_value(plan.first, values, sql)?
                 q.limit = .None
                 q.offset = if offset > 0 { offset.to_u64() } else { 0 }
                 q.bad_limit = .Some(at)
@@ -547,10 +560,10 @@ priv fn parse_limit(mut p: Parser, mut q: Query) fails { Error } {
         else if bare_one { .Bare }
         else { .Signed }
     let plan = LimitPlan { first, second, swap }
-    if p.slots is .Some {
+    if p.slots is .Some || limit_plan_has_random(plan) {
         q.bounds.push(move plan)
     } else {
-        apply_limit_plan(mut q, plan, [])?
+        apply_limit_plan(mut q, plan, [], SqlState {})?
     }
 }
 

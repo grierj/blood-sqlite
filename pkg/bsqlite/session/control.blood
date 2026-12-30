@@ -774,6 +774,7 @@ priv fn close_session_with(move s: Session, mode: WalClose) needs { std.sys.Fs }
     let Session { pager, .. } = move s
     if in_transaction(pager) && !(pager.phase is .Poisoned) { let _ = try abort(mut pager) }
     if mode is .Checkpoint { wal_close(mut pager) }
+    close_pager_rng(mut pager)
     Pager.close(move pager)
 }
 

@@ -16,13 +16,6 @@ priv fn cell_text(rows: Vec<Vec<OwnedVal>>, r: u64, c: u64) -> str {
     }
 }
 
-priv fn cell_int(rows: Vec<Vec<OwnedVal>>, r: u64, c: u64) -> i64 {
-    match rows[r][c] {
-        .Int(n) => n
-        _ => -1
-    }
-}
-
 priv fn cell_is_null(rows: Vec<Vec<OwnedVal>>, r: u64, c: u64) -> bool {
     rows[r][c] is .Null
 }
