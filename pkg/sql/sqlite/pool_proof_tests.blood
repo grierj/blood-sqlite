@@ -453,20 +453,25 @@ priv fn resolve_waiter(
         finish_writer_acquire(mut state, waiter_id, wake)
     })
     match move finish {
-        .Acquired(conn) => {
+        .Acquired(entry) => {
             if !(wake is .Ready) {
-                conn_close(move conn)
+                close_writer_entry(move entry)
                 fail sql.Error.Internal
             }
             // Racing timeout on a reserved waiter must still have received the handoff byte.
             if !expect_ready_byte {
                 if !(std.sync.Channel.recv_timeout<u8>(channel, 0) is .Ok(0)) {
-                    conn_close(move conn)
+                    close_writer_entry(move entry)
                     fail sql.Error.Internal
                 }
             }
-            clients.held.push_linear(move conn)
-            clients.owner = client_id
+            match move entry {
+                .Open(conn) => {
+                    clients.held.push_linear(move conn)
+                    clients.owner = client_id
+                }
+                .NeedsReopen(_) => fail sql.Error.Internal,
+            }
         }
         .Forward { error, notify } => {
             notify_and_release_sink(move notify)
@@ -504,19 +509,22 @@ priv fn retire_tx(p: Pool, id: u64) needs { std.sys.Fs, std.sys.Random } fails {
 }
 
 priv fn probe_zero_wait(p: Pool, expect_idle: bool) needs { std.sys.Fs, std.sys.Random } fails { sql.Error } {
-    let attempt = std.sync.Mutex.try_with<WriterState, Result<Conn, sql.Error>>(p.writer, { mut state =>
+    let attempt = std.sync.Mutex.try_with<WriterState, Result<WriterEntry, sql.Error>>(p.writer, { mut state =>
         if state.closed || is_poisoned(p) {
             .Err(writer_closed_error(p))
         } else {
             match move writer_state_try_take_idle(mut state) {
-                .Some(conn) => .Ok(move conn),
+                .Some(entry) => .Ok(move entry),
                 .None => .Err(.Busy),
             }
         }
     })
     match move attempt {
-        .Some(.Ok(conn)) => {
-            release_writer(p, move conn, false)
+        .Some(.Ok(entry)) => {
+            match move entry {
+                .Open(conn) => release_writer(p, move conn, false),
+                .NeedsReopen(fk) => return_writer_entry(p, .NeedsReopen(fk)),
+            }
             if !expect_idle { fail sql.Error.Internal }
         }
         .Some(.Err(.Busy)) => {
@@ -655,7 +663,7 @@ priv fn pool_apply(
                         channel: move channel,
                     })
                 }
-                .Acquired(conn) => { conn_close(move conn); fail sql.Error.Internal }
+                .Acquired(entry) => { close_writer_entry(move entry); fail sql.Error.Internal }
                 .Fail(e) => fail e,
             }
         }
@@ -731,24 +739,36 @@ priv fn observe_conn(mut conn: Conn, active: bool, mut seen: PoolState) needs { 
 priv fn inspect_writer_slot(mut slot: WriterSlot) -> Result<(FkLeaseState, bool), sql.Error> needs { std.sys.Fs } {
     let current = move slot
     match move current {
-        .Idle(conn) => {
-            let tmp = PoolState {}
-            let res = try observe_conn(mut conn, false, mut tmp)
-            slot = .Idle(move conn)
-            match res {
-                .Ok(_) => .Ok((tmp.lease, tmp.fk)),
-                .Err(e) => .Err(e),
+        .Idle(entry) => match move entry {
+            .Open(conn) => {
+                let tmp = PoolState {}
+                let res = try observe_conn(mut conn, false, mut tmp)
+                slot = .Idle(.Open(move conn))
+                match res {
+                    .Ok(_) => .Ok((tmp.lease, tmp.fk)),
+                    .Err(e) => .Err(e),
+                }
             }
-        }
-        .Reserved { id, conn } => {
-            let tmp = PoolState {}
-            let res = try observe_conn(mut conn, false, mut tmp)
-            slot = .Reserved { id, conn: move conn }
-            match res {
-                .Ok(_) => .Ok((tmp.lease, tmp.fk)),
-                .Err(e) => .Err(e),
+            .NeedsReopen(fk) => {
+                slot = .Idle(.NeedsReopen(fk))
+                .Err(.Internal)
             }
-        }
+        },
+        .Reserved { id, entry } => match move entry {
+            .Open(conn) => {
+                let tmp = PoolState {}
+                let res = try observe_conn(mut conn, false, mut tmp)
+                slot = .Reserved { id, entry: .Open(move conn) }
+                match res {
+                    .Ok(_) => .Ok((tmp.lease, tmp.fk)),
+                    .Err(e) => .Err(e),
+                }
+            }
+            .NeedsReopen(fk) => {
+                slot = .Reserved { id, entry: .NeedsReopen(fk) }
+                .Err(.Internal)
+            }
+        },
         .CheckedOut => {
             slot = .CheckedOut
             .Err(.Internal)
@@ -1264,5 +1284,433 @@ test "WriterState sparse queue preserves O(1) head, compaction threshold, FIFO o
         assert next_writer_waiter_id(mut state) == std.u64.MAX
         assert next_writer_waiter_id(mut state) == 0
         assert next_writer_waiter_id(mut state) == 1
+    }
+}
+
+// --- 3. Formal proof for deferred file-backed writer reopen (#13356) ---
+
+@derive(Copy, Eq, Hash)
+priv enum ReopenSlot {
+    Open,
+    NeedsReopen(bool),
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ReopenState {
+    priv fault_armed: bool = false,
+    priv faults_left: u8 = 2,
+    priv slot: ReopenSlot = .Open,
+    priv expected_fk: bool = true,
+    priv live_fk: Option<bool> = .Some(true),
+    priv reader_tx_open: bool = false,
+    priv poisoned: bool = false,
+    priv reader_blocked: bool = false,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ReopenAction {
+    ArmFault,
+    ClearFault,
+    ToggleFk,
+    PoisonWriter,
+    FailRestoreFk,
+    TryWrite,
+    BeginReadTx,
+    CommitReadTx,
+}
+
+@derive(Copy)
+priv enum ReopenFault {
+    None,
+    PoisonOnReopenFail,
+    ResetFkToOn,
+    BlockReadersOnReopen,
+    StuckNeedsReopen,
+}
+
+@derive(Copy)
+priv struct ReopenSpec {
+    priv initial_fk: bool = true,
+    priv fault: ReopenFault = .None,
+}
+
+impl verify.Model<ReopenState, ReopenAction> for ReopenSpec {
+    fn init(m: Self, mut out: Vec<ReopenState>) {
+        out.push(ReopenState { expected_fk: m.initial_fk, live_fk: .Some(m.initial_fk) })
+    }
+
+    fn actions(_m: Self, s: ReopenState, mut out: Vec<ReopenAction>) {
+        if !s.fault_armed {
+            if s.faults_left > 0 { out.push(.ArmFault) }
+        } else {
+            out.push(.ClearFault)
+        }
+        if !s.poisoned {
+            if s.slot is .Open {
+                out.push(.ToggleFk)
+                out.push(.PoisonWriter)
+                out.push(.FailRestoreFk)
+            }
+            out.push(.TryWrite)
+            if !s.reader_tx_open { out.push(.BeginReadTx) } else { out.push(.CommitReadTx) }
+        }
+    }
+
+    fn step(m: Self, s: ReopenState, a: ReopenAction) -> Option<ReopenState> {
+        let n = s
+        n.reader_blocked = false
+        match a {
+            .ArmFault => {
+                n.fault_armed = true
+                if n.faults_left > 0 { n.faults_left -= 1 }
+            }
+            .ClearFault => n.fault_armed = false,
+            .ToggleFk => {
+                n.expected_fk = !n.expected_fk
+                n.live_fk = .Some(n.expected_fk)
+            }
+            .PoisonWriter => {
+                // Unscoped writer replacement targets pool default ON (.Default -> .On).
+                let target_fk = true
+                n.expected_fk = target_fk
+                if n.fault_armed {
+                    if m.fault is .PoisonOnReopenFail {
+                        n.poisoned = true
+                        n.live_fk = .None
+                    } else {
+                        n.slot = .NeedsReopen(target_fk)
+                        n.live_fk = .None
+                    }
+                } else {
+                    n.slot = .Open
+                    n.live_fk = .Some(target_fk)
+                }
+            }
+            .FailRestoreFk => {
+                // Scoped begin_with_foreign_keys restore failure must preserve prior expected_fk.
+                let target_fk = n.expected_fk
+                if n.fault_armed {
+                    if m.fault is .PoisonOnReopenFail {
+                        n.poisoned = true
+                        n.live_fk = .None
+                    } else {
+                        n.slot = .NeedsReopen(target_fk)
+                        n.live_fk = .None
+                    }
+                } else {
+                    n.slot = .Open
+                    n.live_fk = .Some(target_fk)
+                }
+            }
+            .TryWrite => {
+                match n.slot {
+                    .Open => (),
+                    .NeedsReopen(fk) => {
+                        if !n.fault_armed && !(m.fault is .StuckNeedsReopen) {
+                            n.slot = .Open
+                            // ResetFkToOn corrupts ONLY the deferred NeedsReopen -> Open transition.
+                            n.live_fk = .Some(if m.fault is .ResetFkToOn { true } else { fk })
+                        }
+                    }
+                }
+            }
+            .BeginReadTx => {
+                if m.fault is .BlockReadersOnReopen && (n.slot is .NeedsReopen) {
+                    n.reader_blocked = true
+                } else {
+                    n.reader_tx_open = true
+                }
+            }
+            .CommitReadTx => {
+                if m.fault is .BlockReadersOnReopen && (n.slot is .NeedsReopen) {
+                    n.reader_blocked = true
+                } else {
+                    n.reader_tx_open = false
+                }
+            }
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: ReopenState, mut broken: Vec<verify.FailureId>) {
+        if s.poisoned {
+            broken.push(verify.FailureId.invariant("deferred_reopen", .Custom("no_poison")))
+        }
+        if s.reader_blocked {
+            broken.push(verify.FailureId.invariant("deferred_reopen", .Custom("readers_alive")))
+        }
+        if s.slot is .Open && s.live_fk != .Some(s.expected_fk) {
+            broken.push(verify.FailureId.invariant("deferred_reopen", .Custom("fk_preserved")))
+        }
+        if s.slot is .NeedsReopen(pending_fk) && pending_fk != s.expected_fk {
+            broken.push(verify.FailureId.invariant("deferred_reopen", .Custom("fk_preserved")))
+        }
+    }
+}
+
+@derive(Copy)
+priv enum ReopenPred {
+    PendingReopen,
+    Recovered,
+}
+
+@derive(Copy, Eq)
+priv enum ReopenLaw {
+    Clear,
+    Retry,
+}
+
+impl verify.Temporal<ReopenState, ReopenAction, ReopenPred, ReopenLaw> for ReopenSpec {
+    fn holds(_m: Self, p: ReopenPred, s: ReopenState) -> bool {
+        match p {
+            .PendingReopen => s.slot is .NeedsReopen,
+            .Recovered => s.slot is .Open,
+        }
+    }
+
+    fn law(_m: Self, a: ReopenAction) -> Option<ReopenLaw> {
+        match a {
+            .ClearFault => .Some(.Clear),
+            .TryWrite => .Some(.Retry),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: ReopenLaw) -> u8 { if law is .Clear { 0 } else { 1 } }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<ReopenPred>>, mut fair: Vec<verify.Fairness<ReopenLaw>>) {
+        props.push(.LeadsTo { trigger: .PendingReopen, response: .Recovered })
+        fair.push(.Weak { law: .Clear })
+        fair.push(.Weak { law: .Retry })
+    }
+}
+
+impl verify.Named<ReopenAction> for ReopenSpec {
+    fn action_name(_m: Self, a: ReopenAction) -> str {
+        match a {
+            .ArmFault => "arm fault",
+            .ClearFault => "clear fault",
+            .ToggleFk => "toggle fk",
+            .PoisonWriter => "poison writer",
+            .FailRestoreFk => "fail restore fk",
+            .TryWrite => "try write",
+            .BeginReadTx => "begin read tx",
+            .CommitReadTx => "commit read tx",
+        }
+    }
+}
+
+priv struct ReopenSut {
+    priv initial_fk: bool = true,
+    priv path: Vec<ReopenAction> = [],
+    priv prefixes: Map<Vec<ReopenAction>, ReopenState> = Map.new(),
+    priv seen: ReopenState = ReopenState {},
+}
+
+priv fn replay_deferred_reopen_in(
+    initial_fk: bool,
+    path: [ReopenAction],
+) -> ReopenState needs { std.sys.Fs, std.sys.Clock, std.sys.Random, OpenProbe } fails { sql.Error } {
+    let p = pool_open("/reopen_proof.db", 1, 0)?
+    defer pool_close(move p)
+    if !initial_fk { pool_pragma_exec(p, "foreign_keys = OFF")? }
+    let fault_armed = false
+    let faults_left: u8 = 2
+    let expected_fk = initial_fk
+    let reader_tid: u64 = 0
+    let committed_rows: i64 = 1
+    let reader_snap_rows: i64 = 0
+    for a in path {
+        match a {
+            .ArmFault => {
+                fault_armed = true
+                if faults_left > 0 { faults_left -= 1 }
+                OpenProbe.set_fault(.DenyRwOpen)
+            }
+            .ClearFault => {
+                fault_armed = false
+                OpenProbe.set_fault(.None)
+            }
+            .ToggleFk => {
+                expected_fk = !expected_fk
+                pool_pragma_exec(p, if expected_fk { "foreign_keys = ON" } else { "foreign_keys = OFF" })?
+            }
+            .PoisonWriter => {
+                let dirty = acquire_writer(p)?
+                expected_fk = true
+                release_writer(p, move dirty, true)
+            }
+            .FailRestoreFk => {
+                // Temporarily clear fault to acquire & enter scoped FK tx, then trigger restore failure.
+                OpenProbe.set_fault(.None)
+                let target: sql.ForeignKeysMode = if expected_fk { .Off } else { .On }
+                let (tid, prior) = pool_begin_with_foreign_keys(p, target)?
+                if (prior is .On) != expected_fk { fail .Internal }
+                let ActiveTx { conn, .. } = lock_matching_tx(p, tid)?
+                clear_active(p, .None)
+                let _ = conn.body[0].db.exec("ROLLBACK") catch {
+                    _ => { conn_close(move conn); fail .Internal }
+                }
+                let opens_before = OpenProbe.snap().db_opens
+                if fault_armed {
+                    OpenProbe.set_fault(.LockBusy { from_db_open: 0, count: std.u32.MAX })
+                } else {
+                    OpenProbe.set_fault(.LockBusyOnOpen(opens_before))
+                }
+                release_writer(p, move conn, false)
+                OpenProbe.set_fault(if fault_armed { .DenyRwOpen } else { .None })
+            }
+            .TryWrite => {
+                let was_pending = std.sync.Mutex.with<WriterState, bool>(p.writer, { state =>
+                    state.slot is .Idle(.NeedsReopen) | .Reserved { entry: .NeedsReopen, .. }
+                })
+                if fault_armed && !was_pending {
+                    let rows = pool_writer_query(p, "SELECT count(*) FROM t")?
+                    if decode_scalar_i64_rows(rows)? != committed_rows { fail .Internal }
+                } else {
+                    let res = try pool_run(p, .Auto, .Exec, "INSERT INTO t VALUES (2)", [], 0)
+                    if fault_armed {
+                        // DenyRwOpen must surface Connection (never Transaction / poison).
+                        if !(res is .Err(.Connection)) { fail .Internal }
+                    } else {
+                        let _ = res?
+                        committed_rows += 1
+                        let rows = pool_writer_query(p, "SELECT count(*) FROM t")?
+                        if decode_scalar_i64_rows(rows)? != committed_rows { fail .Internal }
+                    }
+                }
+            }
+            .BeginReadTx => {
+                reader_tid = pool_begin(p, .ReadOnly)?
+                // Pin the reader's WAL snapshot immediately and assert it matches committed_rows.
+                let out = pool_run(p, .In(reader_tid), .Query, "SELECT count(*) FROM t", [], 0)?
+                let got = match out {
+                    .Rows { rows } => decode_scalar_i64_rows(rows)?,
+                    .Exec => fail .Internal,
+                }
+                if got != committed_rows { fail .Internal }
+                reader_snap_rows = got
+            }
+            .CommitReadTx => {
+                // Before commit, the pinned reader must still observe its original snapshot.
+                let out = pool_run(p, .In(reader_tid), .Query, "SELECT count(*) FROM t", [], 0)?
+                let got = match out {
+                    .Rows { rows } => decode_scalar_i64_rows(rows)?,
+                    .Exec => fail .Internal,
+                }
+                if got != reader_snap_rows { fail .Internal }
+                pool_commit(p, reader_tid)?
+                reader_tid = 0
+                reader_snap_rows = 0
+            }
+        }
+    }
+    let slot: ReopenSlot = std.sync.Mutex.with<WriterState, ReopenSlot>(p.writer, { state =>
+        match state.slot {
+            .Idle(.Open(_)) | .Reserved { entry: .Open(_), .. } => .Open,
+            .Idle(.NeedsReopen(fk)) | .Reserved { entry: .NeedsReopen(fk), .. } => .NeedsReopen(fk is .On),
+            .CheckedOut => .Open,
+        }
+    })
+    let live_fk: Option<bool> = match slot {
+        .Open => {
+            let saved: ProbeFault = if fault_armed { .DenyRwOpen } else { .None }
+            OpenProbe.set_fault(.None)
+            let v = pool_pragma_i64(p, "foreign_keys")? == 1
+            OpenProbe.set_fault(saved)
+            .Some(v)
+        }
+        .NeedsReopen(_) => .None,
+    }
+    let poisoned = is_poisoned(p)
+    // Clear fault before pool_close so WAL close completes cleanly.
+    OpenProbe.set_fault(.None)
+    ReopenState {
+        fault_armed,
+        faults_left,
+        slot,
+        expected_fk,
+        live_fk,
+        reader_tx_open: reader_tid != 0,
+        poisoned,
+        reader_blocked: false,
+    }
+}
+
+priv fn replay_deferred_reopen(
+    initial_fk: bool,
+    path: [ReopenAction],
+) -> ReopenState needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    {
+        let keep = bsqlite.Database.open_rw("/reopen_proof.db") catch { _ => fail .Connection }
+        defer bsqlite.Database.close(move keep)
+        let _ = keep.exec("PRAGMA journal_mode = WAL; CREATE TABLE t(n INT); INSERT INTO t VALUES (1);") catch {
+            _ => fail .Internal
+        }
+    }
+    let (st, s) = run_with_open_probe_reopen(initial_fk, path)?
+    if s.opens == 0 || s.opens != s.closes { fail .Internal }
+    st
+}
+
+impl verify.Sut<ReopenState, ReopenAction> for ReopenSut {
+    fn reset(mut sut: Self) {
+        sut.path.clear()
+        sut.seen = ReopenState { expected_fk: sut.initial_fk, live_fk: .Some(sut.initial_fk) }
+    }
+
+    fn observe(sut: Self) -> ReopenState { sut.seen }
+
+    fn apply(mut sut: Self, a: ReopenAction) fails { verify.Refused } {
+        sut.path.push(a)
+        if sut.prefixes.lookup(sut.path) is .Some(seen) {
+            sut.seen = seen
+            return
+        }
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            sut.seen = replay_deferred_reopen(sut.initial_fk, sut.path.view_of()) catch { _ => fail verify.Refused {} }
+            sut.prefixes.insert(sut.path.clone(), sut.seen)
+        }
+    }
+}
+
+test "Pool proves deferred file-backed writer reopen preserves FK, keeps readers alive, and recovers" {
+    if !supports_wal_readers() { return }
+    let stuck = verify.spec<ReopenSpec, ReopenState, ReopenAction>(
+        ReopenSpec { initial_fk: true, fault: .StuckNeedsReopen },
+    )
+    let stuck_space = stuck.explore(.{ deadlock: false })
+    verify.assert_all_break([
+        verify.breaks("stuck NeedsReopen", stuck.try_liveness(stuck_space, .{}), kind: .Some(.Liveness)),
+        verify.breaks(
+            "poison on reopen fail",
+            verify.spec<ReopenSpec, ReopenState, ReopenAction>(
+                ReopenSpec { initial_fk: true, fault: .PoisonOnReopenFail },
+            ).try_explore(.{ deadlock: false }).verdict,
+            kind: .Some(.Custom("no_poison")),
+        ),
+        verify.breaks(
+            "reset fk to ON on deferred reopen",
+            verify.spec<ReopenSpec, ReopenState, ReopenAction>(
+                ReopenSpec { initial_fk: false, fault: .ResetFkToOn },
+            ).try_explore(.{ deadlock: false }).verdict,
+            kind: .Some(.Custom("fk_preserved")),
+        ),
+        verify.breaks(
+            "block readers during deferred reopen",
+            verify.spec<ReopenSpec, ReopenState, ReopenAction>(
+                ReopenSpec { initial_fk: true, fault: .BlockReadersOnReopen },
+            ).try_explore(.{ deadlock: false }).verdict,
+            kind: .Some(.Custom("readers_alive")),
+        ),
+    ])
+
+    for initial_fk in [true, false] {
+        let sp = verify.spec<ReopenSpec, ReopenState, ReopenAction>(ReopenSpec { initial_fk })
+        let space = sp.explore(.{ deadlock: false })
+        sp.liveness(space, .{})
+        let sut = ReopenSut { initial_fk }
+        sp.conform(space, mut sut, .{})
+        assert sut.prefixes.len() == space.generated_edges()
     }
 }

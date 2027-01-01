@@ -177,6 +177,7 @@ priv fn writer_session_in(move p: Pager, trusted: bool, hash_key: std.crypto.Sip
     if trusted {
         s.trusted = true
         s.facts.trusted = true
+        s.pager.trusted_wal = true
     }
     s
 }
@@ -251,6 +252,76 @@ priv fn refresh_session_state(mut s: Session, access: Access, changed: bool) nee
         s.facts = empty_evidence()
         s.catalog = .Some(read_catalog_with_key(mut s.pager, .Current, s.hash_key)?)
     }
+}
+
+/// Schema-defining header fields captured before a live WAL refresh so readers
+/// and trusted writers can restamp an unchanged catalog and program cache.
+/// Follows SQLite's schema-cookie convention: peers must bump `schema_cookie`
+/// on DDL rather than resetting `PRAGMA schema_version` to a prior value.
+@derive(Copy)
+priv struct SchemaMark {
+    priv epoch: Epoch, priv pages: u64, priv page_size: u64,
+    priv cookie: u32, priv format: u32, priv encoding: u32,
+    priv largest_root: u32, priv incremental: u32,
+    priv reserved: u8, priv write_version: u8, priv read_version: u8,
+}
+
+@inline
+priv fn capture_schema_mark(s: Session) -> Option<SchemaMark> {
+    let p = s.pager
+    if p.proof is .Needed || !(p.snap.base is .Wal) || is_virtual(p) { return .None }
+    let pages = page_count(p)
+    if pages == 0 { return .None }
+    let .Some(c) = s.catalog else { return .None }
+    if c.epoch.raw != p.schema_epoch.raw { return .None }
+    if writer_access(p.lease.access) && c.objects is .None { return .None }
+    let h = p.snap.head.header
+    let r = p.snap.head.rest
+    .Some(SchemaMark {
+        epoch: p.schema_epoch, pages, page_size: h.page_size,
+        cookie: h.schema_cookie, format: h.schema_format, encoding: h.text_encoding,
+        largest_root: r.largest_root, incremental: r.incremental,
+        reserved: h.reserved, write_version: h.write_version, read_version: h.read_version,
+    })
+}
+
+priv fn schema_mark_matches(m: SchemaMark, p: Pager) -> bool {
+    if !(p.snap.base is .Wal) || is_virtual(p) || p.schema_epoch.raw == m.epoch.raw { return false }
+    if page_count(p) < m.pages { return false }
+    let h = p.snap.head.header
+    let r = p.snap.head.rest
+    m.cookie == h.schema_cookie && m.format == h.schema_format &&
+        m.encoding == h.text_encoding && m.page_size == h.page_size &&
+        m.reserved == h.reserved && m.write_version == h.write_version &&
+        m.read_version == h.read_version && m.largest_root == r.largest_root &&
+        m.incremental == r.incremental
+}
+
+/// Apply session-level state updates after a live WAL refresh. Readers and
+/// trusted writers reuse the cached catalog, trigger cache, and programs when
+/// the schema header is unchanged and the database did not shrink; full-admission
+/// writers and schema changes take `refresh_session_state`.
+priv fn refresh_session_after(
+    mut s: Session, access: Access, changed: bool, prior: Option<SchemaMark>,
+) needs { std.sys.Fs } fails { Error } {
+    let is_writer = writer_access(access)
+    if changed && (!is_writer || s.trusted) && prior is .Some(m) && schema_mark_matches(m, s.pager) {
+        s.pager.max_page_count = std.num.max(page_count(s.pager), s.pager.max_page_count)
+        s.rollback_coverage.slots.clear()
+        if is_writer {
+            s.facts = empty_evidence_for(true)
+            if s.pager.proof is .Needed {
+                let facts = empty_evidence()
+                admit_writer_trusted(mut s.pager, mut facts)?
+                s.facts = move facts
+            }
+        } else {
+            s.facts = empty_evidence()
+        }
+        ss_restamp(mut s, m.epoch, s.pager.schema_epoch)
+        return
+    }
+    refresh_session_state(mut s, access, changed)?
 }
 
 /// Reload an idle reader or shared writer after another connection publishes.
@@ -463,13 +534,14 @@ priv fn refresh_idle_session(mut s: Session, maps: [ShmMap]) needs { std.sys.Fs 
         // is active and it already released read_lock_held after materializing
         // its row; fall through to refresh and pin a fresh WAL read-mark.
     }
+    let prior = capture_schema_mark(s)
     if access is .SharedWriter && s.pager.tx_write_lock {
         let changed = refresh_writer_locked_in(mut s.pager, maps)?
-        refresh_session_state(mut s, access, changed)?
+        refresh_session_after(mut s, access, changed, prior)?
         return
     }
     let changed = refresh_pager_in(mut s.pager, maps)?
-    refresh_session_state(mut s, access, changed)?
+    refresh_session_after(mut s, access, changed, prior)?
 }
 
 priv fn begin_session(mut s: Session, kind: Transaction) fails { Error } {

@@ -112,3 +112,60 @@ test "prepared max(x) with ORDER BY preserves aggregation across empty, NULL, po
         assert jc_run_all(mut db, mut st_lim, [.Int(0)])?.len() == 0
     }
 }
+
+test "LIMIT and OFFSET read live SqlState and mark prepared statements as uses_clock" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/limit_live_state.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE s(y INT); INSERT INTO s VALUES (10), (20), (30), (40), (50)")?
+        let _ = db.exec("CREATE TABLE t(id INT, x INT); INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)")?
+        let _ = db.exec("CREATE TABLE log(v INT)")?
+
+        // Prepared 0-param UPDATE subquery LIMIT changes() re-reads live changes() across reset.
+        let upd = db.prepare("UPDATE t SET x = (SELECT y FROM s ORDER BY y LIMIT changes()) WHERE id = 1")?
+        defer test_close_statement(move upd, mut db)
+        let _ = db.exec("INSERT INTO log VALUES (1), (2)")?
+        assert upd.step(mut db)? == .Done
+        assert connection_int(mut db, "SELECT x FROM t WHERE id = 1")? == 10
+        upd.reset(mut db)?
+        let _ = db.exec("DELETE FROM log WHERE v = 999")?
+        assert upd.step(mut db)? == .Done
+        assert db.query("SELECT x FROM t WHERE id = 1")?.rows[0].vals[0] is .Null
+        upd.reset(mut db)?
+
+        // Direct query OFFSET reading live changes() and last_insert_rowid().
+        let _ = db.exec("INSERT INTO log VALUES (3), (4)")?
+        assert connection_int(mut db, "SELECT y FROM s ORDER BY y LIMIT 1 OFFSET (changes() - 1)")? == 20
+        assert connection_int(mut db, "SELECT y FROM s ORDER BY y LIMIT 1 OFFSET (last_insert_rowid() - 1)")? == 40
+
+        // Correlated UPDATE subquery LIMIT/OFFSET re-reads trigger-updated total_changes() per row.
+        let _ = db.exec("CREATE TRIGGER tr_u AFTER UPDATE ON t BEGIN INSERT INTO log VALUES (NEW.id); END")?
+        let base_tc = connection_int(mut db, "SELECT total_changes()")?
+        let corr = db.prepare("UPDATE t SET x = (SELECT y FROM s WHERE y >= t.id * 10 ORDER BY y LIMIT 1 OFFSET (total_changes() - ${base_tc}))")?
+        defer test_close_statement(move corr, mut db)
+        assert corr.step(mut db)? == .Done
+        let ra = db.query("SELECT x FROM t ORDER BY id")?
+        assert ra.rows[0].vals[0] is .Int(10) && ra.rows[1].vals[0] is .Int(30) && ra.rows[2].vals[0] is .Int(50)
+
+        // Date/time calls only in LIMIT or OFFSET mark Statement.plan.uses_clock = true.
+        for clock_sql in [
+            "SELECT y FROM s ORDER BY y LIMIT (CASE unixepoch('now') WHEN 0 THEN 1 ELSE 2 END)",
+            "SELECT y FROM s ORDER BY y LIMIT 2 OFFSET (CASE unixepoch('now') WHEN 0 THEN 0 ELSE 1 END)",
+            "SELECT y FROM s ORDER BY y LIMIT 1, (CASE CURRENT_TIMESTAMP WHEN '' THEN 1 ELSE 2 END)",
+        ] {
+            let st = db.prepare(clock_sql)?
+            let flag = st.plan.uses_clock
+            test_close_statement(move st, mut db)
+            assert flag
+        }
+        for plain_sql in [
+            "SELECT y FROM s ORDER BY y LIMIT 2 OFFSET 1",
+            "SELECT y FROM s ORDER BY y LIMIT ?1",
+        ] {
+            let st = db.prepare(plain_sql)?
+            let flag = st.plan.uses_clock
+            test_close_statement(move st, mut db)
+            assert !flag
+        }
+    }
+}

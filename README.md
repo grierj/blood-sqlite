@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/grierj/blood-sqlite/actions/workflows/ci.yml/badge.svg)](https://github.com/grierj/blood-sqlite/actions/workflows/ci.yml)
 
-A standalone SQLite engine and typed SQL adapter for Blood. Use the stock Blood 0.0.28 toolchain. The workspace pins it in [workspace.blood](workspace.blood).
+A standalone SQLite engine and typed SQL adapter for Blood. Use the stock Blood 0.0.30 toolchain. The workspace pins it in [workspace.blood](workspace.blood).
 
 | Package | Git path | Use |
 | --- | --- | --- |
@@ -79,7 +79,7 @@ Covering secondary-index rows use `Database.open_rw_trusted`, matching the index
 
 ## Origins
 
-Based on [anomalyco/blood at eb15346d](https://github.com/anomalyco/blood/tree/eb15346d291b45817df527904f02d94c310f8772) and the [query and write changes at b7080a92](https://github.com/grierj/blood/commit/b7080a92261cf31cdb85c3d6f884640d100f9cc3), aligned with upstream Blood 0.0.28 (`std`, `sql`, `verify`, seeded `random()`/`randomblob()`, `OpenBytes`/`export_bytes`, and upstream fixes). The writable WAL index reader uses `SharedReadWriteMap.copy_out`, and `bsqlite.sql` implements Blood's built-in `sql` package directly. The C ABI, compatibility shim, and external oracle tools remain upstream.
+Based on [anomalyco/blood at eb15346d](https://github.com/anomalyco/blood/tree/eb15346d291b45817df527904f02d94c310f8772) and the [query and write changes at b7080a92](https://github.com/grierj/blood/commit/b7080a92261cf31cdb85c3d6f884640d100f9cc3), aligned with upstream Blood 0.0.30 (`std`, `sql`, `verify`, owned `std.os.Fd` handles, incremental same-generation WAL refreshes, shared-WAL checkpoint sync elision, deferred writer reopen recovery, expanded `integrity_check` and trusted-writer guards, and upstream fixes). The writable WAL index reader uses `SharedReadWriteMap.copy_out`, and `bsqlite.sql` implements Blood's built-in `sql` package directly. The C ABI, compatibility shim, and external oracle tools remain upstream.
 
 Local regression tests cover [rowid tiebreakers](https://github.com/anomalyco/blood/issues/2659), [counts on WITHOUT ROWID tables](https://github.com/anomalyco/blood/issues/3729), and [system-table DDL](https://github.com/anomalyco/blood/issues/3305). The latter two changes build on the approaches described by their reporters.
 

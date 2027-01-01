@@ -2360,9 +2360,8 @@ test "Pool preserves trusted admission skip and scratch directory across writer 
             assert !mp.options.trusted && mp.options.scratch is .None
         }
 
-        // Seed a checkpointed WAL DB, then set freelist_pages = 1 with freelist_trunk = 0 so
-        // untrusted `prove_free` fails (`Error.Corrupt` -> `sql.Error.Internal`) while trusted
-        // admission skips the walk.
+        // Seed a checkpointed WAL DB, then alias freelist_trunk = 2 (items root) with
+        // freelist_pages = 1 so untrusted `prove_free` fails while trusted skips the walk.
         {
             let seed = bsqlite.Database.open_rw("/trusted_fl.db")?
             defer bsqlite.Database.close(move seed)
@@ -2373,6 +2372,7 @@ test "Pool preserves trusted admission skip and scratch directory across writer 
         let img = std.sys.Fs.read("/trusted_fl.db")?
         assert img.len() >= 1024u64 && img[18u64] == 2u8
         assert img[32u64] == 0u8 && img[33u64] == 0u8 && img[34u64] == 0u8 && img[35u64] == 0u8
+        img[35u64] = 2u8
         img[39u64] = 1u8
         std.sys.Fs.write("/trusted_fl.db", img)?
 

@@ -121,10 +121,10 @@ pub fn Database.open_writer_trusted_with_key(path: str, scratch: str, key: std.c
 /// indexes as consistent with their tables (enabling covering index reads
 /// and DML/FK secondary-index seeks). Strictly for caller-vouched local databases;
 /// never use on untrusted or attacker-controlled files.
-/// `PRAGMA integrity_check` checks live B-trees and secondary index contents,
-/// not full freelist or page ownership (`prove_free`); use standard
-/// `Database.open_writer` (full writer admission) when full freelist and
-/// page-ownership verification is required. Uses an all-zero hash key;
+/// `PRAGMA integrity_check` checks live B-trees, column `NOT NULL`/`STRICT`
+/// rules, secondary index contents, the freelist, and full page ownership
+/// (outside `auto_vacuum` headers); use `Database.open_writer` to verify
+/// upfront on open and refresh. Uses an all-zero hash key;
 /// `Database.open_writer_trusted_with_key` takes your own.
 pub fn Database.open_writer_trusted(path: str, scratch: str, open_wait: std.time.Duration = std.time.millis(250)) -> Database needs { std.sys.Fs } fails { Error } {
     Database.open_writer_trusted_with_key(path, scratch, default_hash_key(), open_wait)?
@@ -772,7 +772,9 @@ priv fn pragma_query_params(mut db: Database, sql: str, params: [OwnedVal]) -> R
     returning_params_with_cap(mut db, sql, params, MAX_RETAINED)?
 }
 
-priv fn write_rowset_tsv(move rs: RowSet, header: bool, fd: i32) -> Outcome needs { std.sys.Fs } fails { Error } {
+priv fn write_rowset_tsv(
+    move rs: RowSet, header: bool, fd: std.os.Fd,
+) -> Outcome needs { std.sys.Fs } fails { Error } {
     let out = Output.memory()
     if header && rs.rows.len() > 0 && rs.columns.len() > 0 {
         for k in 0..rs.columns.len() {
@@ -821,17 +823,17 @@ pub fn Database.query(mut db: Database, sql: str) -> RowSet needs { std.sys.Fs }
 
 /// Publishes raw TSV only after the bound query (`SELECT`/`VALUES`/`WITH`/`PRAGMA`) and final
 /// snapshot check succeed. The descriptor belongs to the caller and remains open, even on failure.
-pub fn Database.write_tsv_params(mut db: Database, sql: str, params: [OwnedVal], header: bool, fd: i32) -> Outcome needs { std.sys.Fs } fails { Error } {
+pub fn Database.write_tsv_params(
+    mut db: Database, sql: str, params: [OwnedVal], header: bool, fd: std.os.Fd,
+) -> Outcome needs { std.sys.Fs } fails { Error } {
     if sql_starts_with_pragma(sql) {
         clear_statement_error(mut db.session)
-        if fd < 0 { fail Error.Usage }
         let rs = pragma_query_params(mut db, sql, params)?
         return write_rowset_tsv(move rs, header, fd)?
     }
     errdefer signal_poison(mut db)
     clear_statement_error(mut db.session)
     db_check_active_entry(mut db)?
-    if fd < 0 { fail Error.Usage }
     let active = db.active_readers != 0 || db.active_writer != 0
     let saved_clock = save_sql_clock(db.session.pager)
     defer {
@@ -858,6 +860,8 @@ pub fn Database.write_tsv_params(mut db: Database, sql: str, params: [OwnedVal],
     result
 }
 
-pub fn Database.write_tsv(mut db: Database, sql: str, header: bool, fd: i32) -> Outcome needs { std.sys.Fs } fails { Error } {
+pub fn Database.write_tsv(
+    mut db: Database, sql: str, header: bool, fd: std.os.Fd,
+) -> Outcome needs { std.sys.Fs } fails { Error } {
     db.write_tsv_params(sql, [], header, fd)?
 }

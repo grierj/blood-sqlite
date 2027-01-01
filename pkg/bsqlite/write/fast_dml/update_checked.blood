@@ -92,7 +92,7 @@ priv fn fast_upsert_unique_with(mut s: Session, fast: FastUpsert, plan: InsertPr
     if rules.strict.len() != 0 && rules.strict.len() != ncols { return false }
     let sec = cat.trees[fast.unique_tree.raw]
     let .Terms(n_terms) = sec.unique else { return false }
-    if sec.partial is .Some || !mu_coverage_exact(cat, s.pager, s.facts, sec) { return false }
+    if sec.partial is .Some || !secondary_coverage_usable(cat, s.pager, s.facts, sec) { return false }
     let usable = s.pager.pool.geometry.usable
     let sec_max = tr_index_max_local(s.pager.pool.geometry)
     if usable < 35 || sec_max == 0 { return false }
@@ -113,7 +113,7 @@ priv fn fast_upsert_unique_with(mut s: Session, fast: FastUpsert, plan: InsertPr
         if fast.action is .Nothing {
             for sid in rules.secondaries {
                 let ix = cat.trees[sid.raw]
-                if ix.unique is .Terms && !mu_coverage_exact(cat, s.pager, s.facts, ix) { return false }
+                if ix.unique is .Terms && !secondary_coverage_usable(cat, s.pager, s.facts, ix) { return false }
                 if !fd_slots_within_budget(ix.slots.view_of(), ncols, codes, 6) { return false }
             }
         } else if !fd_upsert_extra_secs_ok(cat, rules.secondaries.view_of(), .Some(fast.unique_tree),
@@ -1246,6 +1246,37 @@ priv fn fd_account_int_change(mut facts: Evidence, table: TableId, col: u32, old
     }
 }
 
+/// Non-mutating preflight for an uncertified secondary index in `fast_update_checked`:
+/// verifies the expected old record matches `remove_certified`'s exact/certified-entry
+/// equality (so e.g. a stale `NOCASE` case mismatch bails out cleanly before primary
+/// mutation) and confirms the proposed new full key is not already present.
+priv fn fd_preflight_uncertified_sec(
+    mut p: Pager, t: Table, sec: TreeSpec, old_sec: [u8], new_sec: [u8], mut tmp: TreeWork,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let terms = sec.order.len().to_u32()
+    let (ohit, onode, oticket) = tr_find_record(mut p, sec, old_sec, terms, mut tmp)?
+    if !ohit || tmp.path.is_empty() { return false }
+    let top = tmp.path[tmp.path.len() - 1]
+    let (_, data) = tr_cell_view(p, oticket, top.page, onode, top.child)?
+    let .Some(d) = data else { return false }
+    let exact = if d.first is .None {
+        let page = page_view(p, oticket)?
+        let off = d.off.to_u64()
+        let len = d.local.to_u64()
+        if off > page.len || len > page.len - off { fail Error.Corrupt }
+        let actual = page[off..(off + len)]
+        mu_bytes(actual, old_sec) ||
+            mu_certify_entry_eq(t, sec, old_sec, actual, mut tmp.decode.left, mut tmp.decode.right)?
+    } else {
+        load_payload(mut p, .Current, d, mut tmp.decode.bytes)?
+        mu_bytes(tmp.decode.bytes.view_of(), old_sec) ||
+            mu_certify_entry_eq(t, sec, old_sec, tmp.decode.bytes.view_of(), mut tmp.decode.left, mut tmp.decode.right)?
+    }
+    if !exact { return false }
+    let (nhit, _, _) = tr_find_record(mut p, sec, new_sec, terms, mut tmp)?
+    !nhit
+}
+
 priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8], values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
     if !fd_ready_session(s) { return false }
     let .Some(cat) = s.catalog else { return false }
@@ -1263,7 +1294,10 @@ priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8],
     let max_local = usable - 35
     for index in fast.secondaries {
         let sec = cat.trees[index.tree.raw]
-        if sec.partial is .Some || (!s.facts.trusted && !mu_coverage_exact(cat, s.pager, s.facts, sec)) { return false }
+        if sec.partial is .Some { return false }
+        if index.unique_terms != 0 && !secondary_coverage_usable(cat, s.pager, s.facts, sec) {
+            return false
+        }
         if tr_index_max_local(s.pager.pool.geometry) == 0 { return false }
     }
     s.rules.schema_used = true
@@ -1276,8 +1310,10 @@ priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8],
     if fast.nchecks == 0u8 && !fast.general_checks && fast.nfks == 0u8 &&
        !fast.trig.active && sets.len == 1u64 && fast.secondaries.len() == 1u64 {
         let sec0 = cat.trees[fast.secondaries[0].tree.raw]
-        if fast_update_int_sec1(mut s, epoch, before, fast, t, rules, primary, sec0, id, values, child_tracked)? is .Some(done) {
-            return done
+        if mu_coverage_exact(cat, s.pager, s.facts, sec0) {
+            if fast_update_int_sec1(mut s, epoch, before, fast, t, rules, primary, sec0, id, values, child_tracked)? is .Some(done) {
+                return done
+            }
         }
     }
     let none_sets: [FastSet; 0] = []
@@ -1408,6 +1444,31 @@ priv fn fast_update_checked(mut s: Session, fast: FastUpdateChecked, lits: [u8],
                 } else if move_int && (st.child == 0 || st.child == unode.count) {
                     adjacent = fd_adjacent_separator(mut s.pager, sec, s.tree.path.view_of(), st.child == 0, old)?
                 }
+            }
+        }
+    }
+    // Without an exact coverage certificate, preflight that every changed
+    // secondary index contains a removable old entry and does not already
+    // contain the proposed destination key before mutating primary.
+    if sec_changed && adjacent is .None {
+        let sec0 = cat.trees[fast.secondaries[0].tree.raw]
+        if !mu_coverage_exact(cat, s.pager, s.facts, sec0) {
+            if !fd_preflight_uncertified_sec(
+                mut s.pager, t, sec0, s.work.val_buf.bytes.view_of(), s.work.key_buf.bytes.view_of(), mut s.tree,
+            )? {
+                return false
+            }
+        }
+    }
+    for i in 1..nsec {
+        let (start, mid, end) = extra[i]
+        if end == 0 { continue }
+        let sec_i = cat.trees[fast.secondaries[i].tree.raw]
+        if !mu_coverage_exact(cat, s.pager, s.facts, sec_i) {
+            if !fd_preflight_uncertified_sec(
+                mut s.pager, t, sec_i, s.exec.row.view_of()[start..mid], s.exec.row.view_of()[mid..end], mut s.tree,
+            )? {
+                return false
             }
         }
     }

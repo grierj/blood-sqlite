@@ -1007,7 +1007,7 @@ test "bulk compact_main rejects SharedWriter without tx_write_lock and succeeds 
 test "bulk VACUUM MAIN forwards PRAGMA fullfsync when publishing to WAL" {
     if !shared_wal_supported() { return }
     provide { std.sys.MemFs } {
-        let _ = write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1, 'a'), (2, 'b');")?
+        let _ = write_test_script("PRAGMA journal_mode=WAL; CREATE TABLE t(k INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1, 'a'), (2, 'b'); PRAGMA wal_checkpoint(TRUNCATE);")?
         let reader = Database.open_writer("/db", "/")?
         defer Database.close(move reader)
         let _ = reader.exec("BEGIN")?

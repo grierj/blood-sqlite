@@ -370,7 +370,7 @@ priv fn sort_dedup_unique_class(
     if cls is .Text | .Blob {
         // Every element shares `cls` (all `LitText` or all `LitBlob`), so
         // `(off, len)` collapses repeated pool spans with zero byte reads.
-        vals.sort_by { a, b =>
+        vals.sort_unstable_by { a, b =>
             let (ao, al) = lit_span(a)
             let (bo, bl) = lit_span(b)
             if ao != bo { ao.cmp(bo) } else { al.cmp(bl) }

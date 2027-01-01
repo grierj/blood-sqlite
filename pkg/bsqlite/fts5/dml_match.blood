@@ -556,8 +556,6 @@ priv fn fts_parse_match(cfg: FtsTokenizer, cols: [str], raw: [u8], mut retained:
     (move expr, !possible)
 }
 
-priv fn fts_cmp_u64(a: u64, b: u64) -> std.Ordering { a.cmp(b) }
-
 priv fn fts_has_pos(sorted: [u64], target: u64) -> bool {
     let lo: u64 = 0
     let hi: u64 = sorted.len

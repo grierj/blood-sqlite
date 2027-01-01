@@ -3,7 +3,7 @@
 namespace bsqlite
 
 @derive(Copy, Eq, Hash)
-priv enum TombSlot0 { Empty, Pg0, PgCol }
+priv enum TombSlot0 { Empty, Pg0, PgCol, PgOver }
 
 @derive(Copy, Eq, Hash)
 priv enum TombSlot1 { Empty, Pg1 }
@@ -26,6 +26,7 @@ priv enum TombAction {
     LookupPgColHit,
     LookupPg1Hit,
     LookupMissingSlot0,
+    LookupOverPageSizeSlot0,
     LookupTightSlot1,
     Release,
 }
@@ -36,6 +37,7 @@ priv enum TombFault {
     SkipEvictRefund,
     LeakOnFault,
     StaleSlotHit,
+    AllowOverPageSize,
 }
 
 @derive(Copy)
@@ -53,6 +55,7 @@ priv fn tomb_slot0_bytes(m: TombSpec, s0: TombSlot0) -> u64 {
         .Empty => 0,
         .Pg0 => m.pg0_bytes,
         .PgCol => m.pg_col_bytes,
+        .PgOver => MAX_PAGE_SIZE + 64,
     }
 }
 
@@ -74,7 +77,7 @@ priv fn tomb_oracle_deleted(a: TombAction) -> Option<bool> {
         .LookupPg0Miss => .Some(false),
         .LookupPgColHit => .Some(true),
         .LookupPg1Hit => .Some(true),
-        .LookupMissingSlot0 | .LookupTightSlot1 | .Release => .None,
+        .LookupMissingSlot0 | .LookupOverPageSizeSlot0 | .LookupTightSlot1 | .Release => .None,
     }
 }
 
@@ -97,6 +100,7 @@ impl verify.Model<TombState, TombAction> for TombSpec {
         out.push(.LookupPgColHit)
         out.push(.LookupPg1Hit)
         out.push(.LookupMissingSlot0)
+        out.push(.LookupOverPageSizeSlot0)
         out.push(.LookupTightSlot1)
         if s.allocated { out.push(.Release) }
     }
@@ -161,6 +165,20 @@ impl verify.Model<TombState, TombAction> for TombSpec {
                     n.caller_retained = n.caller_retained.saturating_sub(old)
                 }
             }
+            .LookupOverPageSizeSlot0 => {
+                let old = tomb_slot0_bytes(m, n.slot0)
+                if m.fault is .AllowOverPageSize {
+                    n.cache_retained = n.cache_retained.saturating_sub(old) + (MAX_PAGE_SIZE + 64)
+                    n.caller_retained = n.caller_retained.saturating_sub(old) + (MAX_PAGE_SIZE + 64)
+                    n.slot0 = .PgOver
+                } else {
+                    n.slot0 = .Empty
+                    if !(m.fault is .LeakOnFault) {
+                        n.cache_retained = n.cache_retained.saturating_sub(old)
+                        n.caller_retained = n.caller_retained.saturating_sub(old)
+                    }
+                }
+            }
             .LookupTightSlot1 => {
                 let old = tomb_slot1_bytes(m, n.slot1)
                 n.slot1 = .Empty
@@ -181,6 +199,9 @@ impl verify.Model<TombState, TombAction> for TombSpec {
     }
 
     fn check(m: Self, s: TombState, mut broken: Vec<verify.FailureId>) {
+        if s.slot0 is .PgOver {
+            broken.push(verify.FailureId.invariant("tomb_cache", .Custom("page_size_cap")))
+        }
         if tomb_oracle_deleted(s.last_action) is .Some(want) && s.last_got != want {
             broken.push(verify.FailureId.invariant("tomb_cache", .Custom("oracle")))
         }
@@ -202,13 +223,14 @@ impl verify.Named<TombAction> for TombSpec {
             .LookupPgColHit => "lookup pg_col hit",
             .LookupPg1Hit => "lookup pg1 hit",
             .LookupMissingSlot0 => "lookup missing slot0",
+            .LookupOverPageSizeSlot0 => "lookup oversized slot0",
             .LookupTightSlot1 => "lookup tight slot1",
             .Release => "release",
         }
     }
 }
 
-priv const TOMB_PROOF_N_PG: u64 = 40_000
+priv const TOMB_PROOF_N_PG: u64 = 60_000
 priv const TOMB_PROOF_SEGID: u64 = 77
 priv const TOMB_PROOF_BASE: u64 = 100
 priv const TOMB_PROOF_PG0_BYTES: u64 = 8 + 32 * 4
@@ -247,10 +269,13 @@ priv fn replay_tomb_cache(path: [TombAction]) -> TombState needs { std.sys.Fs } 
     if fts_tomb_add_to_page(mut pg1, false, TOMB_PROOF_N_PG, 1u64)? != 0u8 { fail .Corrupt }
     let pg_big = Vec.filled(TOMB_PROOF_PGBIG_BYTES, 0u8)
     pg_big[0] = 4u8
+    let pg_over = Vec.filled(MAX_PAGE_SIZE + 64, 0u8)
+    pg_over[0] = 4u8
     fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(TOMB_PROOF_SEGID, 0), pg0.view_of(), mut db.session.tree)?
     fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(TOMB_PROOF_SEGID, cap), pg_col.view_of(), mut db.session.tree)?
     fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(TOMB_PROOF_SEGID, 1), pg1.view_of(), mut db.session.tree)?
     fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(TOMB_PROOF_SEGID, cap + 1), pg_big.view_of(), mut db.session.tree)?
+    fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(TOMB_PROOF_SEGID, cap * 3), pg_over.view_of(), mut db.session.tree)?
 
     let seg = FtsSeg { segid: TOMB_PROOF_SEGID, pgno_first: 1, pgno_last: 1, n_pg_tombstone: TOMB_PROOF_N_PG }
     let tc = fts_tomb_cache_new(seg)
@@ -277,6 +302,14 @@ priv fn replay_tomb_cache(path: [TombAction]) -> TombState needs { std.sys.Fs } 
                 if !((try fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, (cap * 2).to_i64(), mut ret, mut dec)) is .Err(.Corrupt)) {
                     fail .Corrupt
                 }
+            }
+            .LookupOverPageSizeSlot0 => {
+                dec.bytes.clear()
+                if !((try fts_tomb_is_deleted(mut db.session.pager, sh, mut tc, (cap * 3).to_i64(), mut ret, mut dec)) is .Err(.Corrupt)) {
+                    fail .Corrupt
+                }
+                // Oversized payload (> MAX_PAGE_SIZE + header slack) must reject before load_payload.
+                if dec.bytes.len() != 0 { fail .Corrupt }
             }
             .LookupTightSlot1 => {
                 let before_had_pg1 = tc.slots.len() > 1 && (tc.slots[1] is .Some)
@@ -377,6 +410,11 @@ test "FtsTombCache proves bounded slot eviction, fault refunds, and oracle confo
             verify.spec<TombSpec, TombState, TombAction>(TombSpec { fault: .StaleSlotHit, ..base_spec }).try_explore(.{ deadlock: false }).verdict,
             kind: .Some(.Custom("oracle")),
         ),
+        verify.breaks(
+            "allow over MAX_PAGE_SIZE",
+            verify.spec<TombSpec, TombState, TombAction>(TombSpec { fault: .AllowOverPageSize, ..base_spec }).try_explore(.{ deadlock: false }).verdict,
+            kind: .Some(.Custom("page_size_cap")),
+        ),
     ])
 
     // Exhaustive conformance against the real FtsTombCache implementation.
@@ -446,6 +484,40 @@ test "FtsTombCache honors small page counts, collision-free cap, and 31-bit read
         let tc_bad = fts_tomb_cache_new(FtsSeg { segid: 79, pgno_first: 1, pgno_last: 1, n_pg_tombstone: max_pg + 1 })
         let r_bad: u64 = 0
         assert (try fts_tomb_is_deleted(mut db.session.pager, sh, mut tc_bad, 1, mut r_bad, mut dec)) is .Err(.Corrupt)
+
+        // Exact MAX_PAGE_SIZE loads cleanly; MAX_PAGE_SIZE + 4 fails Corrupt; pre- and post-load ResourceLimit enforced.
+        let exact = Vec.filled(MAX_PAGE_SIZE, 0u8)
+        exact[0] = 4u8
+        let (ek, en) = fts_tomb_page_shape(exact.view_of())?
+        assert ek == 4 && en == (MAX_PAGE_SIZE - 8) / 4
+        assert fts_tomb_add_to_page(mut exact, false, 3, 3u64)? == 0u8
+        let over_small = Vec.filled(MAX_PAGE_SIZE + 4, 0u8)
+        over_small[0] = 4u8
+        assert (try fts_tomb_page_shape(over_small.view_of())) is .Err(.Corrupt)
+        fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(80, 0), exact.view_of(), mut db.session.tree)?
+        fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(80, 1), over_small.view_of(), mut db.session.tree)?
+        let tc_sz = fts_tomb_cache_new(FtsSeg { segid: 80, pgno_first: 1, pgno_last: 1, n_pg_tombstone: 3 })
+        let r_sz: u64 = 0
+        assert fts_tomb_is_deleted(mut db.session.pager, sh, mut tc_sz, 3, mut r_sz, mut dec)?
+        assert (try fts_tomb_is_deleted(mut db.session.pager, sh, mut tc_sz, 1, mut r_sz, mut dec)) is .Err(.Corrupt)
+        let r_pre = MAX_RETAINED
+        fts_tomb_cache_release(mut tc_sz, mut r_sz)
+        assert r_sz == 0
+        fts_put_blob(mut db.session.pager, sh.data, fts_tomb_rowid(80, 2), exact.view_of(), mut db.session.tree)?
+        let tc_lim = fts_tomb_cache_new(FtsSeg { segid: 80, pgno_first: 1, pgno_last: 1, n_pg_tombstone: 3 })
+        assert fts_tomb_is_deleted(mut db.session.pager, sh, mut tc_lim, 3, mut r_sz, mut dec)?
+        // Pre-load ResourceLimit: avail=0 rejects rowid=2 (ipg=2, exact 65536B) before load_payload.
+        dec.bytes.clear()
+        assert (try fts_tomb_is_deleted(mut db.session.pager, sh, mut tc_lim, 2, mut r_pre, mut dec)) is .Err(.ResourceLimit)
+        assert dec.bytes.len() == 0
+        // Post-load ResourceLimit: avail within header slack (exact.len() - 1) fails ResourceLimit after load_payload.
+        let r_post_want = MAX_RETAINED - (exact.len() - 1)
+        let r_post = r_post_want
+        dec.bytes.clear()
+        assert (try fts_tomb_is_deleted(mut db.session.pager, sh, mut tc_lim, 2, mut r_post, mut dec)) is .Err(.ResourceLimit)
+        assert dec.bytes.len() >= exact.len() && r_post == r_post_want
+        fts_tomb_cache_release(mut tc_lim, mut r_sz)
+        assert r_sz == 0
         let _ = db.exec("ROLLBACK;")?
     }
 }
