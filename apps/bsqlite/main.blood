@@ -1,7 +1,7 @@
 /// Run one SQL script from the command line or standard input.
 namespace bsqlitecli;
 
-priv const VERSION: str = "bsqlite 1.2.0"
+priv const VERSION: str = "bsqlite 1.3.0"
 
 /// Run a SQL script against a SQLite database or :memory:.
 @derive(cli.Command)
